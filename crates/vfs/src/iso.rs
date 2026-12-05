@@ -12,6 +12,10 @@ const SECTOR: usize = 2048;
 const MAX_FOLDERS: usize = 10_000;
 /// A directory this large (hundreds of thousands of entries) is a damaged size field.
 const MAX_DIRECTORY: u32 = 4 << 20;
+/// All directories together: a CD's take well under a megabyte. This bounds the entries kept in memory.
+const MAX_DIRECTORIES_TOTAL: u64 = 16 << 20;
+/// ISO 9660 keeps a full path within 255 characters.
+const MAX_PATH: usize = 255;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
@@ -107,6 +111,7 @@ impl<R: Read + Seek> IsoSource<R> {
     fn walk(&mut self, root: Extent) -> io::Result<()> {
         let mut pending = vec![(String::new(), root)];
         let mut seen = HashSet::new();
+        let mut total = 0u64;
         while let Some((prefix, folder)) = pending.pop() {
             if !seen.insert(folder.lba) {
                 continue; // a loop, or a folder linked twice
@@ -120,6 +125,12 @@ impl<R: Read + Seek> IsoSource<R> {
                 return Err(invalid(format!(
                     "folder {prefix:?} claims {} bytes: a damaged image?",
                     folder.size
+                )));
+            }
+            total += u64::from(folder.size);
+            if total > MAX_DIRECTORIES_TOTAL {
+                return Err(invalid(format!(
+                    "folders of more than {MAX_DIRECTORIES_TOTAL} bytes in all: a damaged image?"
                 )));
             }
             let data = self.read_extent(folder)?;
@@ -143,6 +154,11 @@ impl<R: Read + Seek> IsoSource<R> {
                     continue; // "." and ".."
                 }
                 let path = normalize(&format!("{prefix}/{}", String::from_utf8_lossy(name)));
+                if path.len() > MAX_PATH {
+                    return Err(invalid(format!(
+                        "a path of more than {MAX_PATH} bytes in {prefix:?}: a damaged image?"
+                    )));
+                }
                 let extent = Extent {
                     lba: le32(record, 2),
                     size: le32(record, 10),

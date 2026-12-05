@@ -208,7 +208,7 @@ pub fn open(cue: &Path) -> io::Result<Box<dyn Source>> {
     let relative = Path::new(&name);
     if !relative
         .components()
-        .all(|c| matches!(c, Component::Normal(_)))
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
     {
         return Err(invalid(format!(
             "{} names {:?}, outside its folder",
@@ -217,7 +217,9 @@ pub fn open(cue: &Path) -> io::Result<Box<dyn Source>> {
         )));
     }
     let image = cue.parent().unwrap_or(Path::new("")).join(relative);
-    let base = u64::from(track.start.unwrap_or(0)) * track.sector_size();
+    let base = u64::from(track.start.unwrap_or(0))
+        .checked_mul(track.sector_size())
+        .ok_or_else(|| invalid(format!("{}: the data track starts too far", cue.display())))?;
     let mut inner = BufReader::new(File::open(&image)?);
     inner.seek(SeekFrom::Start(base))?;
     Ok(Box::new(IsoSource::new(
@@ -301,6 +303,14 @@ mod tests {
         std::fs::write(folder.join("game.dat"), SHEET).unwrap();
         let mut source = crate::open(&folder.join("game.dat")).unwrap();
         assert_eq!(source.read("A.TXT").unwrap(), b"ok");
+        let here = SHEET.replace("\"game.img\"", "\".\\game.img\"");
+        std::fs::write(folder.join("here.cue"), here).unwrap();
+        assert!(crate::open(&folder.join("here.cue")).is_ok());
+        let far =
+            "FILE \"game.img\" BINARY\n  TRACK 01 MODE1/99999999999999\n    INDEX 01 99:59:74\n";
+        std::fs::write(folder.join("far.cue"), far).unwrap();
+        let error = crate::open(&folder.join("far.cue")).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
