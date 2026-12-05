@@ -108,30 +108,40 @@ impl Cell {
         i32::from(self.0[11]) * 32
     }
 
-    /// The ceiling's height in world units.
+    /// The ceiling's height in world units. A 0 in the file stands for 48 steps of 32 (1536) above the floor, as
+    /// the game fills it in when the level loads (in a byte, so that it wraps past 255 as there).
     pub fn ceiling(&self) -> i32 {
-        i32::from(self.0[13]) * 32
+        let steps = match self.0[13] {
+            0 => self.0[11].wrapping_add(48),
+            steps => steps,
+        };
+        i32::from(steps) * 32
+    }
+
+    /// What the cell is (byte 10): 0 plain floor, 1 and 20 to 24 solid ([`Cell::solid`]), 6 a door, 25 to 28 a
+    /// wall cut diagonally (half the cell is solid), 45 to 48 half raised by a step, 49 to 56 ramps
+    /// ([`Grid::floor_at`]; 53 to 56 also carry the player along).
+    pub fn kind(&self) -> u8 {
+        self.0[10]
+    }
+
+    /// Whether the game counts the cell as solid when the level starts: kinds 1 and 20 to 24. Doors change their
+    /// cells' kind as they open and close.
+    pub fn solid(&self) -> bool {
+        matches!(self.kind(), 1 | 20..=24)
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Map<'a> {
+/// The grid of cells, which says where the floor and ceiling are: what walking goes by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grid {
     pub width: u16,
     pub depth: u16,
-    /// The player's start cell, (x, z).
-    pub start: (u16, u16),
-    pub vertices: Vec<Vertex>,
-    /// The faces, without the all -1 one that ends them.
-    pub faces: Vec<Face>,
     /// `width` × `depth` cells, row by row along x.
     pub cells: Vec<Cell>,
-    /// The header's remaining bytes (12 to 36): counts of the tables after the grid.
-    pub counts: [u8; 24],
-    /// The tables after the grid, not decoded yet.
-    pub tables: &'a [u8],
 }
 
-impl Map<'_> {
+impl Grid {
     pub fn cell(&self, x: u16, z: u16) -> Option<&Cell> {
         if x >= self.width || z >= self.depth {
             return None;
@@ -150,6 +160,52 @@ impl Map<'_> {
             i32::from(z) * CELL_SIZE - i32::from(self.depth) * half + half,
         )
     }
+
+    /// The cell under a world position, and the position inside it (0 to 511 along x and z).
+    pub fn cell_at(&self, x: i32, z: i32) -> Option<(&Cell, i32, i32)> {
+        let half = CELL_SIZE / 2;
+        let gx = x + i32::from(self.width) * half;
+        let gz = z + i32::from(self.depth) * half;
+        let column = u16::try_from(gx.div_euclid(CELL_SIZE)).ok()?;
+        let row = u16::try_from(gz.div_euclid(CELL_SIZE)).ok()?;
+        let cell = self.cell(column, row)?;
+        Some((cell, gx.rem_euclid(CELL_SIZE), gz.rem_euclid(CELL_SIZE)))
+    }
+
+    /// The floor's height at a world position: the cell's floor, a step higher on the raised half of a half
+    /// step, along the slope on a ramp. `None` outside the grid.
+    pub fn floor_at(&self, x: i32, z: i32) -> Option<i32> {
+        let (cell, lx, lz) = self.cell_at(x, z)?;
+        let half = CELL_SIZE / 2;
+        let rise = match cell.kind() {
+            // Half steps: one half of the cell is 128 higher.
+            45 if lz > half => 128,
+            46 if lx <= half => 128,
+            47 if lx > half => 128,
+            48 if lz <= half => 128,
+            // Ramps, 128 across the cell: up along +z, down along +x, up along +x, down along +z.
+            49 | 53 => lz / 4,
+            50 | 54 => (CELL_SIZE - lx) / 4 - 128,
+            51 | 55 => lx / 4,
+            52 | 56 => (CELL_SIZE - lz) / 4 - 128,
+            _ => 0,
+        };
+        Some(cell.floor() + rise)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Map<'a> {
+    pub grid: Grid,
+    /// The player's start cell, (x, z).
+    pub start: (u16, u16),
+    pub vertices: Vec<Vertex>,
+    /// The faces, without the all -1 one that ends them.
+    pub faces: Vec<Face>,
+    /// The header's remaining bytes (12 to 36): counts of the tables after the grid.
+    pub counts: [u8; 24],
+    /// The tables after the grid, not decoded yet.
+    pub tables: &'a [u8],
 }
 
 /// Reads a `MAP0` chunk. Faces are checked when used ([`Face::corners`]): one damaged face does not lose the level.
@@ -205,8 +261,10 @@ pub fn parse_map(map: &[u8]) -> Result<Map<'_>> {
         return Err(Error::new("the faces do not end with an all -1 face"));
     }
     let cells = map[cells_at..tables_at]
-        .chunks_exact(CELL)
-        .map(|c| Cell(c.try_into().expect("chunks of 16")))
+        .as_chunks::<CELL>()
+        .0
+        .iter()
+        .map(|c| Cell(*c))
         .collect();
     let start = (u16le(map, 8)?, u16le(map, 10)?);
     if start.0 >= width || start.1 >= depth {
@@ -215,12 +273,14 @@ pub fn parse_map(map: &[u8]) -> Result<Map<'_>> {
         )));
     }
     Ok(Map {
-        width,
-        depth,
+        grid: Grid {
+            width,
+            depth,
+            cells,
+        },
         start,
         vertices,
         faces,
-        cells,
         counts: map[12..HEADER].try_into().expect("24 bytes"),
         tables: &map[tables_at..],
     })
@@ -307,14 +367,46 @@ mod tests {
         assert_eq!(map.faces[2].corners(4), None);
         assert_eq!(map.faces[0].corners(3), None);
         assert_eq!(map.start, (1, 2));
-        let start = map.cell(1, 2).unwrap();
+        let start = map.grid.cell(1, 2).unwrap();
         assert_eq!(
             (start.face(), start.floor(), start.ceiling()),
             (Some(1), 128, 1280)
         );
-        assert_eq!(map.cell(0, 0).unwrap().face(), None);
-        assert_eq!(map.cell(2, 0), None);
-        assert_eq!(map.cell_centre(1, 2), (256, 128, 512));
+        assert_eq!(map.grid.cell(0, 0).unwrap().face(), None);
+        assert_eq!(map.grid.cell(2, 0), None);
+        assert_eq!(map.grid.cell_centre(1, 2), (256, 128, 512));
+        // The grid is centred on 0: x runs from -512 to 512, z from -768 to 768.
+        assert_eq!(
+            map.grid.cell_at(256, 512).map(|(c, x, z)| (*c, x, z)),
+            Some((*start, 256, 256))
+        );
+        assert!(map.grid.cell_at(512, 0).is_none());
+        assert!(map.grid.cell_at(0, -769).is_none());
+        assert_eq!(map.grid.floor_at(300, 600), Some(128));
+        // A ceiling left at 0 is 1536 above the floor.
+        let mut low = *start;
+        low.0[13] = 0;
+        assert_eq!(low.ceiling(), 128 + 1536);
+    }
+
+    #[test]
+    fn raises_half_steps_and_ramps() {
+        let mut data = build::map(&[[0, 0, 0]], &[], 1, 1);
+        let cell = 36 + 8 + 20;
+        data[cell + 11] = 2; // floor 64
+        let mut floor = |kind: u8, x: i32, z: i32| {
+            data[cell + 10] = kind;
+            let map = parse_map(&data).unwrap();
+            // Cell (0, 0) of a 1×1 grid spans -256 to 256: local 0 is world -256.
+            map.grid.floor_at(x - 256, z - 256).unwrap()
+        };
+        assert_eq!(floor(0, 100, 400), 64);
+        assert_eq!((floor(45, 0, 300), floor(45, 0, 200)), (192, 64));
+        assert_eq!((floor(46, 200, 0), floor(46, 300, 0)), (192, 64));
+        assert_eq!((floor(49, 0, 0), floor(49, 0, 400)), (64, 164));
+        assert_eq!((floor(51, 0, 0), floor(51, 400, 0)), (64, 164));
+        assert_eq!((floor(50, 0, 0), floor(50, 400, 0)), (64, -36));
+        assert_eq!((floor(52, 0, 0), floor(52, 0, 400)), (64, -36));
     }
 
     #[test]

@@ -27,7 +27,11 @@ impl ShadeTable {
 
     /// Row `row`, or `None` past the last one.
     pub fn row(&self, row: usize) -> Option<&[u8]> {
-        self.data.chunks_exact(256).nth(row)
+        self.data
+            .as_chunks::<256>()
+            .0
+            .get(row)
+            .map(|r| r.as_slice())
     }
 }
 

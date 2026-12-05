@@ -96,8 +96,8 @@ pub fn check(kind: Kind, data: &[u8]) -> Result<String> {
                 .count();
             format!(
                 "{}×{} cells, {} vertices, {} faces ({damaged} damaged), {} other chunks",
-                map.width,
-                map.depth,
+                map.grid.width,
+                map.grid.depth,
                 map.vertices.len(),
                 map.faces.len(),
                 level.extra.len()

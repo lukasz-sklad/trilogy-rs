@@ -4,7 +4,7 @@
 use crate::{Error, Result};
 
 pub fn parse_vga(data: &[u8]) -> Result<Vec<[u8; 3]>> {
-    if data.is_empty() || data.len() % 3 != 0 {
+    if data.is_empty() || !data.len().is_multiple_of(3) {
         return Err(Error::new(format!(
             "{} bytes is not a whole number of colours",
             data.len()
@@ -18,8 +18,10 @@ pub fn parse_vga(data: &[u8]) -> Result<Vec<[u8; 3]>> {
     }
     let expand = |v: u8| (v << 2) | (v >> 4);
     Ok(data
-        .chunks_exact(3)
-        .map(|c| [expand(c[0]), expand(c[1]), expand(c[2])])
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|c| c.map(expand))
         .collect())
 }
 

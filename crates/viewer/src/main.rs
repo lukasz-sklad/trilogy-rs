@@ -1,10 +1,12 @@
-//! `trilogy-viewer`: walk (fly) through the levels of your own copy of the game.
+//! `trilogy-viewer`: walk or fly through the levels of your own copy of the game.
 //!
-//! Mouse: click to look around (Esc lets go). W A S D or the arrows: move; Space / E up, C / Q down; Shift faster.
-//! N / Page Down: next level, P / Page Up: the one before; R: back to the start.
+//! Mouse: click to look around (Esc lets go). W A S D or the arrows: move; Shift faster. F: fly through walls and
+//! back (Space / E up, C / Q down when flying). N / Page Down: next level, P / Page Up: the one before; R: back to
+//! the start.
 
 mod render;
 mod scene;
+mod walk;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -47,6 +49,9 @@ struct Args {
     /// Picture size for --screenshot
     #[arg(long, default_value = "1280x720", value_parser = parse_size)]
     size: (u32, u32),
+    /// Walk forward this many seconds before --screenshot (to try the walls)
+    #[arg(long)]
+    walk: Option<f32>,
 }
 
 fn parse_numbers<const N: usize>(text: &str, separator: char) -> Result<[f32; N], String> {
@@ -108,14 +113,19 @@ fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
     let scene = scene::build(&map, &pages);
     eprintln!(
         "{path}: {}×{} cells, {} faces drawn, {} left out, {} texture layers",
-        map.width,
-        map.depth,
+        map.grid.width,
+        map.grid.depth,
         map.faces.len() - scene.skipped,
         scene.skipped,
         scene.layers.len()
     );
     Ok(scene)
 }
+
+/// Walking speed, world units a second (a cell is 512); Shift doubles it.
+const WALK_SPEED: f32 = 1536.0;
+/// Flying speed; Shift makes it three times as fast.
+const FLY_SPEED: f32 = 2048.0;
 
 #[derive(Debug, Clone, Copy)]
 struct Camera {
@@ -132,6 +142,22 @@ impl Camera {
             yaw: scene.start_yaw,
             pitch: 0.0,
         }
+    }
+
+    /// Where the camera looks, level with the floor.
+    fn ahead(&self) -> Vec3 {
+        Vec3::new(-self.yaw.sin(), 0.0, self.yaw.cos())
+    }
+
+    /// Walks by `by` (only x and z count), the eye easing to its height over the floor it ends on.
+    fn walk(&mut self, grid: &trilogy_formats::level::Grid, by: Vec3, seconds: f32) {
+        let [x, z] = walk::walk(grid, [self.position.x, self.position.z], [by.x, by.z]);
+        let Some(floor) = walk::floor(grid, [x, z]) else {
+            return;
+        };
+        let eye = floor as f32 + scene::EYE_HEIGHT;
+        let y = eye + (self.position.y - eye) * (-12.0 * seconds).exp();
+        self.position = Vec3::new(x, y, z);
     }
 
     fn forward(&self) -> Vec3 {
@@ -189,6 +215,12 @@ fn screenshot(args: &Args, scene: &Scene, out: &std::path::Path) -> Result<()> {
     if let Some([yaw, pitch]) = args.look {
         camera.yaw = yaw.to_radians();
         camera.pitch = pitch.to_radians();
+    }
+    if let Some(seconds) = args.walk {
+        let tick = 1.0 / 60.0;
+        for _ in 0..(seconds.clamp(0.0, 600.0) / tick) as usize {
+            camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
+        }
     }
     eprintln!(
         "camera at {:?}, yaw {:.0}°, pitch {:.0}°",
@@ -264,6 +296,10 @@ struct App {
     current: usize,
     scene: Scene,
     camera: Camera,
+    /// Walking (false: flying through everything).
+    walking: bool,
+    /// Where flying began: back there when landing somewhere there is no room to stand.
+    took_off: Vec3,
     gpu: Option<Gpu>,
     keys: HashSet<KeyCode>,
     looking: bool,
@@ -274,11 +310,33 @@ struct App {
 impl App {
     fn title(&self) -> String {
         format!(
-            "trilogy-viewer: level {} ({}/{})",
+            "trilogy-viewer: level {} ({}/{}), {} (F: {})",
             code(&self.levels[self.current]),
             self.current + 1,
-            self.levels.len()
+            self.levels.len(),
+            if self.walking { "walking" } else { "flying" },
+            if self.walking { "fly" } else { "walk" },
         )
+    }
+
+    fn reset(&mut self) {
+        self.camera = Camera::at_start(&self.scene);
+        self.took_off = self.camera.position;
+    }
+
+    fn toggle_walking(&mut self) {
+        if self.walking {
+            self.took_off = self.camera.position;
+        } else if !walk::stands(
+            &self.scene.grid,
+            [self.camera.position.x, self.camera.position.z],
+        ) {
+            self.camera.position = self.took_off;
+        }
+        self.walking = !self.walking;
+        if let Some(gpu) = &self.gpu {
+            gpu.window.set_title(&self.title());
+        }
     }
 
     fn switch(&mut self, step: isize) {
@@ -287,7 +345,7 @@ impl App {
         match load_scene(&mut self.game, &self.levels[self.current]) {
             Ok(scene) => {
                 self.scene = scene;
-                self.camera = Camera::at_start(&self.scene);
+                self.reset();
                 if let Some(gpu) = &mut self.gpu {
                     gpu.renderer.load(&gpu.device, &gpu.queue, &self.scene);
                 }
@@ -349,11 +407,18 @@ impl App {
 
     fn update(&mut self, seconds: f32) {
         let held = |codes: &[KeyCode]| codes.iter().any(|c| self.keys.contains(c));
-        let mut speed = 2048.0;
-        if held(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
-            speed *= 3.0;
-        }
-        let forward = self.camera.forward();
+        let fast = held(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        let speed = match (self.walking, fast) {
+            (true, false) => WALK_SPEED,
+            (true, true) => WALK_SPEED * 2.0,
+            (false, false) => FLY_SPEED,
+            (false, true) => FLY_SPEED * 3.0,
+        };
+        let forward = if self.walking {
+            self.camera.ahead()
+        } else {
+            self.camera.forward()
+        };
         let right = forward.cross(Vec3::Y).normalize_or_zero();
         let mut motion = Vec3::ZERO;
         if held(&[KeyCode::KeyW, KeyCode::ArrowUp]) {
@@ -368,13 +433,18 @@ impl App {
         if held(&[KeyCode::KeyA]) {
             motion -= right;
         }
-        if held(&[KeyCode::Space, KeyCode::KeyE]) {
-            motion += Vec3::Y;
+        if self.walking {
+            let by = motion.normalize_or_zero() * speed * seconds;
+            self.camera.walk(&self.scene.grid, by, seconds);
+        } else {
+            if held(&[KeyCode::Space, KeyCode::KeyE]) {
+                motion += Vec3::Y;
+            }
+            if held(&[KeyCode::KeyC, KeyCode::KeyQ]) {
+                motion -= Vec3::Y;
+            }
+            self.camera.position += motion.normalize_or_zero() * speed * seconds;
         }
-        if held(&[KeyCode::KeyC, KeyCode::KeyQ]) {
-            motion -= Vec3::Y;
-        }
-        self.camera.position += motion.normalize_or_zero() * speed * seconds;
         // The arrows turn when the mouse is not looking.
         let turn = 2.0 * seconds;
         if held(&[KeyCode::ArrowLeft]) {
@@ -420,7 +490,8 @@ impl App {
             KeyCode::Escape => event_loop.exit(),
             KeyCode::KeyN | KeyCode::PageDown => self.switch(1),
             KeyCode::KeyP | KeyCode::PageUp => self.switch(-1),
-            KeyCode::KeyR => self.camera = Camera::at_start(&self.scene),
+            KeyCode::KeyR => self.reset(),
+            KeyCode::KeyF => self.toggle_walking(),
             _ => {}
         }
     }
@@ -530,6 +601,8 @@ fn main() -> Result<()> {
         current,
         scene,
         camera,
+        walking: true,
+        took_off: camera.position,
         gpu: None,
         keys: HashSet::new(),
         looking: false,

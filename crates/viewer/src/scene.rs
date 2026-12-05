@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
-use trilogy_formats::level::{Face, Map};
+use trilogy_formats::level::{Face, Grid, Map};
 use trilogy_formats::psxt::{self, Depth, PAGE_SIZE, TextureFile};
 
 /// Eye height above the floor, in world units (a cell is 512).
@@ -34,6 +34,8 @@ pub struct Scene {
     pub start: [f32; 3],
     /// Which way to look at the start, in radians (0 looks along +z): along the longest run of open cells.
     pub start_yaw: f32,
+    /// The cells, for walking.
+    pub grid: Grid,
     /// Faces left out: damaged, or naming a texture the file does not have.
     pub skipped: usize,
 }
@@ -177,14 +179,15 @@ pub fn build(map: &Map, textures: &TextureFile) -> Scene {
     scene.opaque = 0..opaque;
     scene.see_through = opaque..scene.indices.len() as u32;
     scene.layers = placed.pixels;
-    let (x, y, z) = map.cell_centre(map.start.0, map.start.1);
+    let (x, y, z) = map.grid.cell_centre(map.start.0, map.start.1);
     scene.start = [x as f32, y as f32 + EYE_HEIGHT, z as f32];
     scene.start_yaw = open_direction(map);
+    scene.grid = map.grid.clone();
     scene
 }
 
-/// The yaw along which the most cells in a row from the start have a floor. The game stores no start direction
-/// that has been found yet.
+/// The yaw along which the most cells in a row from the start have a floor and are not solid. The game stores no
+/// start direction that has been found yet.
 fn open_direction(map: &Map) -> f32 {
     use std::f32::consts::{FRAC_PI_2, PI};
     // (step in x, step in z, yaw): yaw 0 looks along +z, a quarter turn along -x.
@@ -202,8 +205,8 @@ fn open_direction(map: &Map) -> f32 {
             let (Ok(cx), Ok(cz)) = (u16::try_from(x), u16::try_from(z)) else {
                 return cells;
             };
-            match map.cell(cx, cz) {
-                Some(cell) if cell.face().is_some() => cells += 1,
+            match map.grid.cell(cx, cz) {
+                Some(cell) if cell.face().is_some() && !cell.solid() => cells += 1,
                 _ => return cells,
             }
         }
