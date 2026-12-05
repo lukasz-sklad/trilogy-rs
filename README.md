@@ -20,7 +20,7 @@ z innych projektów.
 
 ## Budowanie
 
-Wymaga Rusta 1.85 lub nowszego.
+Wymaga Rusta 1.88 lub nowszego.
 
 ```sh
 cargo build --release
@@ -36,7 +36,21 @@ cargo run --release -p trilogy-tools -- ls DANE           # lista plików gry
 cargo run --release -p trilogy-tools -- scan DANE         # każdy plik odczytany swoim parserem, podsumowanie
 cargo run --release -p trilogy-tools -- info DANE GFX/FONT1GFX.BND
 cargo run --release -p trilogy-tools -- export DANE out   # tekstury i palety → PNG, dźwięki → WAV, teksty → UTF-8
+cargo run --release -p trilogy-tools -- cat DANE SECT11/L111LEV.MAP > out/L111LEV.MAP   # surowy plik
 ```
+
+## Przeglądarka poziomów
+
+```sh
+cargo run --release -p trilogy-viewer -- DANE                # od pierwszego poziomu
+cargo run --release -p trilogy-viewer -- DANE --level 311    # wybrany poziom
+```
+
+Sterowanie: kliknięcie w okno włącza rozglądanie myszą (Esc je wyłącza, drugi Esc zamyka okno); W A S D albo
+strzałki: ruch (strzałki w lewo i w prawo obracają, gdy mysz nie jest przechwycona); Spacja / E: w górę, C / Q:
+w dół; Shift: szybciej; N / Page Down: następny poziom, P / Page Up: poprzedni; R: powrót na start.
+
+Bez okna, do porównywania i testów: `--screenshot plik.png [--at x,y,z] [--look yaw,pitch] [--size 1280x720]`.
 
 Test na prawdziwych danych uruchamia się tylko po podaniu ścieżki (w CI danych nie ma):
 
@@ -51,12 +65,13 @@ TRILOGY_DATA=/ścieżka/do/obrazu.dmg cargo test -p trilogy-tools --test real_da
 | `crates/formats` | parsery formatów (kontenery IFF, strony tekstur PSXT, banki sprite'ów i modeli, poziomy, palety VGA, tablice cieniowania, dźwięki, teksty CP850). Czyste funkcje na bajtach, budują się też do wasm32 |
 | `crates/vfs` | skąd pochodzą pliki: folder, obraz ISO 9660 (sektory 2048 i 2352), arkusz cue, pamięć (przeglądarka) |
 | `crates/tools` | `trilogy-tools`: lista, sprawdzanie i eksport danych |
+| `crates/viewer` | `trilogy-viewer`: przeglądarka poziomów (wgpu: Vulkan, DX12, Metal) |
 
 ## Plan
 
 0. Szkielet repozytorium, CI (Linux, Windows, wasm32) ✅
 1. Odczyt danych z obrazu płyty, eksport do PNG/WAV ✅
-2. Przeglądarka poziomów (wgpu): chodzenie kamerą po poziomie na Decku i w przeglądarce
+2. Przeglądarka poziomów (wgpu): chodzenie kamerą po poziomie na Decku i w przeglądarce (w toku: działa natywnie)
 3. Gracz i świat: ruch, kolizje, drzwi, windy, przełączniki, przedmioty, HUD, odprawy, hasła
 4. Wrogowie i walka: sprite'y, AI, bronie, pociski, Królowa
 5. Dźwięk i filmy (Duck TrueMotion 1)

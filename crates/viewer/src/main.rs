@@ -1,0 +1,545 @@
+//! `trilogy-viewer`: walk (fly) through the levels of your own copy of the game.
+//!
+//! Mouse: click to look around (Esc lets go). W A S D or the arrows: move; Space / E up, C / Q down; Shift faster.
+//! N / Page Down: next level, P / Page Up: the one before; R: back to the start.
+
+mod render;
+mod scene;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::Parser;
+use glam::camera::rh::{proj, view};
+use glam::{Mat4, Vec3};
+use trilogy_formats::{level, psxt};
+use trilogy_vfs::{GameData, Source};
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+use render::Renderer;
+use scene::Scene;
+
+/// Walk through the levels of your own copy of the game. DATA is a folder (an installed copy or a copied CD),
+/// a CD image (.iso, .dmg, .bin) or its cue sheet.
+#[derive(Parser)]
+#[command(name = "trilogy-viewer", version)]
+struct Args {
+    data: PathBuf,
+    /// The level to open, by its number (111 is the first)
+    #[arg(long)]
+    level: Option<String>,
+    /// Draw one frame into this PNG file and quit, without a window
+    #[arg(long)]
+    screenshot: Option<PathBuf>,
+    /// Where to look from for --screenshot: x,y,z in world units (default: the start)
+    #[arg(long, value_parser = parse_triple, allow_hyphen_values = true)]
+    at: Option<[f32; 3]>,
+    /// Which way to look for --screenshot: yaw,pitch in degrees
+    #[arg(long, value_parser = parse_pair, allow_hyphen_values = true)]
+    look: Option<[f32; 2]>,
+    /// Picture size for --screenshot
+    #[arg(long, default_value = "1280x720", value_parser = parse_size)]
+    size: (u32, u32),
+}
+
+fn parse_numbers<const N: usize>(text: &str, separator: char) -> Result<[f32; N], String> {
+    let numbers: Vec<f32> = text
+        .split(separator)
+        .map(|n| n.trim().parse::<f32>().map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    numbers
+        .try_into()
+        .map_err(|_| format!("{N} numbers wanted, separated by '{separator}'"))
+}
+
+fn parse_triple(text: &str) -> Result<[f32; 3], String> {
+    parse_numbers(text, ',')
+}
+
+fn parse_pair(text: &str) -> Result<[f32; 2], String> {
+    parse_numbers(text, ',')
+}
+
+fn parse_size(text: &str) -> Result<(u32, u32), String> {
+    let [w, h] = parse_numbers::<2>(text, 'x')?;
+    if !(16.0..=8192.0).contains(&w) || !(16.0..=8192.0).contains(&h) {
+        return Err("16 to 8192 pixels each way".into());
+    }
+    Ok((w as u32, h as u32))
+}
+
+/// The game's levels: `SECTnn/LnnnLEV.MAP`, in order.
+fn levels(game: &GameData) -> Vec<String> {
+    game.files()
+        .into_iter()
+        .filter(|f| {
+            let name = f.rsplit('/').next().unwrap_or(f);
+            name.len() == 11 && name.starts_with('L') && name.ends_with("LEV.MAP")
+        })
+        .collect()
+}
+
+/// The level's number, `111` for `SECT11/L111LEV.MAP`.
+fn code(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.get(1..4).unwrap_or(name)
+}
+
+fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
+    let data = game.read(path)?;
+    let file = level::parse(&data).with_context(|| format!("reading {path}"))?;
+    let map = level::parse_map(file.map).with_context(|| format!("reading {path}"))?;
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let code = code(path);
+    let textures = ["BIN", "B16"]
+        .iter()
+        .map(|extension| format!("{folder}/{code}GFX.{extension}"))
+        .find(|candidate| game.files().contains(candidate))
+        .ok_or_else(|| anyhow!("no textures for {path} ({folder}/{code}GFX.BIN)"))?;
+    let pages =
+        psxt::parse(&game.read(&textures)?).with_context(|| format!("reading {textures}"))?;
+    let scene = scene::build(&map, &pages);
+    eprintln!(
+        "{path}: {}×{} cells, {} faces drawn, {} left out, {} texture layers",
+        map.width,
+        map.depth,
+        map.faces.len() - scene.skipped,
+        scene.skipped,
+        scene.layers.len()
+    );
+    Ok(scene)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Camera {
+    position: Vec3,
+    /// Radians; 0 looks along +z.
+    yaw: f32,
+    pitch: f32,
+}
+
+impl Camera {
+    fn at_start(scene: &Scene) -> Self {
+        Self {
+            position: Vec3::from(scene.start),
+            yaw: scene.start_yaw,
+            pitch: 0.0,
+        }
+    }
+
+    fn forward(&self) -> Vec3 {
+        Vec3::new(
+            -self.yaw.sin() * self.pitch.cos(),
+            self.pitch.sin(),
+            self.yaw.cos() * self.pitch.cos(),
+        )
+    }
+
+    fn view_projection(&self, size: (u32, u32)) -> Mat4 {
+        let aspect = size.0 as f32 / size.1.max(1) as f32;
+        // wgpu's clip space is DirectX's: y up, depth 0 to 1.
+        let projection = proj::directx::perspective(70f32.to_radians(), aspect, 16.0, 60_000.0);
+        projection * view::look_to_mat4(self.position, self.forward(), Vec3::Y)
+    }
+}
+
+fn adapter_name(adapter: &wgpu::Adapter) -> String {
+    let info = adapter.get_info();
+    format!("{} ({:?})", info.name, info.backend)
+}
+
+/// Draws one frame without a window and writes it as a PNG.
+fn screenshot(args: &Args, scene: &Scene, out: &std::path::Path) -> Result<()> {
+    let instance = wgpu::Instance::default();
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .context("no graphics adapter")?;
+    eprintln!("drawing with {}", adapter_name(&adapter));
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let (width, height) = args.size;
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("screenshot"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let mut renderer = Renderer::new(&device, format);
+    renderer.load(&device, &queue, scene);
+    let mut camera = Camera::at_start(scene);
+    if let Some(at) = args.at {
+        camera.position = Vec3::from(at);
+    }
+    if let Some([yaw, pitch]) = args.look {
+        camera.yaw = yaw.to_radians();
+        camera.pitch = pitch.to_radians();
+    }
+    eprintln!(
+        "camera at {:?}, yaw {:.0}°, pitch {:.0}°",
+        camera.position.to_array(),
+        camera.yaw.to_degrees(),
+        camera.pitch.to_degrees()
+    );
+    let view = target.create_view(&Default::default());
+    renderer.draw(
+        &device,
+        &queue,
+        &view,
+        (width, height),
+        camera.view_projection((width, height)),
+        camera.position.to_array(),
+    );
+    let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: u64::from(row) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(height),
+            },
+        },
+        target.size(),
+    );
+    queue.submit([encoder.finish()]);
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    let mapped = slice.get_mapped_range()?;
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for line in mapped.chunks(row as usize).take(height as usize) {
+        pixels.extend_from_slice(&line[..(width * 4) as usize]);
+    }
+    if let Some(folder) = out.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let file = std::io::BufWriter::new(std::fs::File::create(out)?);
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&pixels)?;
+    writer.finish()?;
+    eprintln!("wrote {}", out.display());
+    Ok(())
+}
+
+struct Gpu {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    renderer: Renderer,
+}
+
+struct App {
+    game: GameData,
+    levels: Vec<String>,
+    current: usize,
+    scene: Scene,
+    camera: Camera,
+    gpu: Option<Gpu>,
+    keys: HashSet<KeyCode>,
+    looking: bool,
+    last_frame: Instant,
+    error: Option<anyhow::Error>,
+}
+
+impl App {
+    fn title(&self) -> String {
+        format!(
+            "trilogy-viewer: level {} ({}/{})",
+            code(&self.levels[self.current]),
+            self.current + 1,
+            self.levels.len()
+        )
+    }
+
+    fn switch(&mut self, step: isize) {
+        let count = self.levels.len() as isize;
+        self.current = (self.current as isize + step).rem_euclid(count) as usize;
+        match load_scene(&mut self.game, &self.levels[self.current]) {
+            Ok(scene) => {
+                self.scene = scene;
+                self.camera = Camera::at_start(&self.scene);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.renderer.load(&gpu.device, &gpu.queue, &self.scene);
+                }
+            }
+            Err(error) => eprintln!("{error:#}"),
+        }
+        if let Some(gpu) = &self.gpu {
+            gpu.window.set_title(&self.title());
+        }
+    }
+
+    fn set_looking(&mut self, looking: bool) {
+        let Some(gpu) = &self.gpu else { return };
+        let grabbed = !looking
+            || gpu.window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
+            || gpu.window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
+        if !looking {
+            let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
+        }
+        gpu.window.set_cursor_visible(!looking);
+        self.looking = looking && grabbed;
+    }
+
+    fn start_gpu(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        let window = Arc::new(
+            event_loop.create_window(
+                Window::default_attributes()
+                    .with_title(self.title())
+                    .with_inner_size(winit::dpi::LogicalSize::new(1280, 800)),
+            )?,
+        );
+        let instance = wgpu::Instance::default();
+        let surface = instance.create_surface(window.clone())?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .context("no graphics adapter for this window")?;
+        eprintln!("drawing with {}", adapter_name(&adapter));
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let size = window.inner_size();
+        let config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or_else(|| anyhow!("the window cannot be drawn into"))?;
+        surface.configure(&device, &config);
+        let mut renderer = Renderer::new(&device, config.format);
+        renderer.load(&device, &queue, &self.scene);
+        self.gpu = Some(Gpu {
+            window,
+            surface,
+            device,
+            queue,
+            config,
+            renderer,
+        });
+        Ok(())
+    }
+
+    fn update(&mut self, seconds: f32) {
+        let held = |codes: &[KeyCode]| codes.iter().any(|c| self.keys.contains(c));
+        let mut speed = 2048.0;
+        if held(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+            speed *= 3.0;
+        }
+        let forward = self.camera.forward();
+        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        let mut motion = Vec3::ZERO;
+        if held(&[KeyCode::KeyW, KeyCode::ArrowUp]) {
+            motion += forward;
+        }
+        if held(&[KeyCode::KeyS, KeyCode::ArrowDown]) {
+            motion -= forward;
+        }
+        if held(&[KeyCode::KeyD]) {
+            motion += right;
+        }
+        if held(&[KeyCode::KeyA]) {
+            motion -= right;
+        }
+        if held(&[KeyCode::Space, KeyCode::KeyE]) {
+            motion += Vec3::Y;
+        }
+        if held(&[KeyCode::KeyC, KeyCode::KeyQ]) {
+            motion -= Vec3::Y;
+        }
+        self.camera.position += motion.normalize_or_zero() * speed * seconds;
+        // The arrows turn when the mouse is not looking.
+        let turn = 2.0 * seconds;
+        if held(&[KeyCode::ArrowLeft]) {
+            self.camera.yaw -= turn;
+        }
+        if held(&[KeyCode::ArrowRight]) {
+            self.camera.yaw += turn;
+        }
+    }
+
+    fn draw(&mut self) {
+        let Some(gpu) = &mut self.gpu else { return };
+        let frame = match gpu.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                gpu.surface.configure(&gpu.device, &gpu.config);
+                frame
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                gpu.surface.configure(&gpu.device, &gpu.config);
+                return;
+            }
+            // Minimised, behind other windows, or slow: try at the next frame.
+            _ => return,
+        };
+        let view = frame.texture.create_view(&Default::default());
+        let size = (gpu.config.width, gpu.config.height);
+        gpu.renderer.draw(
+            &gpu.device,
+            &gpu.queue,
+            &view,
+            size,
+            self.camera.view_projection(size),
+            self.camera.position.to_array(),
+        );
+        gpu.window.pre_present_notify();
+        gpu.queue.present(frame);
+    }
+
+    fn pressed(&mut self, event_loop: &ActiveEventLoop, key: KeyCode) {
+        match key {
+            KeyCode::Escape if self.looking => self.set_looking(false),
+            KeyCode::Escape => event_loop.exit(),
+            KeyCode::KeyN | KeyCode::PageDown => self.switch(1),
+            KeyCode::KeyP | KeyCode::PageUp => self.switch(-1),
+            KeyCode::KeyR => self.camera = Camera::at_start(&self.scene),
+            _ => {}
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_none()
+            && let Err(error) = self.start_gpu(event_loop)
+        {
+            self.error = Some(error);
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(gpu) = &mut self.gpu
+                    && size.width > 0
+                    && size.height > 0
+                {
+                    gpu.config.width = size.width;
+                    gpu.config.height = size.height;
+                    gpu.surface.configure(&gpu.device, &gpu.config);
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(key),
+                        state,
+                        repeat,
+                        ..
+                    },
+                ..
+            } => match state {
+                ElementState::Pressed => {
+                    self.keys.insert(key);
+                    if !repeat {
+                        self.pressed(event_loop, key);
+                    }
+                }
+                ElementState::Released => {
+                    self.keys.remove(&key);
+                }
+            },
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => self.set_looking(true),
+            WindowEvent::Focused(false) => {
+                self.keys.clear();
+                self.set_looking(false);
+            }
+            WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let seconds = (now - self.last_frame).as_secs_f32().min(0.1);
+                self.last_frame = now;
+                self.update(seconds);
+                self.draw();
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event
+            && self.looking
+        {
+            self.camera.yaw += delta.0 as f32 * 0.003;
+            self.camera.pitch = (self.camera.pitch - delta.1 as f32 * 0.003).clamp(-1.5, 1.5);
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let mut game = trilogy_vfs::open_game(&args.data)?;
+    let levels = levels(&game);
+    if levels.is_empty() {
+        bail!("no levels in {}", game.describe());
+    }
+    let current = match &args.level {
+        Some(wanted) => levels
+            .iter()
+            .position(|l| code(l).eq_ignore_ascii_case(wanted))
+            .ok_or_else(|| {
+                let codes: Vec<&str> = levels.iter().map(|l| code(l)).collect();
+                anyhow!("no level {wanted}; there are {}", codes.join(" "))
+            })?,
+        None => 0,
+    };
+    let scene = load_scene(&mut game, &levels[current])?;
+    if let Some(out) = &args.screenshot {
+        return screenshot(&args, &scene, out);
+    }
+    let camera = Camera::at_start(&scene);
+    let mut app = App {
+        game,
+        levels,
+        current,
+        scene,
+        camera,
+        gpu: None,
+        keys: HashSet::new(),
+        looking: false,
+        last_frame: Instant::now(),
+        error: None,
+    };
+    let event_loop = EventLoop::new()?;
+    event_loop.run_app(&mut app)?;
+    match app.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
