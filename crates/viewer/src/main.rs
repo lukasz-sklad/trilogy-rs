@@ -2,7 +2,7 @@
 //!
 //! Mouse: click to look around (Esc lets go). W A S D or the arrows: move; Shift faster. F: fly through walls and
 //! back (Space / E up, C / Q down when flying). N / Page Down: next level, P / Page Up: the one before; R: back to
-//! the start.
+//! the start. F11 or Alt+Enter: full screen.
 
 mod render;
 mod scene;
@@ -23,7 +23,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use render::Renderer;
 use scene::Scene;
@@ -52,6 +52,9 @@ struct Args {
     /// Walk forward this many seconds before --screenshot (to try the walls)
     #[arg(long)]
     walk: Option<f32>,
+    /// Open full screen (F11 or Alt+Enter switches)
+    #[arg(long)]
+    fullscreen: bool,
 }
 
 fn parse_numbers<const N: usize>(text: &str, separator: char) -> Result<[f32; N], String> {
@@ -301,6 +304,8 @@ struct App {
     /// Where flying began: back there when landing somewhere there is no room to stand.
     took_off: Vec3,
     gpu: Option<Gpu>,
+    /// Whether the window opens full screen.
+    fullscreen: bool,
     keys: HashSet<KeyCode>,
     looking: bool,
     last_frame: Instant,
@@ -369,12 +374,23 @@ impl App {
         self.looking = looking && grabbed;
     }
 
+    fn toggle_fullscreen(&self) {
+        if let Some(gpu) = &self.gpu {
+            let full = gpu.window.fullscreen().is_some();
+            gpu.window
+                .set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
+        }
+    }
+
     fn start_gpu(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        // Maximised: the picture is drawn at the window's size, so a larger window is a sharper picture.
         let window = Arc::new(
             event_loop.create_window(
                 Window::default_attributes()
                     .with_title(self.title())
-                    .with_inner_size(winit::dpi::LogicalSize::new(1280, 800)),
+                    .with_inner_size(winit::dpi::LogicalSize::new(1280, 800))
+                    .with_maximized(true)
+                    .with_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None))),
             )?,
         );
         let instance = wgpu::Instance::default();
@@ -485,7 +501,12 @@ impl App {
     }
 
     fn pressed(&mut self, event_loop: &ActiveEventLoop, key: KeyCode) {
+        let alt = [KeyCode::AltLeft, KeyCode::AltRight]
+            .iter()
+            .any(|k| self.keys.contains(k));
         match key {
+            KeyCode::F11 => self.toggle_fullscreen(),
+            KeyCode::Enter | KeyCode::NumpadEnter if alt => self.toggle_fullscreen(),
             KeyCode::Escape if self.looking => self.set_looking(false),
             KeyCode::Escape => event_loop.exit(),
             KeyCode::KeyN | KeyCode::PageDown => self.switch(1),
@@ -604,6 +625,7 @@ fn main() -> Result<()> {
         walking: true,
         took_off: camera.position,
         gpu: None,
+        fullscreen: args.fullscreen,
         keys: HashSet::new(),
         looking: false,
         last_frame: Instant::now(),
