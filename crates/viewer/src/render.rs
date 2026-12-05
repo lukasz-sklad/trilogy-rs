@@ -238,7 +238,7 @@ impl Renderer {
             vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("vertices"),
                 contents: bytemuck::cast_slice(vertices),
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             }),
             indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("indices"),
@@ -249,6 +249,16 @@ impl Renderer {
             see_through: scene.see_through.clone(),
             bind_group,
         });
+    }
+
+    /// Replaces vertices of the level, from vertex `first` on: a door that moved.
+    pub fn write_vertices(&self, queue: &wgpu::Queue, first: usize, vertices: &[Vertex]) {
+        if let Some(level) = &self.level
+            && !vertices.is_empty()
+        {
+            let offset = (first * std::mem::size_of::<Vertex>()) as u64;
+            queue.write_buffer(&level.vertices, offset, bytemuck::cast_slice(vertices));
+        }
     }
 
     /// Draws the level seen through `view_projection` from `eye` into `target`, `size` pixels.

@@ -47,7 +47,8 @@ cargo run --release -p trilogy-viewer -- DANE --level 311    # wybrany poziom
 ```
 
 Sterowanie: kliknięcie w okno włącza rozglądanie myszą (Esc je wyłącza, drugi Esc zamyka okno); W A S D albo
-strzałki: ruch (strzałki w lewo i w prawo obracają, gdy mysz nie jest przechwycona); Shift: szybciej; F: latanie
+strzałki: ruch (strzałki w lewo i w prawo obracają, gdy mysz nie jest przechwycona); Shift: szybciej; Spacja:
+otwarcie drzwi, przy których się stoi; F: latanie
 przez ściany i z powrotem do chodzenia (w locie Spacja / E: w górę, C / Q: w dół); N / Page Down: następny poziom,
 P / Page Up: poprzedni; R: powrót na start; F11 albo Alt+Enter: pełny ekran.
 
@@ -55,11 +56,14 @@ Okno otwiera się zmaksymalizowane, z `--fullscreen` od razu na pełnym ekranie.
 okna.
 
 Chodzi się jak w grze: ściany i ukośne ściany zatrzymują, stopień wyższy niż 256 jednostek (pół komórki) też, za
-niski sufit też, z każdej wysokości można zeskoczyć. Drzwi jeszcze się nie otwierają: są otwarte albo zamknięte tak,
-jak zapisano je w mapie.
+niski sufit też, z każdej wysokości można zeskoczyć. Drzwi (modele `Dnnn` z pliku poziomu) jadą w górę po wciśnięciu
+Spacji i zamykają się po czasie zapisanym w poziomie, kiedy nikt w nich nie stoi; część zostaje otwarta na stałe.
+Zamki i przełączniki przyjdą z logiką gry: na razie otwierają się wszystkie drzwi.
+
+Tytuł okna podaje numer poziomu, tryb i komórkę, w której się stoi (przydaje się do zgłaszania miejsc).
 
 Bez okna, do porównywania i testów: `--screenshot plik.png [--at x,y,z] [--look yaw,pitch] [--walk sekundy]
-[--size 1280x720]`.
+[--size 1280x720]` (`--walk` idzie naprzód i otwiera drzwi po drodze).
 
 Test na prawdziwych danych uruchamia się tylko po podaniu ścieżki (w CI danych nie ma):
 

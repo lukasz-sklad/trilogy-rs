@@ -1,14 +1,15 @@
 //! `trilogy-viewer`: walk or fly through the levels of your own copy of the game.
 //!
-//! Mouse: click to look around (Esc lets go). W A S D or the arrows: move; Shift faster. F: fly through walls and
-//! back (Space / E up, C / Q down when flying). N / Page Down: next level, P / Page Up: the one before; R: back to
+//! Mouse: click to look around (Esc lets go). W A S D or the arrows: move; Shift faster; Space: open a door. F: fly
+//! through walls and back (Space / E up, C / Q down when flying). N / Page Down: next level, P / Page Up: the one before; R: back to
 //! the start. F11 or Alt+Enter: full screen.
 
+mod doors;
 mod render;
 mod scene;
 mod walk;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -49,7 +50,7 @@ struct Args {
     /// Picture size for --screenshot
     #[arg(long, default_value = "1280x720", value_parser = parse_size)]
     size: (u32, u32),
-    /// Walk forward this many seconds before --screenshot (to try the walls)
+    /// Walk forward this many seconds before --screenshot, opening doors on the way (to try walls and doors)
     #[arg(long)]
     walk: Option<f32>,
     /// Open full screen (F11 or Alt+Enter switches)
@@ -113,13 +114,31 @@ fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
         .ok_or_else(|| anyhow!("no textures for {path} ({folder}/{code}GFX.BIN)"))?;
     let pages =
         psxt::parse(&game.read(&textures)?).with_context(|| format!("reading {textures}"))?;
-    let scene = scene::build(&map, &pages);
+    let doors = map.doors().unwrap_or_else(|error| {
+        eprintln!("{path}: doors not read: {error}");
+        Vec::new()
+    });
+    let mut models = HashMap::new();
+    for door in &doors {
+        if models.contains_key(&door.model) {
+            continue;
+        }
+        match file.door_model(door.model).map(level::parse_model) {
+            Some(Ok(model)) => {
+                models.insert(door.model, model);
+            }
+            Some(Err(error)) => eprintln!("{path}: door model {}: {error}", door.model),
+            None => {}
+        }
+    }
+    let scene = scene::build(&map, &doors, &models, &pages);
     eprintln!(
-        "{path}: {}×{} cells, {} faces drawn, {} left out, {} texture layers",
+        "{path}: {}×{} cells, {} triangles, {} faces left out, {} doors, {} texture layers",
         map.grid.width,
         map.grid.depth,
-        map.faces.len() - scene.skipped,
+        scene.indices.len() / 3,
         scene.skipped,
+        scene.doors.len(),
         scene.layers.len()
     );
     Ok(scene)
@@ -150,6 +169,30 @@ impl Camera {
     /// Where the camera looks, level with the floor.
     fn ahead(&self) -> Vec3 {
         Vec3::new(-self.yaw.sin(), 0.0, self.yaw.cos())
+    }
+
+    /// Opens the doors within reach.
+    fn open_doors(&self, scene: &mut Scene) {
+        let at = [self.position.x, self.position.z];
+        for door in &mut scene.doors {
+            door.try_open(at);
+        }
+    }
+
+    /// Moves the doors on, those the camera stands in kept open; `moved` hears of each door that moved.
+    fn doors(
+        &self,
+        scene: &mut Scene,
+        seconds: f32,
+        mut moved: impl FnMut(&doors::Door, &[scene::Vertex]),
+    ) {
+        let at = [self.position.x, self.position.z];
+        for door in &mut scene.doors {
+            if door.update(seconds, at, &mut scene.grid) {
+                door.place(&mut scene.vertices);
+                moved(door, &scene.vertices[door.vertices.clone()]);
+            }
+        }
     }
 
     /// Walks by `by` (only x and z count), the eye easing to its height over the floor it ends on.
@@ -185,7 +228,7 @@ fn adapter_name(adapter: &wgpu::Adapter) -> String {
 }
 
 /// Draws one frame without a window and writes it as a PNG.
-fn screenshot(args: &Args, scene: &Scene, out: &std::path::Path) -> Result<()> {
+fn screenshot(args: &Args, scene: &mut Scene, out: &std::path::Path) -> Result<()> {
     let instance = wgpu::Instance::default();
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
@@ -209,8 +252,6 @@ fn screenshot(args: &Args, scene: &Scene, out: &std::path::Path) -> Result<()> {
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    let mut renderer = Renderer::new(&device, format);
-    renderer.load(&device, &queue, scene);
     let mut camera = Camera::at_start(scene);
     if let Some(at) = args.at {
         camera.position = Vec3::from(at);
@@ -222,9 +263,13 @@ fn screenshot(args: &Args, scene: &Scene, out: &std::path::Path) -> Result<()> {
     if let Some(seconds) = args.walk {
         let tick = 1.0 / 60.0;
         for _ in 0..(seconds.clamp(0.0, 600.0) / tick) as usize {
+            camera.open_doors(scene);
+            camera.doors(scene, tick, |_, _| {});
             camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
         }
     }
+    let mut renderer = Renderer::new(&device, format);
+    renderer.load(&device, &queue, scene);
     eprintln!(
         "camera at {:?}, yaw {:.0}°, pitch {:.0}°",
         camera.position.to_array(),
@@ -303,6 +348,8 @@ struct App {
     walking: bool,
     /// Where flying began: back there when landing somewhere there is no room to stand.
     took_off: Vec3,
+    /// The cell the title names.
+    cell: Option<(u16, u16)>,
     gpu: Option<Gpu>,
     /// Whether the window opens full screen.
     fullscreen: bool,
@@ -321,7 +368,10 @@ impl App {
             self.levels.len(),
             if self.walking { "walking" } else { "flying" },
             if self.walking { "fly" } else { "walk" },
-        )
+        ) + &self
+            .cell
+            .map(|(x, z)| format!(", cell {x},{z}"))
+            .unwrap_or_default()
     }
 
     fn reset(&mut self) {
@@ -461,6 +511,24 @@ impl App {
             }
             self.camera.position += motion.normalize_or_zero() * speed * seconds;
         }
+        let gpu = &self.gpu;
+        self.camera
+            .doors(&mut self.scene, seconds, |door, vertices| {
+                if let Some(gpu) = gpu {
+                    gpu.renderer
+                        .write_vertices(&gpu.queue, door.vertices.start, vertices);
+                }
+            });
+        let cell = self
+            .scene
+            .grid
+            .locate(self.camera.position.x as i32, self.camera.position.z as i32);
+        if cell != self.cell {
+            self.cell = cell;
+            if let Some(gpu) = &self.gpu {
+                gpu.window.set_title(&self.title());
+            }
+        }
         // The arrows turn when the mouse is not looking.
         let turn = 2.0 * seconds;
         if held(&[KeyCode::ArrowLeft]) {
@@ -513,6 +581,7 @@ impl App {
             KeyCode::KeyP | KeyCode::PageUp => self.switch(-1),
             KeyCode::KeyR => self.reset(),
             KeyCode::KeyF => self.toggle_walking(),
+            KeyCode::Space if self.walking => self.camera.open_doors(&mut self.scene),
             _ => {}
         }
     }
@@ -611,9 +680,9 @@ fn main() -> Result<()> {
             })?,
         None => 0,
     };
-    let scene = load_scene(&mut game, &levels[current])?;
+    let mut scene = load_scene(&mut game, &levels[current])?;
     if let Some(out) = &args.screenshot {
-        return screenshot(&args, &scene, out);
+        return screenshot(&args, &mut scene, out);
     }
     let camera = Camera::at_start(&scene);
     let mut app = App {
@@ -624,6 +693,7 @@ fn main() -> Result<()> {
         camera,
         walking: true,
         took_off: camera.position,
+        cell: None,
         gpu: None,
         fullscreen: args.fullscreen,
         keys: HashSet::new(),

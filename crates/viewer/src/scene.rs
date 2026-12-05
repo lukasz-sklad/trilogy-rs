@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
-use trilogy_formats::level::{Face, Grid, Map};
+use trilogy_formats::level::{self, Face, Grid, Map, Model};
+
+use crate::doors::Door;
 use trilogy_formats::psxt::{self, Depth, PAGE_SIZE, TextureFile};
 
 /// Eye height above the floor, in world units (a cell is 512).
@@ -34,8 +36,10 @@ pub struct Scene {
     pub start: [f32; 3],
     /// Which way to look at the start, in radians (0 looks along +z): along the longest run of open cells.
     pub start_yaw: f32,
-    /// The cells, for walking.
+    /// The cells, for walking; doors change them as they open and close.
     pub grid: Grid,
+    /// The doors, their models among `vertices`.
+    pub doors: Vec<Door>,
     /// Faces left out: damaged, or naming a texture the file does not have.
     pub skipped: usize,
 }
@@ -131,48 +135,126 @@ fn slope_shade(points: &[[f32; 3]]) -> f32 {
     0.8 + 0.2 * (normal[1] / length).abs()
 }
 
-pub fn build(map: &Map, textures: &TextureFile) -> Scene {
+/// Adds a face whose corners are where `point` puts the vertices it names. Returns false, adding nothing, for a
+/// damaged face or one naming a texture the file does not have.
+fn add_face(
+    scene: &mut Scene,
+    see_through: &mut Vec<u32>,
+    textures: &mut Textures,
+    face: &Face,
+    vertices: &[level::Vertex],
+    point: impl Fn(level::Vertex) -> [f32; 3],
+) -> bool {
+    let Some((corners, count)) = face.corners(vertices.len()) else {
+        return false;
+    };
+    let Some(texture) = textures.place(face.texture) else {
+        return false;
+    };
+    let points: Vec<[f32; 3]> = corners[..count]
+        .iter()
+        .map(|&i| point(vertices[usize::from(i)]))
+        .collect();
+    let shade = slope_shade(&points);
+    let uvs = corner_uvs(face, count, texture);
+    let first = scene.vertices.len() as u32;
+    scene
+        .vertices
+        .extend(points.iter().zip(uvs).map(|(&position, uv)| Vertex {
+            position,
+            uv,
+            layer: texture.layer,
+            shade,
+        }));
+    let triangles: &[u32] = if count == 3 {
+        &[0, 1, 2]
+    } else {
+        &[0, 1, 2, 0, 2, 3]
+    };
+    let target = if face.see_through() {
+        see_through
+    } else {
+        &mut scene.indices
+    };
+    target.extend(triangles.iter().map(|i| first + i));
+    true
+}
+
+/// How far above the floor a door's model stands.
+const DOOR_RAISED: f32 = 16.0;
+
+/// The scene of a level: its map, its doors with the models they name (by [`level::Door::model`]; a door without
+/// one still closes its cells) and its textures.
+pub fn build(
+    map: &Map,
+    doors: &[level::Door],
+    models: &HashMap<u8, Model>,
+    textures: &TextureFile,
+) -> Scene {
     let mut placed = Textures::new(textures);
-    let mut scene = Scene::default();
+    let mut scene = Scene {
+        grid: map.grid.clone(),
+        ..Scene::default()
+    };
     let mut see_through = Vec::new();
     for face in &map.faces {
-        let Some((corners, count)) = face.corners(map.vertices.len()) else {
+        let point = |v: level::Vertex| [f32::from(v.x), f32::from(v.y), f32::from(v.z)];
+        if !add_face(
+            &mut scene,
+            &mut see_through,
+            &mut placed,
+            face,
+            &map.vertices,
+            point,
+        ) {
             scene.skipped += 1;
+        }
+    }
+    for record in doors {
+        let Some(floor) = scene
+            .grid
+            .cell(u16::from(record.cell.0), u16::from(record.cell.1))
+            .map(|c| c.floor())
+        else {
             continue;
         };
-        let Some(texture) = placed.place(face.texture) else {
-            scene.skipped += 1;
-            continue;
+        let (x, z) = record.centre(&scene.grid);
+        // The model turns by eighths of a turn; at 4 it is as stored.
+        let angle = std::f32::consts::PI - f32::from(record.rotation) * std::f32::consts::FRAC_PI_4;
+        let (sin, cos) = angle.sin_cos();
+        let point = |v: level::Vertex| {
+            let (vx, vz) = (f32::from(v.x), f32::from(v.z));
+            [
+                x as f32 + vx * cos + vz * sin,
+                floor as f32 + DOOR_RAISED + f32::from(v.y),
+                z as f32 - vx * sin + vz * cos,
+            ]
         };
-        let points: Vec<[f32; 3]> = corners[..count]
+        let first = scene.vertices.len();
+        if let Some(model) = models.get(&record.model) {
+            for face in &model.faces {
+                if !add_face(
+                    &mut scene,
+                    &mut see_through,
+                    &mut placed,
+                    face,
+                    &model.vertices,
+                    point,
+                ) {
+                    scene.skipped += 1;
+                }
+            }
+        }
+        let range = first..scene.vertices.len();
+        let shut = scene.vertices[range.clone()]
             .iter()
-            .map(|&i| {
-                let v = map.vertices[usize::from(i)];
-                [f32::from(v.x), f32::from(v.y), f32::from(v.z)]
-            })
+            .map(|v| v.position[1])
             .collect();
-        let shade = slope_shade(&points);
-        let uvs = corner_uvs(face, count, texture);
-        let first = scene.vertices.len() as u32;
-        scene
-            .vertices
-            .extend(points.iter().zip(uvs).map(|(&position, uv)| Vertex {
-                position,
-                uv,
-                layer: texture.layer,
-                shade,
-            }));
-        let triangles: &[u32] = if count == 3 {
-            &[0, 1, 2]
-        } else {
-            &[0, 1, 2, 0, 2, 3]
-        };
-        let target = if face.see_through() {
-            &mut see_through
-        } else {
-            &mut scene.indices
-        };
-        target.extend(triangles.iter().map(|i| first + i));
+        if let Some(door) = Door::new(record, &scene.grid, range, shut) {
+            door.set_cells(&mut scene.grid);
+            door.place(&mut scene.vertices);
+            scene.doors.push(door);
+        }
     }
     let opaque = scene.indices.len() as u32;
     scene.indices.extend(see_through);
@@ -182,7 +264,6 @@ pub fn build(map: &Map, textures: &TextureFile) -> Scene {
     let (x, y, z) = map.grid.cell_centre(map.start.0, map.start.1);
     scene.start = [x as f32, y as f32 + EYE_HEIGHT, z as f32];
     scene.start_yaw = open_direction(map);
-    scene.grid = map.grid.clone();
     scene
 }
 
@@ -258,7 +339,7 @@ mod tests {
         ];
         let data = build::map(&vertices, &faces, 1, 1);
         let map = level::parse_map(&data).unwrap();
-        let scene = build(&map, &texture_file());
+        let scene = build(&map, &[], &HashMap::new(), &texture_file());
         assert_eq!(scene.skipped, 2);
         assert_eq!(scene.vertices.len(), 4 + 3 + 4 + 4);
         assert_eq!(scene.layers.len(), 1);
@@ -278,6 +359,42 @@ mod tests {
         assert_eq!(scene.vertices[0].shade, 1.0);
         assert!(scene.vertices[4].shade < 1.0);
         assert_eq!(scene.start, [0.0, EYE_HEIGHT, 0.0]);
+    }
+
+    #[test]
+    fn places_door_models_and_closes_their_cells() {
+        let mut data = build::map(&[[0, 0, 0]], &[], 6, 6);
+        // A shut door at cell (2, 3) along x, turned as stored (4), model 1, and one with no model.
+        build::doors(
+            &mut data,
+            &[[2, 3, 0, 0, 1, 0, 4, 1], [0, 0, 64, 0, 0, 0, 0, 7]],
+        );
+        let map = level::parse_map(&data).unwrap();
+        let doors = map.doors().unwrap();
+        let model = level::parse_model(&build::model(
+            &[[-512, 0, 0], [512, 0, 0], [512, 1024, 0], [-512, 1024, 0]],
+            &[([0, 1, 2, 3], 0, 0)],
+        ))
+        .unwrap();
+        let models = HashMap::from([(1, model)]);
+        let scene = build(&map, &doors, &models, &texture_file());
+        assert_eq!(scene.doors.len(), 2);
+        let door = &scene.doors[0];
+        assert_eq!(door.vertices, 0..4);
+        // Its middle is (0, 256): cell (2, 3) is centred on (-256, 256), the door 256 further along x.
+        assert_eq!(scene.vertices[0].position, [-512.0, DOOR_RAISED, 256.0]);
+        assert_eq!(
+            scene.vertices[2].position,
+            [512.0, DOOR_RAISED + 1024.0, 256.0]
+        );
+        assert_eq!(scene.opaque, 0..6);
+        for x in 1..=4 {
+            assert!(scene.grid.cell(x, 3).unwrap().solid());
+        }
+        assert!(!scene.grid.cell(0, 3).unwrap().solid());
+        // The second starts open: its cells (along x from -1, the first outside the grid) let the player through.
+        assert_eq!(scene.doors[1].vertices, 4..4);
+        assert!(!scene.grid.cell(0, 0).unwrap().solid());
     }
 
     #[test]
