@@ -8,6 +8,10 @@ use std::io::{self, Read, Seek, SeekFrom};
 use crate::{Source, normalize, not_found};
 
 const SECTOR: usize = 2048;
+/// More folders than any CD holds: a bigger tree is a damaged or hostile image.
+const MAX_FOLDERS: usize = 10_000;
+/// A directory this large (hundreds of thousands of entries) is a damaged size field.
+const MAX_DIRECTORY: u32 = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
@@ -45,6 +49,8 @@ pub struct IsoSource<R> {
     layout: Layout,
     name: String,
     volume: String,
+    /// The image's length in bytes, to check extents against before reading them.
+    length: u64,
     files: BTreeMap<String, Extent>,
 }
 
@@ -73,11 +79,13 @@ impl<R: Read + Seek> IsoSource<R> {
             .trim_matches(|c: char| c == '\0' || c.is_whitespace())
             .to_owned();
         let root = &primary[156..190];
+        let length = reader.seek(SeekFrom::End(0))?;
         let mut source = Self {
             reader,
             layout,
             name,
             volume,
+            length,
             files: BTreeMap::new(),
         };
         source.walk(Extent {
@@ -100,8 +108,19 @@ impl<R: Read + Seek> IsoSource<R> {
         let mut pending = vec![(String::new(), root)];
         let mut seen = HashSet::new();
         while let Some((prefix, folder)) = pending.pop() {
-            if !seen.insert(folder.lba) || seen.len() > 10_000 {
-                continue;
+            if !seen.insert(folder.lba) {
+                continue; // a loop, or a folder linked twice
+            }
+            if seen.len() > MAX_FOLDERS {
+                return Err(invalid(format!(
+                    "more than {MAX_FOLDERS} folders: a damaged image?"
+                )));
+            }
+            if folder.size > MAX_DIRECTORY {
+                return Err(invalid(format!(
+                    "folder {prefix:?} claims {} bytes: a damaged image?",
+                    folder.size
+                )));
             }
             let data = self.read_extent(folder)?;
             let mut at = 0;
@@ -138,17 +157,35 @@ impl<R: Read + Seek> IsoSource<R> {
         Ok(())
     }
 
+    /// The extent's bytes, after checking that the image holds them, so that a damaged size cannot ask for
+    /// gigabytes of memory.
     fn read_extent(&mut self, extent: Extent) -> io::Result<Vec<u8>> {
+        let (lba, size) = (u64::from(extent.lba), u64::from(extent.size));
+        let sectors = size.div_ceil(SECTOR as u64);
+        let sector_size = self.layout.sector_size();
+        let end = match (self.layout, sectors) {
+            (_, 0) => 0,
+            (Layout::Cooked2048, _) => lba * sector_size + size,
+            // Whole sectors are read, the user data of the last one included.
+            _ => (lba + sectors - 1) * sector_size + self.layout.data_offset() + SECTOR as u64,
+        };
+        if end > self.length {
+            return Err(invalid(format!(
+                "{size} bytes at sector {lba} run past the end of {} ({} bytes)",
+                self.name, self.length
+            )));
+        }
         let size = extent.size as usize;
+        let mut data = Vec::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| invalid(format!("no memory for {size} bytes")))?;
         if self.layout == Layout::Cooked2048 {
-            self.reader
-                .seek(SeekFrom::Start(extent.lba as u64 * 2048))?;
-            let mut data = vec![0; size];
+            self.reader.seek(SeekFrom::Start(lba * sector_size))?;
+            data.resize(size, 0);
             self.reader.read_exact(&mut data)?;
             return Ok(data);
         }
-        let mut data = Vec::with_capacity(size);
-        let mut lba = extent.lba as u64;
+        let mut lba = lba;
         while data.len() < size {
             let sector = read_sector(&mut self.reader, self.layout, lba)?;
             let take = (size - data.len()).min(SECTOR);
@@ -320,6 +357,25 @@ mod tests {
             assert_eq!(iso.layout(), layout);
             assert_eq!(iso.read("CD/BIG.BIN").unwrap()[4095], 7);
         }
+    }
+
+    #[test]
+    fn refuses_extents_past_the_end() {
+        let mut image = sample();
+        // Give README.TXT's record in the root folder (sector 18) a size of 4 GiB - 1.
+        let mut at = 18 * 2048;
+        while &image[at + 33..at + 45] != b"README.TXT;1" {
+            at += image[at] as usize;
+        }
+        image[at + 10..at + 14].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut iso = IsoSource::new(Cursor::new(image.clone()), "big".into()).unwrap();
+        assert_eq!(
+            iso.read("README.TXT").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // The same size on the root folder itself.
+        image[16 * 2048 + 156 + 10..16 * 2048 + 156 + 14].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(IsoSource::new(Cursor::new(image), "big root".into()).is_err());
     }
 
     #[test]

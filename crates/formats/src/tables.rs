@@ -10,7 +10,7 @@ pub struct ShadeTable {
 
 impl ShadeTable {
     pub fn parse(data: &[u8], rows: usize) -> Result<Self> {
-        if data.len() != rows * 256 {
+        if rows.checked_mul(256) != Some(data.len()) {
             return Err(Error::new(format!(
                 "{} bytes, expected {rows} rows of 256",
                 data.len()
@@ -25,8 +25,9 @@ impl ShadeTable {
         self.data.len() / 256
     }
 
-    pub fn row(&self, row: usize) -> &[u8] {
-        &self.data[row * 256..(row + 1) * 256]
+    /// Row `row`, or `None` past the last one.
+    pub fn row(&self, row: usize) -> Option<&[u8]> {
+        self.data.chunks_exact(256).nth(row)
     }
 }
 
@@ -41,7 +42,9 @@ mod tests {
     fn checks_the_size() {
         let table = ShadeTable::parse(&[1; 512], 2).unwrap();
         assert_eq!(table.rows(), 2);
-        assert_eq!(table.row(1).len(), 256);
+        assert_eq!(table.row(1).map(<[u8]>::len), Some(256));
+        assert_eq!(table.row(2), None);
+        assert!(ShadeTable::parse(&[], usize::MAX).is_err());
         assert!(ShadeTable::parse(&[0; 300], 2).is_err());
     }
 }

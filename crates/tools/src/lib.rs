@@ -1,9 +1,10 @@
 //! The work behind `trilogy-tools`, as a library so the tests can run it on a real copy of the game.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::BufWriter;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use trilogy_formats::classify::{self, Kind};
@@ -32,16 +33,27 @@ pub struct ScanReport {
     pub failed: Vec<Finding>,
 }
 
-/// Reads every file of the game data with the reader its kind calls for.
+/// Reads every file of the game data with the reader its kind calls for. A file that cannot be read is
+/// reported as failed, and the scan goes on.
 pub fn scan(source: &mut dyn Source) -> Result<ScanReport> {
     let mut report = ScanReport::default();
     for path in source.files() {
-        let data = source
-            .read(&path)
-            .with_context(|| format!("reading {path}"))?;
-        let kind = classify::classify(&path, &data);
+        let data = source.read(&path);
+        let kind = classify::classify(&path, data.as_deref().unwrap_or_default());
         let tally = report.by_kind.entry(kind).or_default();
         tally.files += 1;
+        let data = match data {
+            Ok(data) => data,
+            Err(error) => {
+                tally.failed += 1;
+                report.failed.push(Finding {
+                    path,
+                    kind,
+                    note: format!("not read: {error}"),
+                });
+                continue;
+            }
+        };
         tally.bytes += data.len() as u64;
         match classify::check(kind, &data) {
             Ok(note) => report.passed.push(Finding { path, kind, note }),
@@ -64,18 +76,41 @@ pub struct ExportReport {
     pub skipped: usize,
 }
 
+/// `path` as a path under `out`, or `None` if a part of it could leave `out` or name a drive or a stream
+/// (`..`, `C:`, a root).
+fn inside(out: &Path, path: &str) -> Option<PathBuf> {
+    let mut target = out.to_path_buf();
+    for part in path.split('/') {
+        let mut components = Path::new(part).components();
+        let plain = matches!(components.next(), Some(Component::Normal(_)))
+            && components.next().is_none()
+            && !part.contains([':', '\\']);
+        if !plain {
+            return None;
+        }
+        target.push(part);
+    }
+    Some(target)
+}
+
 /// Writes what can be looked at or listened to into `out`, mirroring the data's folders: texture pages and
-/// palettes as PNG, sounds as WAV (at `rate`), texts as UTF-8.
+/// palettes as PNG, sounds as WAV (at `rate`), texts as UTF-8. Nothing is written outside `out`: a file whose
+/// name would lead there is skipped.
 pub fn export(source: &mut dyn Source, out: &Path, rate: u32) -> Result<ExportReport> {
     let mut report = ExportReport::default();
     for path in source.files() {
+        let Some(target) = inside(out, &path) else {
+            report.skipped += 1;
+            continue;
+        };
         let data = source
             .read(&path)
             .with_context(|| format!("reading {path}"))?;
-        let target = path
-            .split('/')
-            .fold(out.to_path_buf(), |p, part| p.join(part));
-        let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", target.display()));
+        let with = |suffix: &str| {
+            let mut name = OsString::from(target.as_os_str());
+            name.push(suffix);
+            PathBuf::from(name)
+        };
         let written = match classify::classify(&path, &data) {
             Kind::TexturePages => {
                 let file = psxt::parse(&data).with_context(|| format!("reading {path}"))?;
@@ -101,7 +136,10 @@ pub fn export(source: &mut dyn Source, out: &Path, rate: u32) -> Result<ExportRe
                 write_png(&with(".png"), width, height, &pixels)?;
                 1
             }
-            Kind::Sound => write(&with(".wav"), &sound::wav(&data, rate))?,
+            Kind::Sound => {
+                let wav = sound::wav(&data, rate).with_context(|| format!("reading {path}"))?;
+                write(&with(".wav"), &wav)?
+            }
             Kind::SoundList | Kind::MissionText | Kind::Credits => {
                 write(&with(".utf8.txt"), text::decode_cp850(&data).as_bytes())?
             }
@@ -198,5 +236,56 @@ mod tests {
         assert!(out.join("PALS").join("TEST.PAL.png").is_file());
         assert!(out.join("SFX").join("0001TEST.RAW.wav").is_file());
         fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn export_stays_inside_its_folder() {
+        let out = Path::new("out");
+        assert_eq!(
+            inside(out, "SFX/A.RAW"),
+            Some(out.join("SFX").join("A.RAW"))
+        );
+        for path in [
+            "C:/A.RAW",
+            "SFX/C:A.RAW",
+            "A\\..\\B.RAW",
+            "/A.RAW",
+            "../A.RAW",
+            "SFX/..",
+        ] {
+            assert_eq!(inside(out, path), None, "{path}");
+        }
+    }
+
+    /// A source with one file that cannot be read.
+    struct Broken(MemorySource);
+
+    impl Source for Broken {
+        fn files(&self) -> Vec<String> {
+            let mut files = self.0.files();
+            files.push("SFX/GONE.RAW".into());
+            files
+        }
+        fn read(&mut self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.0.read(path)
+        }
+        fn describe(&self) -> String {
+            "broken".into()
+        }
+    }
+
+    #[test]
+    fn scan_goes_on_after_a_read_error() {
+        let report = scan(&mut Broken(sample())).unwrap();
+        assert_eq!(report.passed.len(), 3);
+        assert_eq!(report.failed.len(), 2);
+        let gone = report
+            .failed
+            .iter()
+            .find(|f| f.path == "SFX/GONE.RAW")
+            .unwrap();
+        assert_eq!(gone.kind, Kind::Sound);
+        assert!(gone.note.starts_with("not read"));
+        assert_eq!(report.by_kind[&Kind::Sound].failed, 1);
     }
 }

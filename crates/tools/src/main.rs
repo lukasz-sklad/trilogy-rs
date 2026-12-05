@@ -33,7 +33,11 @@ enum Command {
         data: PathBuf,
         out: PathBuf,
         /// Sample rate for the sound effects (the files do not store it)
-        #[arg(long, default_value_t = sound::DEFAULT_RATE)]
+        #[arg(
+            long,
+            default_value_t = sound::DEFAULT_RATE,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
         rate: u32,
     },
 }
@@ -96,10 +100,16 @@ fn run(cli: Cli) -> Result<bool> {
             let bytes = game.read(&path)?;
             let kind = classify::classify(&path, &bytes);
             println!("{path}: {} bytes, {kind:?}", bytes.len());
-            match classify::check(kind, &bytes) {
-                Ok(note) => println!("  {note}"),
-                Err(error) => println!("  not read: {error}"),
-            }
+            let read = match classify::check(kind, &bytes) {
+                Ok(note) => {
+                    println!("  {note}");
+                    true
+                }
+                Err(error) => {
+                    println!("  not read: {error}");
+                    false
+                }
+            };
             if let Ok(form) = iff::parse(&bytes) {
                 println!("  FORM {}", iff::fourcc(&form.kind));
                 for chunk in &form.chunks {
@@ -117,6 +127,7 @@ fn run(cli: Cli) -> Result<bool> {
                     );
                 }
             }
+            return Ok(read);
         }
         Command::Export { data, out, rate } => {
             let mut game = trilogy_vfs::open_game(&data)?;

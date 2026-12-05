@@ -105,14 +105,19 @@ pub fn parse(data: &[u8]) -> Result<TextureFile> {
 
 /// A palette chunk: the number of banks (32-bit), then each bank's colours (16-bit each).
 fn palette_banks(data: &[u8], colors: usize) -> Result<Vec<Vec<u16>>> {
-    let count = u32le(data, 0)? as usize;
-    let needed = 4 + count * colors * 2;
-    if count == 0 || needed > data.len() {
+    let count = u32le(data, 0)?;
+    let fits = usize::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(colors * 2))
+        .and_then(|size| size.checked_add(4))
+        .is_some_and(|needed| needed <= data.len());
+    if count == 0 || !fits {
         return Err(Error::new(format!(
-            "{count} banks of {colors} colours need {needed} bytes, it has {}",
+            "{count} banks of {colors} colours do not fit in {} bytes",
             data.len()
         )));
     }
+    let count = count as usize; // fits in the data, so in usize
     (0..count)
         .map(|bank| {
             (0..colors)
@@ -211,6 +216,21 @@ mod tests {
         let pixels = page.to_rgba(0);
         assert_eq!(&pixels[0..4], &[0, 0, 0, 0]);
         assert_eq!(&pixels[4..8], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn rejects_bank_counts_that_cannot_fit() {
+        // 0x0080_0000 banks of 256 two-byte colours is 2^32 bytes: it wrapped to 0 in 32-bit arithmetic.
+        for (count, colors) in [
+            (0x0080_0000u32, 256),
+            (0x0800_0000, 16),
+            (u32::MAX, 256),
+            (0, 16),
+        ] {
+            let mut data = count.to_le_bytes().to_vec();
+            data.extend([0; 32]);
+            assert!(palette_banks(&data, colors).is_err(), "{count} banks");
+        }
     }
 
     #[test]

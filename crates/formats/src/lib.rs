@@ -41,7 +41,8 @@ impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn bytes<const N: usize>(data: &[u8], at: usize) -> Result<[u8; N]> {
-    data.get(at..at + N)
+    at.checked_add(N)
+        .and_then(|end| data.get(at..end))
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| {
             Error::new(format!(

@@ -6,10 +6,21 @@ use crate::{Error, Result};
 
 pub const DEFAULT_RATE: u32 = 11_025;
 
-/// Unsigned 8-bit mono PCM as a WAV file.
-pub fn wav(samples: &[u8], rate: u32) -> Vec<u8> {
+/// Unsigned 8-bit mono PCM as a WAV file. Fails on a rate of 0 or more samples than a WAV header can count.
+pub fn wav(samples: &[u8], rate: u32) -> Result<Vec<u8>> {
+    if rate == 0 {
+        return Err(Error::new("a sample rate of 0 Hz"));
+    }
+    let length = u32::try_from(samples.len()).ok();
+    let (Some(length), Some(riff_size)) =
+        (length, length.and_then(|n| n.checked_add(36 + (n & 1))))
+    else {
+        return Err(Error::new(format!(
+            "{} samples do not fit in a WAV file",
+            samples.len()
+        )));
+    };
     let mut out = Vec::with_capacity(44 + samples.len() + 1);
-    let riff_size = 36 + samples.len() as u32 + (samples.len() as u32 & 1);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&riff_size.to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
@@ -21,12 +32,12 @@ pub fn wav(samples: &[u8], rate: u32) -> Vec<u8> {
     out.extend_from_slice(&1u16.to_le_bytes()); // bytes a frame
     out.extend_from_slice(&8u16.to_le_bytes()); // bits a sample
     out.extend_from_slice(b"data");
-    out.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(samples);
     if samples.len() % 2 == 1 {
         out.push(0);
     }
-    out
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,11 +76,13 @@ mod tests {
 
     #[test]
     fn writes_a_wav_header() {
-        let out = wav(&[0x80, 0x90, 0x70], 22050);
+        let out = wav(&[0x80, 0x90, 0x70], 22050).unwrap();
         assert_eq!(&out[..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 40);
         assert_eq!(u32::from_le_bytes(out[24..28].try_into().unwrap()), 22050);
         assert_eq!(u32::from_le_bytes(out[40..44].try_into().unwrap()), 3);
         assert_eq!(out.len(), 48);
+        assert!(wav(&[0x80], 0).is_err());
     }
 
     #[test]

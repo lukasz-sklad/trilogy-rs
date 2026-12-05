@@ -19,14 +19,16 @@ pub trait Source {
     fn describe(&self) -> String;
 }
 
-/// A path as sources store it: upper case, `/` separators, no ISO version (`;1`) or empty parts.
+/// A path as sources store it: upper case, `/` separators, no ISO version (`;1`), no trailing dots (`NOEXT.`)
+/// and no empty parts. A part made only of dots (`.`, `..`) is dropped, so a path never climbs out of its
+/// source. Normalising twice gives the same path.
 pub fn normalize(path: &str) -> String {
     path.split(['/', '\\'])
-        .filter(|part| !part.is_empty() && *part != ".")
         .map(|part| {
             let part = part.split_once(';').map_or(part, |(name, _)| name);
-            part.strip_suffix('.').unwrap_or(part).to_ascii_uppercase()
+            part.trim_end_matches('.').to_ascii_uppercase()
         })
+        .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -136,6 +138,23 @@ mod tests {
             "CD/GFX/FONT1GFX.BND"
         );
         assert_eq!(normalize("/a//b/./NOEXT."), "A/B/NOEXT");
+        assert_eq!(normalize("../x/../A../B"), "X/A/B");
+        for path in [
+            "A../B",
+            "..\\..\\C.;1",
+            "X.Y..;2/Z",
+            "...",
+            "SECT11/L111LEV.MAP",
+        ] {
+            let once = normalize(path);
+            assert_eq!(normalize(&once), once, "{path}");
+            assert!(
+                once.is_empty()
+                    || once
+                        .split('/')
+                        .all(|part| !part.is_empty() && !part.ends_with('.'))
+            );
+        }
     }
 
     #[test]

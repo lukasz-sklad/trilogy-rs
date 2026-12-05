@@ -36,7 +36,9 @@ pub fn classify(path: &str, data: &[u8]) -> Kind {
             if extension == "MAP" {
                 return Kind::Level;
             }
-            return if data.get(12) == Some(&b'M') {
+            // A bank holds models when it has `Mnnn` entries; colour tables (`Cnnn`) may come first.
+            let models = iff::parse(data).is_ok_and(|form| !form.numbered(b"M").is_empty());
+            return if models {
                 Kind::ModelBank
             } else {
                 Kind::SpriteBank
@@ -151,6 +153,13 @@ mod tests {
         );
         assert_eq!(
             classify("GFX/X.BND", &iff::build(b"0001", &[(b"M000", &[0])])),
+            Kind::ModelBank
+        );
+        assert_eq!(
+            classify(
+                "GFX/X.B16",
+                &iff::build(b"0001", &[(b"C000", &[0]), (b"M000", &[0])])
+            ),
             Kind::ModelBank
         );
         assert_eq!(classify("SFX/111SFX.TXT", b"x"), Kind::SoundList);

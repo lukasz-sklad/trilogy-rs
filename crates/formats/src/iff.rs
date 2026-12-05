@@ -25,13 +25,22 @@ pub fn parse(data: &[u8]) -> Result<Form<'_>> {
     if !is_form(data) {
         return Err(Error::new("not a FORM container"));
     }
-    let end = u32be(data, 4)? as usize + 8;
-    if end > data.len() {
+    let size = u32be(data, 4)?;
+    if size < 4 {
         return Err(Error::new(format!(
-            "FORM declares {end} bytes, the data has {}",
-            data.len()
+            "FORM declares {size} bytes, too few for its kind"
         )));
     }
+    let end = usize::try_from(size)
+        .ok()
+        .and_then(|size| size.checked_add(8))
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| {
+            Error::new(format!(
+                "FORM declares {size} bytes after its header, the data has {}",
+                data.len() - 8
+            ))
+        })?;
     let kind = data[8..12].try_into().expect("12 bytes checked");
     let mut chunks = Vec::new();
     let mut at = 12;
@@ -56,6 +65,13 @@ pub fn parse(data: &[u8]) -> Result<Form<'_>> {
             data: &data[start..stop],
         });
         at = stop + (size & 1);
+        if at > end {
+            return Err(Error::new(format!(
+                "chunk {} at offset {} has an odd size and no pad byte at offset {stop}",
+                fourcc(&id),
+                start - 8
+            )));
+        }
     }
     Ok(Form { kind, chunks })
 }
@@ -113,6 +129,21 @@ pub fn build(kind: &FourCc, chunks: &[(&FourCc, &[u8])]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_damaged_sizes() {
+        // A size that overflows the end offset, one too small for the kind, and an odd chunk without its pad byte.
+        let mut huge = b"FORM\xff\xff\xff\xffPSXT".to_vec();
+        huge.extend([0; 8]);
+        assert!(parse(&huge).is_err());
+        assert!(parse(b"FORM\0\0\0\x03PSXT").is_err());
+        let unpadded = b"FORM\0\0\0\x0dTESTABCD\0\0\0\x01x";
+        assert!(parse(unpadded).is_err());
+        let padded = b"FORM\0\0\0\x0eTESTABCD\0\0\0\x01x\0";
+        assert_eq!(padded.len(), 22);
+        assert_eq!(parse(padded).unwrap().chunks[0].data, b"x");
+        assert!(parse(b"FORM\0\0\0\x04TEST").unwrap().chunks.is_empty());
+    }
 
     #[test]
     fn reads_chunks_with_padding() {
