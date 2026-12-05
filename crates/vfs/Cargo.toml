@@ -1,0 +1,10 @@
+[package]
+name = "trilogy-vfs"
+description = "Where the game's files come from: a folder, a CD image, its cue sheet, or memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

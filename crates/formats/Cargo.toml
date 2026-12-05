@@ -1,0 +1,10 @@
+[package]
+name = "trilogy-formats"
+description = "Readers for the data files of the 1996 PC release: pure functions over bytes, no file system"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
