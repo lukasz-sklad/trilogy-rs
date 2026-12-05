@@ -1,0 +1,21 @@
+[package]
+name = "trilogy-tools"
+description = "Inspect, check and export the data of your own copy of the game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "trilogy-tools"
+path = "src/main.rs"
+
+[dependencies]
+trilogy-formats.workspace = true
+trilogy-vfs.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+png.workspace = true
+
+[lints]
+workspace = true
