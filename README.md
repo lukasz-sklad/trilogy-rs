@@ -1,0 +1,80 @@
+# trilogy-rs
+
+Własny silnik w Rust do gry *Alien Trilogy* (Probe/Acclaim, 1996). Celem jest uruchamianie gry z **Twojej własnej
+kopii** na Linuksie (w tym Steam Decku), Windowsie, macOS i w przeglądarce (WebGPU). Grafika idzie przez
+[wgpu](https://wgpu.rs): Vulkan na Linuksie, DX12 na Windowsie, Metal na macOS, WebGPU/WebGL2 w przeglądarce.
+
+> **Repozytorium nie zawiera i nigdy nie będzie zawierać plików gry.** Program czyta je z Twojej kopii (płyta,
+> obraz płyty albo zainstalowany folder). Nie commituj danych gry ani niczego, co z nich wyeksportowano: `.gitignore`
+> blokuje typowe rozszerzenia, a katalogi `data/` i `out/` są na to przeznaczone.
+
+Logika gry jest pisana od nowa na podstawie obserwacji oryginału i formatów plików. Nie jest tłumaczeniem kodu
+z innych projektów.
+
+## Obsługiwane dane
+
+| Wydanie | Stan |
+| --- | --- |
+| PC (DOS) 1996: płyta, obraz `.iso`/`.dmg`, arkusz cue (np. `.dat`), zainstalowany folder | odczyt wszystkich plików |
+| PlayStation (BIN/CUE) | czytnik obrazów obsługuje sektory 2352 B; formaty PS1 w planach |
+
+## Budowanie
+
+Wymaga Rusta 1.85 lub nowszego.
+
+```sh
+cargo build --release
+cargo test --workspace
+```
+
+## Narzędzia
+
+`DANE` to folder z grą, obraz płyty albo jego arkusz cue.
+
+```sh
+cargo run --release -p trilogy-tools -- ls DANE           # lista plików gry
+cargo run --release -p trilogy-tools -- scan DANE         # każdy plik odczytany swoim parserem, podsumowanie
+cargo run --release -p trilogy-tools -- info DANE GFX/FONT1GFX.BND
+cargo run --release -p trilogy-tools -- export DANE out   # tekstury i palety → PNG, dźwięki → WAV, teksty → UTF-8
+```
+
+Test na prawdziwych danych uruchamia się tylko po podaniu ścieżki (w CI danych nie ma):
+
+```sh
+TRILOGY_DATA=/ścieżka/do/obrazu.dmg cargo test -p trilogy-tools --test real_data
+```
+
+## Struktura
+
+| Crate | Zawartość |
+| --- | --- |
+| `crates/formats` | parsery formatów (kontenery IFF, strony tekstur PSXT, banki sprite'ów i modeli, poziomy, palety VGA, tablice cieniowania, dźwięki, teksty CP850). Czyste funkcje na bajtach, budują się też do wasm32 |
+| `crates/vfs` | skąd pochodzą pliki: folder, obraz ISO 9660 (sektory 2048 i 2352), arkusz cue, pamięć (przeglądarka) |
+| `crates/tools` | `trilogy-tools`: lista, sprawdzanie i eksport danych |
+
+## Plan
+
+0. Szkielet repozytorium, CI (Linux, Windows, wasm32) ✅
+1. Odczyt danych z obrazu płyty, eksport do PNG/WAV ✅
+2. Przeglądarka poziomów (wgpu): chodzenie kamerą po poziomie na Decku i w przeglądarce
+3. Gracz i świat: ruch, kolizje, drzwi, windy, przełączniki, przedmioty, HUD, odprawy, hasła
+4. Wrogowie i walka: sprite'y, AI, bronie, pociski, Królowa
+5. Dźwięk i filmy (Duck TrueMotion 1)
+6. Menu, opcje, zapisy, sterowanie, paczki językowe (w tym polska)
+7. Przeglądarka (WebGPU, pliki z dysku gracza), dopracowanie pod Steam Decka
+8. Dane z PS1, własne mapy i tryby
+
+## Przeglądy kodu
+
+- **CodeRabbit** recenzuje każdy pull request przy otwarciu i przy każdym pushu (`.coderabbit.yaml`, recenzje po polsku).
+- **Cotygodniowy PR zbiorczy**: workflow `weekly-review` w każdy poniedziałek otwiera PR `main → reviewed` ze wszystkim,
+  co przybyło od ostatniego przeglądu. Scalaj go **zwykłym merge commitem** (nie squash ani rebase), żeby następny
+  tydzień pokazywał tylko nowe zmiany.
+- **Claude**: cykliczny przegląd w chmurze.
+
+## Licencja
+
+MIT (patrz `LICENSE`). Licencja obejmuje tylko kod tego repozytorium, nie dane gry.
+
+*Alien Trilogy* i marka *Alien* należą do swoich właścicieli. Ten projekt nie jest z nimi związany i wymaga legalnie
+posiadanej kopii gry.

@@ -1,0 +1,46 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: pl-PL
+tone_instructions: "Rzeczowo i konkretnie, po polsku. Wskazuj błędy z przykładem danych, które je wywołują."
+
+reviews:
+  profile: assertive
+  high_level_summary: true
+  review_status: true
+  poem: false
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    # Recenzja przy każdym pushu do otwartego PR, nie tylko przy otwarciu.
+    auto_incremental_review: true
+    # PR-y do main oraz cotygodniowy PR zbiorczy main → reviewed (.github/workflows/weekly-review.yml).
+    base_branches:
+      - "main"
+      - "reviewed"
+  path_filters:
+    - "!target/**"
+    - "!out/**"
+    - "!data/**"
+    - "!**/*.png"
+    - "!**/*.wav"
+    - "!Cargo.lock"
+  path_instructions:
+    - path: "crates/formats/**"
+      instructions: >-
+        Parsery danych gry: czyste funkcje na bajtach, bez systemu plików ani wątków (muszą się budować do
+        wasm32-unknown-unknown). Dane wejściowe mogą być uszkodzone: żadnych panik, indeksowania poza zakresem
+        ani przepełnień arytmetycznych; błąd ma mówić, co i gdzie jest nie tak.
+    - path: "crates/vfs/**"
+      instructions: >-
+        Źródła plików (folder, obraz ISO 9660, cue, pamięć). Sprawdzaj obsługę uszkodzonych obrazów, pętli
+        w katalogach i ścieżek spoza obrazu.
+    - path: "**/*.rs"
+      instructions: >-
+        Repozytorium nie może zawierać danych gry ani niczego z nich wyeksportowanego: testy mają używać
+        syntetycznych danych. Zgłaszaj każdy plik binarny lub osadzone dane, które mogą pochodzić z gry.
+  tools:
+    clippy:
+      enabled: true
+
+chat:
+  auto_reply: true

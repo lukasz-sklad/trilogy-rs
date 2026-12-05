@@ -1,0 +1,15 @@
+/target
+# Never commit game data, or anything exported or generated from it.
+/data/
+/out/
+*.iso
+*.dmg
+*.bin
+*.cue
+*.chd
+*.img
+*.ogg
+*.raw
+*.avi
+*.png
+*.wav
