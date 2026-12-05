@@ -28,6 +28,8 @@ enum Command {
     },
     /// Show one file: its kind, what its reader found and its chunks
     Info { data: PathBuf, file: String },
+    /// Write one file's bytes, unchanged, to standard output
+    Cat { data: PathBuf, file: String },
     /// Write texture pages and palettes as PNG, sounds as WAV and texts as UTF-8 into OUT
     Export {
         data: PathBuf,
@@ -128,6 +130,11 @@ fn run(cli: Cli) -> Result<bool> {
                 }
             }
             return Ok(read);
+        }
+        Command::Cat { data, file } => {
+            let mut game = trilogy_vfs::open_game(&data)?;
+            let bytes = game.read(&file)?;
+            std::io::Write::write_all(&mut std::io::stdout().lock(), &bytes)?;
         }
         Command::Export { data, out, rate } => {
             let mut game = trilogy_vfs::open_game(&data)?;

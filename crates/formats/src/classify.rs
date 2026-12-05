@@ -88,11 +88,19 @@ pub fn check(kind: Kind, data: &[u8]) -> Result<String> {
         }
         Kind::Level => {
             let level = level::parse(data)?;
-            let extra: Vec<_> = level.extra.iter().map(|c| iff::fourcc(&c.id)).collect();
+            let map = level::parse_map(level.map)?;
+            let damaged = map
+                .faces
+                .iter()
+                .filter(|f| f.corners(map.vertices.len()).is_none())
+                .count();
             format!(
-                "map {} bytes, other chunks {}",
-                level.map.len(),
-                extra.join(" ")
+                "{}×{} cells, {} vertices, {} faces ({damaged} damaged), {} other chunks",
+                map.width,
+                map.depth,
+                map.vertices.len(),
+                map.faces.len(),
+                level.extra.len()
             )
         }
         Kind::VgaPalette => format!("{} colours", palette::parse_vga(data)?.len()),
