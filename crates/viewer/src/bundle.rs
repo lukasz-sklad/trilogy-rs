@@ -93,6 +93,26 @@ pub fn make(
     out: &Path,
     progress: impl FnMut(usize, usize),
 ) -> Result<()> {
+    make_with(appimage, copy, out, progress, opens)
+}
+
+/// Whether the game in the file at `path` opens as the viewer opens it: the level it starts at, with all it needs.
+fn opens(path: &Path) -> Result<()> {
+    let mut game = trilogy_vfs::open_game(path)?;
+    let levels = crate::app::levels(&game);
+    let first = crate::app::find_level(&levels, None)?;
+    crate::app::load_scene(&mut game, &levels[first])?;
+    Ok(())
+}
+
+/// [`make`], with what tells whether the game in the file made opens, before it is put in place.
+fn make_with(
+    appimage: &Path,
+    copy: &Path,
+    out: &Path,
+    progress: impl FnMut(usize, usize),
+    check: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     let mut game = trilogy_vfs::open_game(copy)?;
     // An AppImage whose game would not open is not made (nor put in place of one that does).
     if crate::app::levels(&game).is_empty() {
@@ -133,6 +153,9 @@ pub fn make(
         trilogy_vfs::pack::write(&mut game, &files, &mut file, progress)?;
         let file = file.into_inner().map_err(|error| error.into_error())?;
         file.sync_all()?;
+        drop(file);
+        // One that works is not put aside for one whose game does not open.
+        check(&part).context("the game in it does not open")?;
         fs::rename(&part, out).with_context(|| format!("naming it {}", out.display()))?;
         Ok(())
     })();
@@ -151,7 +174,11 @@ fn private_file(path: &Path) -> std::io::Result<File> {
     let file = options.open(path)?;
     // As asked, whatever the umask took away when it was made.
     #[cfg(unix)]
-    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    if let Err(error) = file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
     Ok(file)
 }
 
@@ -235,6 +262,12 @@ mod tests {
         assert_eq!(update_information(&damaged), None);
     }
 
+    /// The game is found in the file made (the synthetic copy has no level to load).
+    fn packed(path: &Path) -> Result<()> {
+        trilogy_vfs::open_game(path)?;
+        Ok(())
+    }
+
     #[test]
     fn makes_an_appimage_with_the_game_packed_at_its_end() {
         let folder = std::env::temp_dir().join(format!("trilogy-bundle-{}", std::process::id()));
@@ -250,7 +283,7 @@ mod tests {
         fs::write(&appimage, elf_with_update_information()).unwrap();
         let out = folder.join(FILE_NAME);
         let mut steps = 0;
-        make(&appimage, &copy, &out, |_, _| steps += 1).unwrap();
+        make_with(&appimage, &copy, &out, |_, _| steps += 1, packed).unwrap();
         assert_eq!(steps, 2);
         let parts = fs::read_dir(&folder)
             .unwrap()
@@ -282,13 +315,31 @@ mod tests {
         );
         // Made again from the one with the game: the game is not packed twice.
         let again = folder.join("again.AppImage");
-        make(&out, &copy, &again, |_, _| {}).unwrap();
+        make_with(&out, &copy, &again, |_, _| {}, packed).unwrap();
         assert_eq!(fs::read(&again).unwrap().len(), made.len());
         // A copy with no levels in it is not made into one.
         fs::remove_file(copy.join("SECT11/L111LEV.MAP")).unwrap();
-        let error = make(&appimage, &copy, &again, |_, _| {}).unwrap_err();
+        let error = make_with(&appimage, &copy, &again, |_, _| {}, packed).unwrap_err();
         assert!(format!("{error}").contains("no levels"));
         assert_eq!(fs::read(&again).unwrap().len(), made.len());
+        // Nor is one whose game does not open: the one there stays, and nothing is left beside it.
+        fs::write(copy.join("SECT11/L111LEV.MAP"), b"map").unwrap();
+        let error = make_with(
+            &appimage,
+            &copy,
+            &again,
+            |_, _| {},
+            |_| bail!("no textures"),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("does not open: no textures"));
+        assert_eq!(fs::read(&again).unwrap().len(), made.len());
+        let parts = fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .count();
+        assert_eq!(parts, 0);
         fs::remove_dir_all(&folder).unwrap();
     }
 }
