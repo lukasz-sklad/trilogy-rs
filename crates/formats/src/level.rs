@@ -7,8 +7,10 @@
 //! (four 32-bit vertex numbers, the fourth -1 on a triangle, a 16-bit texture number, flags and light, 20 bytes
 //! in all; the last face is all -1), and the grid: 16 bytes a cell, row by row along x. Cell `(x, z)` spans
 //! `CELL_SIZE` world units centred on `x * 512 - width * 256 + 256` (z likewise). The tables after the grid
-//! (waypoints, monsters, pickups, doors, lifts, lights...) are kept as bytes until something reads them; the doors
-//! are read by [`Map::doors`]. A door's model is chunk `Dnnn` of the level file, read by [`parse_model`].
+//! follow one another, each a count of fixed-size records ([`Map::doors`], [`Map::lights`], [`Map::animations`]; the
+//! others are kept as bytes). A door's model is chunk `Dnnn` of the level file, read by [`parse_model`].
+
+use std::ops::Range;
 
 use crate::iff::{self, Chunk};
 use crate::{Error, Result, u16le, u32le};
@@ -308,22 +310,233 @@ impl Door {
     }
 }
 
+/// One light (28 bytes). A face names its light by the low 7 bits of its light byte. Colours are RGB as the
+/// PlayStation shades a texture: 128 leaves it as it is, 255 nearly doubles it, 0 makes it black.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Light(pub [u8; 28]);
+
+impl Light {
+    /// Colour `n` of four (bytes 0, 4, 8 and 12): 0 when the light is off, 1 when it is on; in mode 4 each corner
+    /// of a face takes one.
+    pub fn colour(&self, n: usize) -> [u8; 3] {
+        let at = (n & 3) * 4;
+        [self.0[at], self.0[at + 1], self.0[at + 2]]
+    }
+
+    /// 0: steady; 1: comes on, then goes off and on again `repeats` times; 2: blinks at random; 3: on and off for
+    /// set times; 4: a colour for each corner; 5: blinks at random, faster.
+    pub fn mode(&self) -> u8 {
+        self.0[24]
+    }
+
+    pub fn on(&self) -> bool {
+        self.0[25] != 0
+    }
+
+    fn word(&self, at: usize) -> u16 {
+        u16::from_le_bytes([self.0[at], self.0[at + 1]])
+    }
+
+    /// Game ticks (30 a second) before it changes next.
+    pub fn timer(&self) -> u16 {
+        self.word(16)
+    }
+
+    /// Mode 1: how many more times it goes off.
+    pub fn repeats(&self) -> u16 {
+        self.word(18)
+    }
+
+    /// Ticks it stays on (modes 1 and 3), and off.
+    pub fn on_ticks(&self) -> u16 {
+        self.word(20)
+    }
+
+    pub fn off_ticks(&self) -> u16 {
+        self.word(22)
+    }
+
+    /// Whether it waits on switches (presses so far, byte 26, are not those it needs, byte 27): then it keeps its
+    /// starting state.
+    pub fn waiting(&self) -> bool {
+        self.0[26] != self.0[27]
+    }
+}
+
+/// An animated texture's slot: a face with an animated flag ([`Face::animated`]) names a slot by its texture
+/// number, and shows the frame the slot's script has reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnimationSlot {
+    /// Which script, in the order the scripts come; `None` (65535 in the file): none.
+    pub script: Option<u16>,
+    /// The script runs once switches have brought `progress` up to `required`.
+    pub progress: u8,
+    pub required: u8,
+}
+
+/// A step of an animation script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Show this texture (a number as a face's).
+    Frame(u16),
+    /// Go back to the script's first step.
+    Restart,
+    /// Show each frame from here on for this many game ticks (30 a second).
+    Ticks(u8),
+    /// The same, for a number of ticks drawn at random from 1 to this.
+    RandomTicks(u8),
+    /// The animation ends on the frame it shows.
+    Stop,
+    /// A command not known.
+    Unknown(u16),
+}
+
+impl Step {
+    /// A step from its 16-bit value: a frame, or with the top bit set a command.
+    pub fn from_value(value: u16) -> Self {
+        if value & 0x8000 == 0 {
+            return Step::Frame(value);
+        }
+        match value & 0x7fff {
+            1 => Step::Restart,
+            2 => Step::Ticks(1),
+            3 => Step::Ticks(2),
+            4 => Step::Ticks(3),
+            5 => Step::Ticks(4),
+            6 => Step::Ticks(16),
+            7 => Step::RandomTicks(4),
+            8 => Step::RandomTicks(8),
+            9 => Step::RandomTicks(16),
+            10 => Step::RandomTicks(32),
+            11 => Step::Stop,
+            other => Step::Unknown(other),
+        }
+    }
+}
+
+/// A level's animated textures: its slots and the scripts they run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Animations {
+    pub slots: Vec<AnimationSlot>,
+    pub scripts: Vec<Vec<Step>>,
+}
+
+/// Where the tables after the grid that are read are, as byte ranges of [`Map::tables`].
+struct Layout {
+    doors: Range<usize>,
+    lights: Range<usize>,
+    slots: Range<usize>,
+    steps: Range<usize>,
+}
+
 impl Map<'_> {
-    /// The doors table. It follows four other tables: the header counts say how long each is (8, 20, 8 and 16
-    /// bytes a record).
-    pub fn doors(&self) -> Result<Vec<Door>> {
-        let word =
-            |at: usize| usize::from(u16::from_le_bytes([self.counts[at], self.counts[at + 1]]));
-        // Header bytes 12, 14, 16, 18 and 20, as offsets into `counts`.
-        let at = usize::from(self.counts[0]) * 8 + word(2) * 20 + word(4) * 8 + word(6) * 16;
-        let count = word(8);
-        let end = at + count * 8;
-        let records = self.tables.get(at..end).ok_or_else(|| {
+    /// A count from the header: the byte at `at` (counted from the header's start), or the 16-bit number there.
+    fn count(&self, at: usize, wide: bool) -> usize {
+        let i = at - 12;
+        if wide {
+            usize::from(u16::from_le_bytes([self.counts[i], self.counts[i + 1]]))
+        } else {
+            usize::from(self.counts[i])
+        }
+    }
+
+    /// The tables after the grid follow one another, in this order: four not read yet (8, 20, 8 and 16 bytes a
+    /// record), the doors (8), the lifts (16), two of 4, the lights (28), the animation slots (4) and the animation
+    /// steps (4). The header counts the records of each.
+    fn layout(&self) -> Layout {
+        // (header byte of the count, whether it is 16-bit, record size)
+        let order = [
+            (12, false, 8),
+            (14, true, 20),
+            (16, true, 8),
+            (18, true, 16),
+            (20, true, 8),
+            (22, true, 16),
+            (28, false, 4),
+            (29, false, 4),
+            (13, false, 28),
+            (26, true, 4),
+            (30, true, 4),
+        ];
+        let mut at = 0;
+        let ranges: Vec<Range<usize>> = order
+            .iter()
+            .map(|&(count, wide, size)| {
+                let start = at;
+                at += self.count(count, wide) * size;
+                start..at
+            })
+            .collect();
+        Layout {
+            doors: ranges[4].clone(),
+            lights: ranges[8].clone(),
+            slots: ranges[9].clone(),
+            steps: ranges[10].clone(),
+        }
+    }
+
+    /// The bytes of one table, `size` bytes a record.
+    fn table(&self, name: &str, range: Range<usize>, size: usize) -> Result<&[u8]> {
+        self.tables.get(range.clone()).ok_or_else(|| {
             Error::new(format!(
-                "{count} doors from byte {at} of the tables after the grid need {end} bytes, there are {}",
+                "{} {name} from byte {} of the tables after the grid need {} bytes, there are {}",
+                range.len() / size,
+                range.start,
+                range.end,
                 self.tables.len()
             ))
-        })?;
+        })
+    }
+
+    /// The lights table.
+    pub fn lights(&self) -> Result<Vec<Light>> {
+        let records = self.table("lights", self.layout().lights, 28)?;
+        Ok(records
+            .as_chunks::<28>()
+            .0
+            .iter()
+            .map(|r| Light(*r))
+            .collect())
+    }
+
+    /// The animated textures: the slots (4 bytes each: script, progress, required) and the steps of all scripts
+    /// (4 bytes each: a script number, then a step's value). The steps of one script come together; scripts are
+    /// numbered in the order they come.
+    pub fn animations(&self) -> Result<Animations> {
+        let layout = self.layout();
+        let slots = self
+            .table("animation slots", layout.slots, 4)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|s| AnimationSlot {
+                script: Some(u16::from_le_bytes([s[0], s[1]])).filter(|&n| n != u16::MAX),
+                progress: s[2],
+                required: s[3],
+            })
+            .collect();
+        let mut scripts: Vec<Vec<Step>> = Vec::new();
+        let mut current = None;
+        for step in self
+            .table("animation steps", layout.steps, 4)?
+            .as_chunks::<4>()
+            .0
+        {
+            let script = u16::from_le_bytes([step[0], step[1]]);
+            if current != Some(script) {
+                scripts.push(Vec::new());
+                current = Some(script);
+            }
+            if let Some(last) = scripts.last_mut() {
+                last.push(Step::from_value(u16::from_le_bytes([step[2], step[3]])));
+            }
+        }
+        Ok(Animations { slots, scripts })
+    }
+
+    /// The doors table.
+    pub fn doors(&self) -> Result<Vec<Door>> {
+        let records = self.table("doors", self.layout().doors, 8)?;
         Ok(records
             .as_chunks::<8>()
             .0
@@ -487,8 +700,26 @@ pub fn parse_map(map: &[u8]) -> Result<Map<'_>> {
 pub mod build {
     /// Adds a doors table (8-byte records) to a map made by [`map`], which has no other tables.
     pub fn doors(map: &mut Vec<u8>, records: &[[u8; 8]]) {
-        map[20..22].copy_from_slice(&(records.len() as u16).to_le_bytes());
-        map.extend(records.iter().flatten());
+        tables(map, records, &[], &[], &[]);
+    }
+
+    /// Adds the tables that are read to a map made by [`map`], which has none: doors, lights, animation slots and
+    /// animation steps.
+    pub fn tables(
+        map: &mut Vec<u8>,
+        doors: &[[u8; 8]],
+        lights: &[[u8; 28]],
+        slots: &[[u8; 4]],
+        steps: &[[u8; 4]],
+    ) {
+        map[20..22].copy_from_slice(&(doors.len() as u16).to_le_bytes());
+        map[13] = lights.len() as u8;
+        map[26..28].copy_from_slice(&(slots.len() as u16).to_le_bytes());
+        map[30..32].copy_from_slice(&(steps.len() as u16).to_le_bytes());
+        map.extend(doors.iter().flatten());
+        map.extend(lights.iter().flatten());
+        map.extend(slots.iter().flatten());
+        map.extend(steps.iter().flatten());
     }
 
     /// An `OBJ1` model.
@@ -691,6 +922,66 @@ mod tests {
         build::doors(&mut short, &[[0; 8]]);
         short.truncate(short.len() - 1);
         assert!(parse_map(&short).unwrap().doors().is_err());
+    }
+
+    #[test]
+    fn reads_lights_and_animations() {
+        let mut data = build::map(&[[0, 0, 0]], &[], 1, 1);
+        let mut light = [0u8; 28];
+        light[..3].copy_from_slice(&[10, 20, 30]);
+        light[4..7].copy_from_slice(&[128, 128, 128]);
+        light[16..18].copy_from_slice(&5u16.to_le_bytes());
+        light[20..22].copy_from_slice(&15u16.to_le_bytes());
+        light[24] = 3;
+        light[25] = 1;
+        // Slots: script 1, script 0 waiting on one switch press, none.
+        let slots = [[1, 0, 0, 0], [0, 0, 0, 1], [0xff, 0xff, 0, 0]];
+        // Script 0: frame 7, 4 ticks, restart; script 1 (numbered 9 in the file): random ticks, frame 3, stop.
+        let steps = [
+            [0, 0, 7, 0],
+            [0, 0, 5, 0x80],
+            [0, 0, 1, 0x80],
+            [9, 0, 7, 0x80],
+            [9, 0, 3, 0],
+            [9, 0, 11, 0x80],
+        ];
+        build::tables(&mut data, &[[0; 8]], &[light], &slots, &steps);
+        let map = parse_map(&data).unwrap();
+        assert_eq!(map.doors().unwrap().len(), 1);
+        let lights = map.lights().unwrap();
+        let light = lights[0];
+        assert_eq!(
+            (light.colour(0), light.colour(1)),
+            ([10, 20, 30], [128, 128, 128])
+        );
+        assert_eq!(
+            (light.mode(), light.on(), light.timer(), light.on_ticks()),
+            (3, true, 5, 15)
+        );
+        assert!(!light.waiting());
+        let animations = map.animations().unwrap();
+        assert_eq!(
+            animations.slots[1],
+            AnimationSlot {
+                script: Some(0),
+                progress: 0,
+                required: 1
+            }
+        );
+        assert_eq!(animations.slots[2].script, None);
+        assert_eq!(
+            animations.scripts,
+            [
+                vec![Step::Frame(7), Step::Ticks(4), Step::Restart],
+                vec![Step::RandomTicks(4), Step::Frame(3), Step::Stop],
+            ]
+        );
+        assert_eq!(Step::from_value(0x8000 | 12), Step::Unknown(12));
+        // The steps cut short.
+        data.truncate(data.len() - 1);
+        let map = parse_map(&data).unwrap();
+        assert!(map.lights().is_ok());
+        assert!(map.animations().is_err());
     }
 
     fn cells_at(map: &[u8]) -> usize {

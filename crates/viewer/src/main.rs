@@ -4,7 +4,9 @@
 //! through walls and back (Space / E up, C / Q down when flying). N / Page Down: next level, P / Page Up: the one before; R: back to
 //! the start. F11 or Alt+Enter: full screen.
 
+mod animation;
 mod doors;
+mod lighting;
 mod render;
 mod scene;
 mod walk;
@@ -114,12 +116,8 @@ fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
         .ok_or_else(|| anyhow!("no textures for {path} ({folder}/{code}GFX.BIN)"))?;
     let pages =
         psxt::parse(&game.read(&textures)?).with_context(|| format!("reading {textures}"))?;
-    let doors = map.doors().unwrap_or_else(|error| {
-        eprintln!("{path}: doors not read: {error}");
-        Vec::new()
-    });
     let mut models = HashMap::new();
-    for door in &doors {
+    for door in map.doors().iter().flatten() {
         if models.contains_key(&door.model) {
             continue;
         }
@@ -131,7 +129,10 @@ fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
             None => {}
         }
     }
-    let scene = scene::build(&map, &doors, &models, &pages);
+    let scene = scene::build(&map, &models, &pages);
+    for problem in &scene.problems {
+        eprintln!("{path}: {problem}");
+    }
     eprintln!(
         "{path}: {}×{} cells, {} triangles, {} faces left out, {} doors, {} texture layers",
         map.grid.width,
@@ -268,6 +269,7 @@ fn screenshot(args: &Args, scene: &mut Scene, out: &std::path::Path) -> Result<(
     if let Some(seconds) = args.walk {
         let tick = 1.0 / 60.0;
         for _ in 0..(seconds.clamp(0.0, 600.0) / tick) as usize {
+            scene.update(tick);
             camera.open_doors(scene);
             camera.doors(scene, tick, |_, _| {});
             camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
@@ -533,6 +535,17 @@ impl App {
                 motion -= Vec3::Y;
             }
             self.camera.position += motion.normalize_or_zero() * speed * seconds;
+        }
+        let changes = self.scene.update(seconds);
+        if let Some(gpu) = &self.gpu {
+            if changes.lights {
+                gpu.renderer
+                    .write_lights(&gpu.queue, &self.scene.lights.colours());
+            }
+            if let Some(range) = changes.vertices {
+                gpu.renderer
+                    .write_vertices(&gpu.queue, range.start, &self.scene.vertices[range]);
+            }
         }
         let gpu = &self.gpu;
         self.camera
