@@ -574,10 +574,10 @@ impl App {
         let right = forward.cross(Vec3::Y).normalize_or_zero();
         // Keys and buttons go at full speed; a stick as far as it leans.
         let mut keyed = Vec3::ZERO;
-        if held(&[KeyCode::KeyW, KeyCode::ArrowUp]) {
+        if held(&[KeyCode::KeyW, KeyCode::ArrowUp]) || pad.forward {
             keyed += forward;
         }
-        if held(&[KeyCode::KeyS, KeyCode::ArrowDown]) {
+        if held(&[KeyCode::KeyS, KeyCode::ArrowDown]) || pad.back {
             keyed -= forward;
         }
         if held(&[KeyCode::KeyD]) {
@@ -631,10 +631,10 @@ impl App {
         }
         // The arrows turn when the mouse is not looking.
         let turn = 2.0 * seconds;
-        if held(&[KeyCode::ArrowLeft]) {
+        if held(&[KeyCode::ArrowLeft]) || pad.turn_left {
             self.camera.yaw -= turn;
         }
-        if held(&[KeyCode::ArrowRight]) {
+        if held(&[KeyCode::ArrowRight]) || pad.turn_right {
             self.camera.yaw += turn;
         }
         let [x, y] = pad.looking;

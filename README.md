@@ -54,7 +54,8 @@ P / Page Up: poprzedni; R: powrót na start; F11 albo Alt+Enter: pełny ekran.
 
 Pad (także w przeglądarce): lewa gałka: ruch (jak mocno wychylona, tak szybko); prawa gałka: rozglądanie; A: drzwi
 i windy (w locie: w górę); B: w locie w dół; Y: latanie i chodzenie; LB / RB: poprzedni / następny poziom; lewy spust
-albo wciśnięta lewa gałka: szybciej; Back / Select: powrót na start; Start: pełny ekran.
+albo wciśnięta lewa gałka: szybciej; Back / Select: powrót na start; Start: pełny ekran; krzyżak jak strzałki
+(góra / dół: ruch, lewo / prawo: obrót).
 
 **Steam Controller** (i inne kontrolery Valve) jest padem tylko wtedy, gdy przeglądarkę poziomów uruchamia Steam:
 Steam Input udaje wtedy pada Xbox, a bez Steama kontroler działa jako klawiatura i mysz. Dodaj ją w Steamie przez

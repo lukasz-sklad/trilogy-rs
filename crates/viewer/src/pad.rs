@@ -2,7 +2,9 @@
 //! what the keys do. Any number of pads may be connected; they all count.
 //!
 //! A: open a door, send a lift (flying: up); B: down when flying; Y: fly or walk; LB / RB: the level before or the
-//! next; left trigger or the left stick pressed: faster; Back / Select: back to the start; Start: full screen.
+//! next; left trigger or the left stick pressed: faster; Back / Select: back to the start; Start: full screen. The
+//! D-pad works as the arrow keys: up and down move, left and right turn (as a Steam controller's D-pad does where it
+//! types arrows, without Steam).
 
 use gilrs::{Axis, Button, EventType, Gilrs};
 
@@ -36,6 +38,11 @@ pub struct PadInput {
     /// Flying up and down.
     pub up: bool,
     pub down: bool,
+    /// The D-pad, as the arrow keys: forward, back, turning left and right.
+    pub forward: bool,
+    pub back: bool,
+    pub turn_left: bool,
+    pub turn_right: bool,
     /// The buttons pressed since the last frame, in order.
     pub actions: Vec<Action>,
 }
@@ -101,6 +108,10 @@ impl Pads {
             input.fast |= pad.is_pressed(Button::LeftTrigger2) || pad.is_pressed(Button::LeftThumb);
             input.up |= pad.is_pressed(Button::South);
             input.down |= pad.is_pressed(Button::East);
+            input.forward |= pad.is_pressed(Button::DPadUp);
+            input.back |= pad.is_pressed(Button::DPadDown);
+            input.turn_left |= pad.is_pressed(Button::DPadLeft);
+            input.turn_right |= pad.is_pressed(Button::DPadRight);
         }
         input.moving = at_most_one(moving);
         input.looking = looking.map(|v| v.clamp(-1.0, 1.0));
@@ -202,9 +213,10 @@ mod tests {
         assert_eq!(action(Button::LeftTrigger), Some(Action::PreviousLevel));
         assert_eq!(action(Button::Select), Some(Action::Reset));
         assert_eq!(action(Button::Start), Some(Action::Fullscreen));
-        // Held, not pressed once: B (down), the triggers (faster); and the Guide button belongs to Steam.
+        // Held, not pressed once: B (down), the triggers (faster), the D-pad; and the Guide button belongs to Steam.
         assert_eq!(action(Button::East), None);
         assert_eq!(action(Button::LeftTrigger2), None);
+        assert_eq!(action(Button::DPadUp), None);
         assert_eq!(action(Button::Mode), None);
     }
 }
