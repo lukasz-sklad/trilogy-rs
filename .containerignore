@@ -1,0 +1,12 @@
+# What web/Containerfile does not need, and what must never go into an image built from here.
+.git
+target
+out
+data
+web/dist
+*.iso
+*.dmg
+*.bin
+*.cue
+*.chd
+*.img

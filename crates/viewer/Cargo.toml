@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+# cdylib: the browser build (wasm32); rlib: the program below.
+crate-type = ["cdylib", "rlib"]
+
 [[bin]]
 name = "trilogy-viewer"
 path = "src/main.rs"
@@ -15,12 +19,29 @@ trilogy-formats.workspace = true
 trilogy-vfs.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
-clap.workspace = true
 glam.workspace = true
-png.workspace = true
-pollster.workspace = true
+web-time = "1"
 wgpu.workspace = true
 winit.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+clap.workspace = true
+png.workspace = true
+pollster.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# WebGPU where the browser has it, else WebGL 2.
+wgpu = { workspace = true, features = ["webgl"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "console",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "Node",
+    "Window",
+] }
 
 [lints]
 workspace = true

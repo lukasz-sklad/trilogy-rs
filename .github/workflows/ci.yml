@@ -42,5 +42,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p trilogy-formats -p trilogy-vfs --target wasm32-unknown-unknown
+      # The viewer as the web page runs it (web/build.sh), and its browser-only code linted.
+      - run: cargo clippy -p trilogy-viewer --lib --target wasm32-unknown-unknown -- -D warnings

@@ -74,6 +74,30 @@ Bez okna, do porównywania i testów: `--screenshot plik.png [--at x,y,z] [--loo
 [--size 1280x720]` (`--walk` idzie naprzód, otwiera drzwi i wysyła windy po drodze; w tym czasie biegną też
 światła i animacje).
 
+## W przeglądarce internetowej
+
+Ta sama przeglądarka poziomów działa na stronie **https://lukasz-sklad.github.io/trilogy-rs/**. Wybierasz tam obraz
+płyty (`.iso`, `.dmg`, `.bin`) albo folder z grą. Pliki zostają w Twojej przeglądarce, nic nie jest wysyłane, a
+strona nie zawiera danych gry. Rysuje przez WebGPU, a gdzie go nie ma, przez WebGL 2. Poziom można podać w adresie:
+`?level=311`. Stronę publikuje workflow `pages` przy każdym pushu do `main`.
+
+Budowanie u siebie (potrzebny target `wasm32-unknown-unknown` i `wasm-bindgen-cli` w wersji z `Cargo.lock`, skrypt
+podpowiada polecenie):
+
+```sh
+web/build.sh                             # strona w web/dist
+python3 -m http.server -d web/dist 8000  # i http://localhost:8000
+```
+
+**Prywatna wersja w kontenerze**, z Twoją kopią w środku: strona otwiera grę od razu, bez wybierania plików.
+
+```sh
+web/container.sh /ścieżka/do/obrazu.iso   # Podman (ENGINE=docker dla Dockera), potem http://localhost:7417
+```
+
+Obraz kontenera zawiera grę. Zostaje na Twoim komputerze: nie wysyłaj go do żadnego rejestru. Strona jest dostępna
+tylko z tego komputera (127.0.0.1). Sam `web/Containerfile` buduje wersję bez gry.
+
 Test na prawdziwych danych uruchamia się tylko po podaniu ścieżki (w CI danych nie ma):
 
 ```sh
@@ -87,27 +111,20 @@ TRILOGY_DATA=/ścieżka/do/obrazu.dmg cargo test -p trilogy-tools --test real_da
 | `crates/formats` | parsery formatów (kontenery IFF, strony tekstur PSXT, banki sprite'ów i modeli, poziomy, palety VGA, tablice cieniowania, dźwięki, teksty CP850). Czyste funkcje na bajtach, budują się też do wasm32 |
 | `crates/vfs` | skąd pochodzą pliki: folder, obraz ISO 9660 (sektory 2048 i 2352), arkusz cue, pamięć (przeglądarka) |
 | `crates/tools` | `trilogy-tools`: lista, sprawdzanie i eksport danych |
-| `crates/viewer` | `trilogy-viewer`: przeglądarka poziomów (wgpu: Vulkan, DX12, Metal) |
+| `crates/viewer` | `trilogy-viewer`: przeglądarka poziomów (wgpu: Vulkan, DX12, Metal; w przeglądarce WebGPU i WebGL 2) |
+| `web` | strona z przeglądarką poziomów (WebAssembly), skrypt budowania i kontener |
 
 ## Plan
 
 0. Szkielet repozytorium, CI (Linux, Windows, wasm32) ✅
 1. Odczyt danych z obrazu płyty, eksport do PNG/WAV ✅
-2. Przeglądarka poziomów (wgpu): chodzenie kamerą po poziomie na Decku i w przeglądarce (w toku: działa natywnie)
+2. Przeglądarka poziomów (wgpu): chodzenie kamerą po poziomie na Decku i w przeglądarce (w toku: działa natywnie i w przeglądarce)
 3. Gracz i świat: ruch, kolizje, drzwi, windy, przełączniki, przedmioty, HUD, odprawy, hasła
 4. Wrogowie i walka: sprite'y, AI, bronie, pociski, Królowa
 5. Dźwięk i filmy (Duck TrueMotion 1)
 6. Menu, opcje, zapisy, sterowanie, paczki językowe (w tym polska)
 7. Przeglądarka (WebGPU, pliki z dysku gracza), dopracowanie pod Steam Decka
 8. Dane z PS1, własne mapy i tryby
-
-## Przeglądy kodu
-
-- **CodeRabbit** recenzuje każdy pull request przy otwarciu i przy każdym pushu (`.coderabbit.yaml`, recenzje po polsku).
-- **Cotygodniowy PR zbiorczy**: workflow `weekly-review` w każdy poniedziałek otwiera PR `main → reviewed` ze wszystkim,
-  co przybyło od ostatniego przeglądu. Scalaj go **zwykłym merge commitem** (nie squash ani rebase), żeby następny
-  tydzień pokazywał tylko nowe zmiany.
-- **Claude**: cykliczny przegląd w chmurze.
 
 ## Licencja
 
