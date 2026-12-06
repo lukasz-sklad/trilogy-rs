@@ -251,18 +251,24 @@ mod desktop {
                 if exited {
                     // The briefings are read only now, when a mission is judged.
                     let campaign = app::read_campaign(game);
-                    if let Some((next, inventory)) =
-                        app::after_level(&campaign, scene, (levels, current), &entry)
-                    {
-                        *scene = app::load_scene(game, &levels[next])?;
-                        scene.inventory = inventory;
-                        *hud = app::read_hud(game, &levels[next]);
-                        camera = Camera::at_start(scene);
-                        note(&format!(
-                            "on level {} with {:?}",
-                            app::code(&levels[next]),
-                            scene.inventory
-                        ));
+                    let after = app::after_level(&campaign, scene, (levels, current), &entry);
+                    // As the window does: one that cannot be opened leaves the player where they are.
+                    match after.map(|(next, inventory)| {
+                        (next, inventory, app::load_scene(game, &levels[next]))
+                    }) {
+                        Some((next, inventory, Ok(loaded))) => {
+                            *scene = loaded;
+                            scene.inventory = inventory;
+                            *hud = app::read_hud(game, &levels[next]);
+                            camera = Camera::at_start(scene);
+                            note(&format!(
+                                "on level {} with {:?}",
+                                app::code(&levels[next]),
+                                scene.inventory
+                            ));
+                        }
+                        Some((_, _, Err(error))) => note(&format!("{error:#}")),
+                        None => {}
                     }
                     break;
                 }
