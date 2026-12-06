@@ -128,6 +128,11 @@ impl Campaign {
         self.codes.is_empty()
     }
 
+    /// How many missions it has: all of them ([`MISSIONS`]) unless the briefings miss some headings.
+    pub fn len(&self) -> usize {
+        self.codes.len()
+    }
+
     /// The number of the mission played on level `code`, if it is one of the game's missions.
     pub fn mission(&self, code: &str) -> Option<usize> {
         self.codes.iter().position(|c| c == code)

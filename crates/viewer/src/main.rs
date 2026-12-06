@@ -200,7 +200,6 @@ mod desktop {
         let scene = &mut scene;
         let mut hud = app::read_hud(game, &levels[current]);
         let hud = &mut hud;
-        let campaign = app::read_campaign(game);
         let entry = scene.inventory.clone();
         let offscreen = Offscreen::new(args.size)?;
         // --at, when given, says where the camera is, and the cell is not used.
@@ -250,6 +249,8 @@ mod desktop {
                 tell(scene.pick_up(camera.feet()), hud);
                 // The walk ends at the level's exit: what comes next is drawn, from its start.
                 if exited {
+                    // The briefings are read only now, when a mission is judged.
+                    let campaign = app::read_campaign(game);
                     if let Some((next, inventory)) =
                         app::after_level(&campaign, scene, (levels, current), &entry)
                     {

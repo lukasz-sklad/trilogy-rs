@@ -326,8 +326,9 @@ pub fn read_hud(game: &mut GameData, path: &str) -> Hud {
 }
 
 /// The missions in order, from the headings of the copy's briefings (`LANGUAGE/MISSION?.TXT`): those in the
-/// system's language, else in English, else in another language (the French ones have no headings). Without them,
-/// exits lead nowhere.
+/// system's language, else in English, else in another language (the French ones have no headings), the first with
+/// all the missions (a mission's place says what it asks); without, the one with the most. Without any, exits lead
+/// nowhere.
 pub fn read_campaign(game: &mut GameData) -> Campaign {
     let files = game.files();
     let mut names: Vec<String> = [language_letter(), 'E']
@@ -340,21 +341,33 @@ pub fn read_campaign(game: &mut GameData) -> Campaign {
             .filter(|name| name.starts_with("LANGUAGE/MISSION") && name.ends_with(".TXT"))
             .cloned(),
     );
+    let mut best = Campaign::default();
     for name in names.iter().filter(|name| files.contains(name)) {
         match game.read(name) {
             Ok(data) => {
                 let campaign = Campaign::from_briefings(&text::decode_cp850(&data));
-                if !campaign.is_empty() {
+                if campaign.len() == campaign::MISSIONS {
                     return campaign;
+                }
+                if campaign.len() > best.len() {
+                    best = campaign;
                 }
             }
             Err(error) => note(&format!("{name}: {error}")),
         }
     }
-    note(
-        "no briefings with the missions' headings (LANGUAGE/MISSION?.TXT): the levels' exits lead nowhere",
-    );
-    Campaign::default()
+    if best.is_empty() {
+        note(
+            "no briefings with the missions' headings (LANGUAGE/MISSION?.TXT): the levels' exits lead nowhere",
+        );
+    } else {
+        note(&format!(
+            "the briefings name {} of the {} missions: those after a missing one may be judged by another's rules",
+            best.len(),
+            campaign::MISSIONS
+        ));
+    }
+    best
 }
 
 /// The letter the game's files in the system's language end with: French, Italian or Spanish, else English.
@@ -1782,14 +1795,25 @@ mod tests {
         };
         // The French briefings have no headings: others are read, whatever the system's language.
         let without = b"*\r\nText\r\n#\r\n*\r\n".as_slice();
-        let with = b"1.1.1 One\r\n*\r\nText\r\n1.1.2 Two\r\n".as_slice();
+        let some = b"1.1.1 One\r\n*\r\nText\r\n1.1.2 Two\r\n".as_slice();
         let mut copy = game(&[
             ("LANGUAGE/MISSIONF.TXT", without),
-            ("LANGUAGE/MISSIONQ.TXT", with),
+            ("LANGUAGE/MISSIONQ.TXT", some),
         ]);
         assert_eq!(read_campaign(&mut copy).mission("112"), Some(1));
         let mut copy = game(&[("LANGUAGE/MISSIONF.TXT", without)]);
         assert!(read_campaign(&mut copy).is_empty());
+        // Those with all the missions before those with some, whatever the language.
+        let all: String = (0..campaign::MISSIONS)
+            .map(|n| format!("{}.{}.{} Title\r\n*\r\n", 1 + n / 10, n % 10, 1))
+            .collect();
+        let mut copy = game(&[
+            ("LANGUAGE/MISSIONA.TXT", some),
+            ("LANGUAGE/MISSIONZ.TXT", all.as_bytes()),
+        ]);
+        let campaign = read_campaign(&mut copy);
+        assert_eq!(campaign.len(), campaign::MISSIONS);
+        assert_eq!(campaign.mission("121"), Some(2));
     }
 
     #[test]
