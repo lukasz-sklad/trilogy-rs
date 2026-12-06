@@ -3,11 +3,17 @@
 
 mod animation;
 pub mod app;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod choose;
 mod clock;
 mod doors;
 mod lifts;
 mod lighting;
-mod pad;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod locate;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod overlay;
+pub mod pad;
 pub mod render;
 pub mod scene;
 mod walk;

@@ -5,18 +5,23 @@
 fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
-mod locate;
-
-#[cfg(not(target_arch = "wasm32"))]
 mod desktop {
     use std::path::PathBuf;
 
-    use anyhow::{Context, Result};
+    use std::path::Path;
+
+    use anyhow::{Context, Result, bail};
     use clap::Parser;
     use glam::Vec3;
     use trilogy_viewer::app::{self, App, Camera, WALK_SPEED, note};
+    use trilogy_viewer::choose::{self, Chooser};
+    use trilogy_viewer::locate;
+    use trilogy_viewer::overlay::Overlay;
     use trilogy_viewer::render::Renderer;
     use trilogy_viewer::scene::Scene;
+
+    /// What pictures without a window are drawn as.
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
     /// Walk through the levels of your own copy of the game. DATA is a folder (an installed copy or a copied CD),
     /// a CD image (.iso, .dmg, .bin) or its cue sheet.
@@ -47,6 +52,10 @@ mod desktop {
         /// Open full screen (F11 or Alt+Enter switches)
         #[arg(long)]
         fullscreen: bool,
+        /// Open with the menu where the copy of the game is chosen (as when none is found); with --screenshot, draw
+        /// the menu
+        #[arg(long)]
+        choose: bool,
     }
 
     fn parse_numbers<const N: usize>(text: &str, separator: char) -> Result<[f32; N], String> {
@@ -75,31 +84,101 @@ mod desktop {
         Ok((w as u32, h as u32))
     }
 
-    /// Draws one frame without a window and writes it as a PNG.
-    fn screenshot(args: &Args, scene: &mut Scene, out: &std::path::Path) -> Result<()> {
-        let instance = wgpu::Instance::default();
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .context("no graphics adapter")?;
-        note(&format!("drawing with {}", app::adapter_name(&adapter)));
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
-        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let (width, height) = args.size;
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("screenshot"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
+    /// A picture drawn without a window, to be written as a PNG.
+    struct Offscreen {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        target: wgpu::Texture,
+        size: (u32, u32),
+    }
+
+    impl Offscreen {
+        fn new(size: (u32, u32)) -> Result<Self> {
+            let instance = wgpu::Instance::default();
+            let adapter = pollster::block_on(
+                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            )
+            .context("no graphics adapter")?;
+            note(&format!("drawing with {}", app::adapter_name(&adapter)));
+            let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("screenshot"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            Ok(Self {
+                device,
+                queue,
+                target,
+                size,
+            })
+        }
+
+        fn view(&self) -> wgpu::TextureView {
+            self.target.create_view(&Default::default())
+        }
+
+        /// Writes what was drawn into `out`.
+        fn save(&self, out: &Path) -> Result<()> {
+            let (width, height) = self.size;
+            let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+                * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback"),
+                size: u64::from(row) * u64::from(height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                self.target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                self.target.size(),
+            );
+            self.queue.submit([encoder.finish()]);
+            let slice = buffer.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            self.device.poll(wgpu::PollType::wait_indefinitely())?;
+            let mapped = slice.get_mapped_range()?;
+            let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+            for line in mapped.chunks(row as usize).take(height as usize) {
+                pixels.extend_from_slice(&line[..(width * 4) as usize]);
+            }
+            if let Some(folder) = out.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            let file = std::io::BufWriter::new(std::fs::File::create(out)?);
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(&pixels)?;
+            writer.finish()?;
+            note(&format!("wrote {}", out.display()));
+            Ok(())
+        }
+    }
+
+    /// Draws one frame of a level without a window and writes it as a PNG.
+    fn screenshot(args: &Args, scene: &mut Scene, out: &Path) -> Result<()> {
+        let offscreen = Offscreen::new(args.size)?;
         let mut camera = Camera::at_start(scene);
         if let Some(at) = args.at {
             camera.position = Vec3::from(at);
@@ -119,86 +198,104 @@ mod desktop {
             }
         }
         scene.sort_see_through(camera.position.to_array());
-        let mut renderer = Renderer::new(&device, format);
-        renderer.load(&device, &queue, scene)?;
+        let mut renderer = Renderer::new(&offscreen.device, FORMAT);
+        renderer.load(&offscreen.device, &offscreen.queue, scene)?;
         note(&format!(
             "camera at {:?}, yaw {:.0}°, pitch {:.0}°",
             camera.position.to_array(),
             camera.yaw.to_degrees(),
             camera.pitch.to_degrees()
         ));
-        let view = target.create_view(&Default::default());
         renderer.draw(
-            &device,
-            &queue,
-            &view,
-            (width, height),
-            camera.view_projection((width, height)),
+            &offscreen.device,
+            &offscreen.queue,
+            &offscreen.view(),
+            args.size,
+            camera.view_projection(args.size),
             camera.position.to_array(),
         );
-        let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: u64::from(row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row),
-                    rows_per_image: Some(height),
+        offscreen.save(out)
+    }
+
+    /// Draws the menu where a copy of the game is chosen, as it opens (over `copy` when one is open), into a PNG.
+    fn menu_screenshot(args: &Args, copy: Option<&Path>, out: &Path) -> Result<()> {
+        let offscreen = Offscreen::new(args.size)?;
+        let mut overlay = Overlay::new(&offscreen.device, FORMAT);
+        let mut chooser = Chooser::new(copy, copy.is_some());
+        let view = offscreen.view();
+        let scale = choose::scale(args.size.1, 1.0);
+        // The first frame lays the text out; the second is drawn as the window shows it.
+        for _ in 0..2 {
+            overlay.draw(
+                &offscreen.device,
+                &offscreen.queue,
+                &view,
+                args.size,
+                scale,
+                Some(choose::BACKGROUND),
+                |ui| {
+                    chooser.ui(ui);
                 },
-            },
-            target.size(),
-        );
-        queue.submit([encoder.finish()]);
-        let slice = buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely())?;
-        let mapped = slice.get_mapped_range()?;
-        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-        for line in mapped.chunks(row as usize).take(height as usize) {
-            pixels.extend_from_slice(&line[..(width * 4) as usize]);
+            );
         }
-        if let Some(folder) = out.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        let file = std::io::BufWriter::new(std::fs::File::create(out)?);
-        let mut encoder = png::Encoder::new(file, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(&pixels)?;
-        writer.finish()?;
-        note(&format!("wrote {}", out.display()));
-        Ok(())
+        offscreen.save(out)
     }
 
     pub fn main() -> Result<()> {
         let args = Args::parse();
         let data = match &args.data {
-            Some(path) => path.clone(),
-            None => crate::locate::game()?,
+            Some(path) => Some(path.clone()),
+            None => locate::game(),
         };
-        let mut game = trilogy_vfs::open_game(&data)?;
+        if args.choose
+            && let Some(out) = &args.screenshot
+        {
+            // As the window would: over the copy only if it opens.
+            let copy = data.filter(|path| trilogy_vfs::open_game(path).is_ok());
+            return menu_screenshot(&args, copy.as_deref(), out);
+        }
+        // None found: the window opens with the menu, to show where it is.
+        let Some(data) = data else {
+            if args.screenshot.is_some() {
+                bail!(
+                    "no copy of the game found: give its path (a CD image, its cue sheet or the game's \
+                     folder), as in: trilogy-viewer /path/to/copy.iso"
+                );
+            }
+            return App::without_game(args.fullscreen).run();
+        };
+        if let Some(out) = &args.screenshot {
+            let (mut game, levels, current) = open(&args, &data)?;
+            let mut scene = app::load_scene(&mut game, &levels[current])?;
+            return screenshot(&args, &mut scene, out);
+        }
+        let opened = open(&args, &data)
+            .and_then(|(game, levels, current)| App::new(game, levels, current, args.fullscreen));
+        let app = match opened {
+            Ok(app) => app.opened_from(&data),
+            // A copy given by hand that does not open is an error (as for a script); one found or remembered,
+            // or any with --choose, leaves the menu open to show another.
+            Err(error) if args.choose || args.data.is_none() => {
+                note(&format!("{}: {error:#}", data.display()));
+                App::failed_to_open(&data, &error, args.fullscreen)
+            }
+            Err(error) => return Err(error),
+        };
+        let app = if args.choose { app.choose() } else { app };
+        app.run()
+    }
+
+    /// Opens the copy at `data`, and finds the level to begin with in it.
+    fn open(args: &Args, data: &Path) -> Result<(trilogy_vfs::GameData, Vec<String>, usize)> {
+        let game = trilogy_vfs::open_game(data)?;
         let levels = app::levels(&game);
         let current = app::find_level(&levels, args.level.as_deref())
             .with_context(|| format!("in {}", trilogy_vfs::Source::describe(&game)))?;
         // A copy given by hand is the one to open next time without it.
-        if args.data.is_some() && !levels.is_empty() {
-            crate::locate::remember(&data);
+        if args.data.is_some() {
+            locate::remember(data);
         }
-        if let Some(out) = &args.screenshot {
-            let mut scene = app::load_scene(&mut game, &levels[current])?;
-            return screenshot(&args, &mut scene, out);
-        }
-        App::new(game, levels, current, args.fullscreen)?.run()
+        Ok((game, levels, current))
     }
 }
 

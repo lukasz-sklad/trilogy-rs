@@ -1,14 +1,14 @@
 //! Where the player's copy of the game is when no path is given: the one used last (its path kept in the
 //! configuration folder), or the first one found in the usual places: the desktop, downloads and documents folders
-//! and `~/Games` first, then the rest of the home folder, memory cards and USB drives.
+//! and `~/Games` first, then the rest of the home folder, memory cards and USB drives. Also what the menu shows to
+//! choose one from: the places, and what in a folder may be a copy.
 
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
-use trilogy_viewer::app::{self, note};
+use crate::app::{self, note};
 
 /// A CD image of the game is a few hundred megabytes: smaller or larger files of these kinds are something else.
 const IMAGE_SIZES: std::ops::RangeInclusive<u64> = 50_000_000..=900_000_000;
@@ -23,8 +23,8 @@ const DEPTH: usize = 6;
 const ENTRIES: usize = 200_000;
 
 /// The copy to open when none is given: the one used last if it still opens, else the first found (which is then
-/// remembered).
-pub fn game() -> Result<PathBuf> {
+/// remembered). None when there is none to be found.
+pub fn game() -> Option<PathBuf> {
     if let Some(path) = saved_file().and_then(|file| read_saved(&file))
         && opens(&path)
     {
@@ -32,10 +32,10 @@ pub fn game() -> Result<PathBuf> {
             "your copy of the game, as last time: {}",
             path.display()
         ));
-        return Ok(path);
+        return Some(path);
     }
     note("looking for your copy of the game…");
-    let (first, rest) = places();
+    let (first, rest) = search_places();
     let found = first
         .iter()
         .map(|place| Candidates::new(place, Vec::new()))
@@ -46,14 +46,12 @@ pub fn game() -> Result<PathBuf> {
         .flatten()
         .find(|path| opens(path));
     let Some(path) = found else {
-        bail!(
-            "no copy of the game found in your home folder or on removable drives: give its path \
-             (a CD image, its cue sheet or the game's folder), as in: trilogy-viewer /path/to/copy.iso"
-        );
+        note("no copy of the game found in your home folder or on removable drives");
+        return None;
     };
     note(&format!("found: {}", path.display()));
     remember(&path);
-    Ok(path)
+    Some(path)
 }
 
 /// Keeps `path` as the copy to open next time (when it is not already), saying so if it cannot.
@@ -119,18 +117,143 @@ fn opens(path: &Path) -> bool {
 
 /// Where to look: first the folders a copy is most likely in, then the rest (the home folder without those, and
 /// removable drives: on SteamOS a memory card is under /run/media).
-fn places() -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn search_places() -> (Vec<PathBuf>, Vec<PathBuf>) {
     let Some(home) = home() else {
         return (Vec::new(), removable());
     };
-    let user_dirs = config_folder()
-        .and_then(|folder| fs::read_to_string(folder.join("user-dirs.dirs")).ok())
-        .unwrap_or_default();
-    let mut first = likely_folders(&home, &user_dirs);
-    first.retain(|folder| folder.is_dir());
+    let first = existing_likely_folders(&home);
     let mut rest = vec![home];
     rest.extend(removable());
     (first, rest)
+}
+
+fn existing_likely_folders(home: &Path) -> Vec<PathBuf> {
+    let user_dirs = config_folder()
+        .and_then(|folder| fs::read_to_string(folder.join("user-dirs.dirs")).ok())
+        .unwrap_or_default();
+    let mut folders = likely_folders(home, &user_dirs);
+    folders.retain(|folder| folder.is_dir());
+    folders
+}
+
+/// A place the menu offers to look in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Home(PathBuf),
+    /// One of the usual folders: the desktop, downloads, documents, games.
+    Folder(PathBuf),
+    /// A memory card, a USB drive, a disc: what is mounted under /run/media, /media or /mnt (another drive letter
+    /// on Windows).
+    Drive(PathBuf),
+    /// The whole disk: / (C:\ on Windows).
+    Root(PathBuf),
+}
+
+impl Place {
+    pub fn path(&self) -> &Path {
+        match self {
+            Place::Home(path) | Place::Folder(path) | Place::Drive(path) | Place::Root(path) => {
+                path
+            }
+        }
+    }
+}
+
+/// The places the menu offers: the home folder and the usual folders in it, the drives, the whole disk.
+pub fn places() -> Vec<Place> {
+    let mut places = Vec::new();
+    if let Some(home) = home() {
+        places.extend(
+            existing_likely_folders(&home)
+                .into_iter()
+                .map(Place::Folder),
+        );
+        places.insert(0, Place::Home(home));
+    }
+    places.extend(drives().into_iter().map(Place::Drive));
+    #[cfg(windows)]
+    places.push(Place::Root(PathBuf::from("C:\\")));
+    #[cfg(not(windows))]
+    places.push(Place::Root(PathBuf::from("/")));
+    places
+}
+
+/// The drives mounted for the user: a folder under /run/media, /media or /mnt (or one level deeper, in the user's
+/// own folder there) that is on another device than the folder it is in.
+#[cfg(unix)]
+fn drives() -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| fs::metadata(path).ok().map(|m| m.dev());
+    let sorted = |folder: &Path| {
+        let mut folders: Vec<PathBuf> = fs::read_dir(folder)
+            .map(|listing| listing.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default();
+        folders.retain(|path| path.is_dir());
+        folders.sort();
+        folders
+    };
+    let mut drives = Vec::new();
+    for base in removable() {
+        let Some(outer) = device(&base) else { continue };
+        for folder in sorted(&base) {
+            let Some(inner) = device(&folder) else {
+                continue;
+            };
+            if inner != outer {
+                drives.push(folder);
+                continue;
+            }
+            for deeper in sorted(&folder) {
+                if device(&deeper).is_some_and(|d| d != inner) {
+                    drives.push(deeper);
+                }
+            }
+        }
+    }
+    drives
+}
+
+/// The drive letters there are besides C:.
+#[cfg(windows)]
+fn drives() -> Vec<PathBuf> {
+    (b'D'..=b'Z')
+        .map(|letter| PathBuf::from(format!("{}:\\", letter as char)))
+        .filter(|drive| drive.is_dir())
+        .collect()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn drives() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Whether `folder` holds the game's files: a `GFX` folder with the game's first font in it (named in any case).
+pub fn holds_the_game(folder: &Path) -> bool {
+    let Ok(listing) = fs::read_dir(folder) else {
+        return false;
+    };
+    let mut left = ENTRIES;
+    listing.flatten().any(|entry| {
+        entry.file_name().eq_ignore_ascii_case("GFX")
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && holds_the_marker(&entry.path(), &mut left)
+    })
+}
+
+/// Whether the menu shows a file to choose: a CD image (of any size: the player knows best), or what may be a cue
+/// sheet.
+pub fn shown(name: &str, entry: &fs::DirEntry) -> bool {
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let extension = extension.to_ascii_lowercase();
+    if IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+        return true;
+    }
+    SHEET_EXTENSIONS.contains(&extension.as_str())
+        && entry
+            .metadata()
+            .is_ok_and(|m| SHEET_SIZES.contains(&m.len()))
 }
 
 fn removable() -> Vec<PathBuf> {

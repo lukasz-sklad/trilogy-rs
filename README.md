@@ -51,23 +51,31 @@ Bez podanej ścieżki program sam szuka Twojej kopii: najpierw tej użytej ostat
 Dokumentach i `~/Games`, w reszcie katalogu domowego, na karcie pamięci i pendrive'ach. Znalezioną albo podaną ścieżkę
 zapamiętuje w `~/.config/trilogy-rs/game`.
 
+Jeśli nie znajdzie żadnej, okno otwiera się z menu, w którym ją wskazujesz: po lewej miejsca (katalog domowy, typowe
+foldery, karta pamięci i pendrive'y, cały dysk), po prawej zawartość folderu, czyli foldery, obrazy płyt i arkusze
+cue. Folder z grą otwiera się wierszem „Otwórz ten folder”. Menu działa myszą, klawiaturą i padem, więc także w trybie
+gry na SteamOS, gdzie systemowe okno wyboru pliku się nie pojawia. Ten sam ekran otwiera O albo ☰ (Start) na padzie,
+żeby wybrać inną kopię, a `--choose` od razu przy starcie. W menu: strzałki albo krzyżak i lewa gałka: wybór (w lewo
+i w prawo między miejscami a folderem); Enter albo A: otwórz; Backspace albo B: folder wyżej; Esc albo ☰: powrót do
+gry. Teksty menu są po polsku, gdy system jest po polsku, a po angielsku w pozostałych przypadkach.
+
 Sterowanie: kliknięcie w okno włącza rozglądanie myszą (Esc je wyłącza, drugi Esc zamyka okno); W A S D albo
 strzałki: ruch (strzałki w lewo i w prawo obracają, gdy mysz nie jest przechwycona); Shift: szybciej; Spacja:
 otwarcie drzwi, przy których się stoi, i wysłanie windy, na której albo obok której się stoi; F: latanie przez
 ściany i z powrotem do chodzenia (w locie Spacja / E: w górę, C / Q: w dół); N / Page Down: następny poziom,
-P / Page Up: poprzedni; R: powrót na start; F11 albo Alt+Enter: pełny ekran.
+P / Page Up: poprzedni; R: powrót na start; O: menu z wyborem kopii gry; F11 albo Alt+Enter: pełny ekran.
 
 Pad (także w przeglądarce): lewa gałka: ruch (jak mocno wychylona, tak szybko); prawa gałka: rozglądanie; A: drzwi
 i windy (w locie: w górę); B: w locie w dół; Y: latanie i chodzenie; LB / RB: poprzedni / następny poziom; lewy spust
-albo wciśnięta lewa gałka: szybciej; Back / Select: powrót na start; Start: pełny ekran; krzyżak jak strzałki
-(góra / dół: ruch, lewo / prawo: obrót).
+albo wciśnięta lewa gałka: szybciej; Back / Select: powrót na start; ☰ (Start): menu z wyborem kopii gry (w
+przeglądarce: pełny ekran); krzyżak jak strzałki (góra / dół: ruch, lewo / prawo: obrót).
 
 **Steam Controller** (i inne kontrolery Valve) bez Steama zaczyna jako klawiatura i mysz: krzyżak wysyła strzałki,
 a gałki i przyciski nie robią nic. Przytrzymaj chwilę ☰ (Start): kontroler przełączy się w tryb pada i działa jak
 każdy pad (ponowne przytrzymanie przywraca klawiaturę i mysz). Uruchomiony ze Steama działa przez Steam Input w
 układzie „Gamepad”, a prawy trackpad działa wtedy jak prawa gałka. Przeglądarkę poziomów dodaje się do Steama przez
-*Gry → Dodaj grę spoza Steam do biblioteki…* (plik `target/release/trilogy-viewer`, w *Opcjach uruchamiania*
-ścieżka do kopii gry).
+*Gry → Dodaj grę spoza Steam do biblioteki…* (plik `target/release/trilogy-viewer`; kopię gry znajdzie sam albo
+wskażesz ją w menu, a możesz też podać jej ścieżkę w *Opcjach uruchamiania*).
 
 Okno otwiera się zmaksymalizowane, z `--fullscreen` od razu na pełnym ekranie. Obraz rysuje się w rozdzielczości
 okna.
@@ -89,14 +97,14 @@ Tytuł okna podaje numer poziomu, tryb i komórkę, w której się stoi (przydaj
 
 Bez okna, do porównywania i testów: `--screenshot plik.png [--at x,y,z] [--look yaw,pitch] [--walk sekundy]
 [--size 1280x720]` (`--walk` idzie naprzód, otwiera drzwi i wysyła windy po drodze; w tym czasie biegną też
-światła i animacje).
+światła i animacje). Z `--choose` zrzut pokazuje menu wyboru kopii zamiast poziomu.
 
 ## AppImage (Linux, SteamOS)
 
 Cały program w jednym pliku `trilogy-rs-WERSJA-x86_64.AppImage`, do pobrania z
 [GitHub Releases](https://github.com/lukasz-sklad/trilogy-rs/releases). Nie zawiera gry. Po pobraniu nadaj mu prawo
-uruchamiania (`chmod +x` albo we właściwościach pliku) i uruchom: Twoją kopię znajdzie sam, tak jak wyżej, albo podaj
-jej ścieżkę po nazwie pliku. Do Steama (także w trybie gry) dodaje się go przez *Gry → Dodaj grę spoza Steam do
+uruchamiania (`chmod +x` albo we właściwościach pliku) i uruchom: Twoją kopię znajdzie sam, tak jak wyżej, a jeśli
+jej nie znajdzie, wskażesz ją w menu (albo podasz jej ścieżkę po nazwie pliku). Do Steama (także w trybie gry) dodaje się go przez *Gry → Dodaj grę spoza Steam do
 biblioteki…*. Aktualizuje się z GitHub Releases narzędziami do AppImage (na przykład Gear Lever albo AppImageUpdate),
 które pobierają tylko zmienione części pliku.
 
