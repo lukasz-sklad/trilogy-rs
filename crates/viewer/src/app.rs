@@ -645,6 +645,9 @@ impl Viewer {
 struct Wanted {
     level: Option<String>,
     cell: Option<(u16, u16)>,
+    /// A copy the level did not open in: chosen again, it opens at its first level (other copies still get the
+    /// level and cell).
+    failed_in: Option<std::path::PathBuf>,
 }
 
 pub struct App {
@@ -735,7 +738,11 @@ impl App {
     /// asked: when no copy was found, or the one found did not open.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn starting_at(mut self, level: Option<String>, cell: Option<(u16, u16)>) -> Self {
-        self.wanted = Wanted { level, cell };
+        self.wanted = Wanted {
+            level,
+            cell,
+            failed_in: None,
+        };
         self
     }
 
@@ -991,13 +998,20 @@ impl App {
             bail!("no levels of the game are in it");
         }
         // The level and cell the command line asked for, in the first copy that opens; one it does not have, the
-        // first. A copy that does not open leaves them for the next.
-        let current = find_level(&levels, self.wanted.level.as_deref()).unwrap_or_else(|error| {
-            note(&format!("{error:#}: at the first level"));
+        // first. A copy that does not open leaves them for the next; one the level did not open in, chosen again,
+        // opens at its first level.
+        let asked = self.wanted.failed_in.as_deref() != Some(path);
+        let current = if asked {
+            find_level(&levels, self.wanted.level.as_deref()).unwrap_or_else(|error| {
+                note(&format!("{error:#}: at the first level"));
+                0
+            })
+        } else {
             0
-        });
+        };
+        let cell = self.wanted.cell.filter(|_| asked);
         let opened = Viewer::new(game, levels, current).and_then(|mut viewer| {
-            if let Some(cell) = self.wanted.cell {
+            if let Some(cell) = cell {
                 viewer.go_to(cell);
             }
             viewer.copy = Some(path.to_owned());
@@ -1008,9 +1022,9 @@ impl App {
         });
         let viewer = match opened {
             Ok(viewer) => viewer,
-            // The level asked for is what did not open: given up, so that the copy chosen again opens at its first.
+            // The level asked for is what did not open: this copy, chosen again, opens at its first.
             Err(error) if current != 0 => {
-                self.wanted = Wanted::default();
+                self.wanted.failed_in = Some(path.to_owned());
                 bail!("{error:#} (choose the copy again to open it at its first level)");
             }
             Err(error) => return Err(error),
