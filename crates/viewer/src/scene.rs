@@ -14,7 +14,8 @@ use crate::doors::Door;
 use crate::inventory::{Inventory, kind};
 use crate::lifts::Lift;
 use crate::lighting::Lights;
-use crate::logic::{Logic, Said, World};
+pub use crate::logic::Said;
+use crate::logic::{Logic, World};
 use crate::panels::{self, Panel, Panels};
 use crate::pickups::{Item, Pickups};
 use trilogy_formats::psxt::{self, Depth, PAGE_SIZE, TextureFile};
@@ -132,7 +133,7 @@ impl Scene {
 
     /// The player, at `at` (x, z), is in the cell they are in: its action runs as they walk in. Returns what they
     /// are told.
-    pub fn walk_into(&mut self, at: [f32; 2]) -> Option<Said> {
+    pub fn walk_into(&mut self, at: [f32; 2]) -> Vec<Said> {
         let action = self
             .grid
             .cell_at(at[0] as i32, at[1] as i32)
@@ -143,7 +144,7 @@ impl Scene {
 
     /// The player, at `at` (x, z) with their feet at `feet` looking along `ahead` (x, z), uses the switch or the
     /// door in front of them. Returns what they are told.
-    pub fn use_ahead(&mut self, at: [f32; 2], feet: f32, ahead: [f32; 2]) -> Option<Said> {
+    pub fn use_ahead(&mut self, at: [f32; 2], feet: f32, ahead: [f32; 2]) -> Vec<Said> {
         let (logic, mut world) = self.world();
         logic.use_ahead(at, feet, ahead, &mut world)
     }
