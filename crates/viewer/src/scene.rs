@@ -571,29 +571,40 @@ mod tests {
             [512, 512, 1024],
             [0, 512, 1024],
         ];
-        // Both see-through: the near one (vertices 0 to 3) first in the map.
-        let faces = [([0, 1, 2, 3], 0, 12), ([4, 5, 6, 7], 0, 12)];
+        let faces = [
+            ([0, 1, 2, 3], 0, 0),  // opaque
+            ([0, 1, 2, 3], 0, 12), // see-through, near the first corner
+            ([4, 5, 6, 7], 0, 12), // see-through, farther along z
+        ];
         let data = build::map(&vertices, &faces, 1, 1);
         let map = level::parse_map(&data).unwrap();
         let mut scene = build(&map, &Models::default(), &texture_file());
-        assert_eq!(scene.see_through, 0..12);
+        assert_eq!(scene.opaque, 0..6);
+        assert_eq!(scene.see_through, 6..18);
+        let opaque = scene.indices[..6].to_vec();
+        // The first see-through face's vertices: its two triangles come first, in the map's order.
+        let first: Vec<u32> = scene.indices[6..12].to_vec();
         let order = |scene: &Scene| -> Vec<bool> {
-            // For each triangle: whether it is the first face's.
-            scene.indices.chunks(3).map(|t| t[0] < 4).collect()
+            // For each see-through triangle: whether it is the first see-through face's.
+            scene.indices[6..]
+                .chunks(3)
+                .map(|t| first.contains(&t[0]))
+                .collect()
         };
         assert_eq!(order(&scene), [true, true, false, false]);
-        // Standing by the first face, the second is farther: it goes first.
-        let by_first = scene.vertices[0].position;
+        // Standing by the first see-through face, the second is farther: it goes first.
+        let by_first = scene.vertices[first[0] as usize].position;
         assert!(scene.sort_see_through(by_first));
         assert_eq!(order(&scene), [false, false, true, true]);
+        assert_eq!(scene.indices[..6], opaque);
         // Nothing moved: nothing changes.
         assert!(!scene.sort_see_through(by_first));
-        // By the second face, the first goes first again.
-        let by_second = scene.vertices[4].position;
+        // By the second, the first goes first again; the opaque triangles never move.
+        let second = scene.indices[6] as usize;
+        let by_second = scene.vertices[second].position;
         assert!(scene.sort_see_through(by_second));
         assert_eq!(order(&scene), [true, true, false, false]);
-        // Opaque triangles stay where they are, whatever the order.
-        assert_eq!(scene.opaque, 0..0);
+        assert_eq!(scene.indices[..6], opaque);
     }
 
     #[test]
