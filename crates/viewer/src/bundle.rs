@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use anyhow::{Context, Result, bail};
@@ -80,8 +81,9 @@ impl Making {
 }
 
 /// Makes the AppImage at `out`: `appimage` (without a game packed at its end, if it had one) with its update
-/// information wiped, then the files of the copy of the game at `copy`, packed. Written beside `out` first, so that
-/// a making cut short leaves no broken AppImage.
+/// information wiped, then the files of the copy of the game at `copy`, packed. Written beside `out` first, into a
+/// new file of this making's own, so that a making cut short, or another at the same time, leaves no broken
+/// AppImage. Only its owner may read it: the game is in it.
 pub fn make(
     appimage: &Path,
     copy: &Path,
@@ -105,18 +107,21 @@ pub fn make(
         );
     };
     program[section].fill(0);
+    static MAKINGS: AtomicUsize = AtomicUsize::new(0);
     let mut part = out.as_os_str().to_owned();
-    part.push(".part");
+    part.push(format!(
+        ".{}-{}.part",
+        std::process::id(),
+        MAKINGS.fetch_add(1, Ordering::Relaxed)
+    ));
     let part = PathBuf::from(part);
+    let file = private_file(&part).with_context(|| format!("creating {}", part.display()))?;
     let written = (|| -> Result<()> {
-        let mut file = BufWriter::new(
-            File::create(&part).with_context(|| format!("creating {}", part.display()))?,
-        );
+        let mut file = BufWriter::new(file);
         file.write_all(&program)?;
         trilogy_vfs::pack::write(&mut game, &mut file, progress)?;
         let file = file.into_inner().map_err(|error| error.into_error())?;
         file.sync_all()?;
-        executable(&part)?;
         fs::rename(&part, out).with_context(|| format!("naming it {}", out.display()))?;
         Ok(())
     })();
@@ -126,15 +131,13 @@ pub fn make(
     written
 }
 
-#[cfg(unix)]
-fn executable(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-}
-
-#[cfg(not(unix))]
-fn executable(_: &Path) -> std::io::Result<()> {
-    Ok(())
+/// A new file (never one there already, nor where a link points), that only its owner may read, write and run.
+fn private_file(path: &Path) -> std::io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o700);
+    options.open(path)
 }
 
 /// Where in an ELF file (64-bit, little endian, as an x86-64 AppImage's runtime is) its update information is: the
@@ -232,7 +235,18 @@ mod tests {
         let mut steps = 0;
         make(&appimage, &copy, &out, |_, _| steps += 1).unwrap();
         assert_eq!(steps, 2);
-        assert!(!folder.join(format!("{FILE_NAME}.part")).exists());
+        let parts = fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .count();
+        assert_eq!(parts, 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&out).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
         let made = fs::read(&out).unwrap();
         // The program as it was, its update information wiped, and the game after it.
         let program = elf_with_update_information();

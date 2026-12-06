@@ -194,6 +194,13 @@ pub fn write(
         offset += contents.len() as u64;
         progress(done + 1, files.len());
     }
+    // Longer, it would not be read back.
+    if index.len() as u64 > MAX_INDEX {
+        return Err(invalid(format!(
+            "the paths of {} files are too long to pack",
+            files.len()
+        )));
+    }
     out.write_all(&index)?;
     let length = offset + index.len() as u64 + FOOTER;
     out.write_all(&offset.to_le_bytes())?;
@@ -258,6 +265,16 @@ mod tests {
                 .is_none()
         );
         assert_eq!(length(&mut Cursor::new(vec![0; 100])).unwrap(), None);
+    }
+
+    #[test]
+    fn a_pack_too_long_to_be_read_back_is_not_written() {
+        let mut source = MemorySource::default();
+        // 16500 index entries of 1018 bytes: more than its 16 MiB.
+        for number in 0..16_500 {
+            source.insert(&format!("{number:0>1000}"), Vec::new());
+        }
+        assert!(write(&mut source, &mut Vec::new(), |_, _| {}).is_err());
     }
 
     #[test]
