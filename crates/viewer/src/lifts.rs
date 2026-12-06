@@ -17,6 +17,8 @@ const STEP: f32 = 32.0;
 
 #[derive(Debug, Clone)]
 pub struct Lift {
+    /// Its number in the level's table of lifts: commands name it so.
+    pub number: usize,
     cells: Vec<(u16, u16)>,
     /// Their ceilings, as bytes, from when the level was loaded (a 0 there means 48 steps above the floor, and
     /// the floor moves).
@@ -47,9 +49,10 @@ pub struct Lift {
 }
 
 impl Lift {
-    /// A lift from its record, its model's vertices in the scene and their heights above its floor. `None` when
-    /// its rectangle is not inside the grid.
+    /// Lift `number` of the level from its record, its model's vertices in the scene and their heights above its
+    /// floor. `None` when its rectangle is not inside the grid.
     pub fn new(
+        number: usize,
         record: &level::Lift,
         grid: &Grid,
         vertices: Range<usize>,
@@ -72,6 +75,7 @@ impl Lift {
         let (bottom, top) = (f32::from(bottom) * STEP, f32::from(top) * STEP);
         let up = record.starts_up();
         Some(Self {
+            number,
             cells,
             ceilings,
             area: [
@@ -216,7 +220,7 @@ mod tests {
             pressed: 0,
             model: 0,
         };
-        let lift = Lift::new(&record, &grid, 0..1, vec![16.0]).unwrap();
+        let lift = Lift::new(0, &record, &grid, 0..1, vec![16.0]).unwrap();
         let mut grid = grid;
         lift.set_cells(&mut grid);
         (grid, lift)
@@ -301,7 +305,7 @@ mod tests {
             pressed: 0,
             model: 0,
         };
-        let mut lift = Lift::new(&record, &grid, 0..0, Vec::new()).unwrap();
+        let mut lift = Lift::new(0, &record, &grid, 0..0, Vec::new()).unwrap();
         // The last press only when it needs just one more.
         assert!(!lift.switch(1, true));
         assert!(lift.switch(1, false));
@@ -310,7 +314,7 @@ mod tests {
         assert!(lift.moving);
         // One that needs none goes by itself, and on and on.
         record.switches = 0;
-        let mut lift = Lift::new(&record, &grid, 0..0, Vec::new()).unwrap();
+        let mut lift = Lift::new(0, &record, &grid, 0..0, Vec::new()).unwrap();
         run(&mut lift, &mut grid, 0.05);
         assert!(lift.moving);
         assert!(!lift.switch(1, false));
@@ -349,7 +353,7 @@ mod tests {
             pressed: 0,
             model: 0,
         };
-        Lift::new(&record, &grid, 0..0, Vec::new())
+        Lift::new(0, &record, &grid, 0..0, Vec::new())
             .unwrap()
             .set_cells(&mut grid);
         assert!(crate::walk::open(&grid, x, z, 64));
@@ -371,6 +375,6 @@ mod tests {
             pressed: 0,
             model: 0,
         };
-        assert!(Lift::new(&record, &grid, 0..0, Vec::new()).is_none());
+        assert!(Lift::new(0, &record, &grid, 0..0, Vec::new()).is_none());
     }
 }

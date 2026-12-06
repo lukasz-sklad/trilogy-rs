@@ -43,6 +43,8 @@ pub enum Unlock {
 
 #[derive(Debug, Clone)]
 pub struct Door {
+    /// Its number in the level's table of doors: commands name it so.
+    pub number: usize,
     /// The door's middle, (x, z).
     centre: [f32; 2],
     along_z: bool,
@@ -69,9 +71,10 @@ pub struct Door {
 }
 
 impl Door {
-    /// A door from its record, its model's vertices in the scene and their heights when shut. `None` when its cell
-    /// is outside the grid.
+    /// Door `number` of the level from its record, its model's vertices in the scene and their heights when shut.
+    /// `None` when its cell is outside the grid.
     pub fn new(
+        number: usize,
         record: &level::Door,
         grid: &Grid,
         vertices: Range<usize>,
@@ -85,6 +88,7 @@ impl Door {
         // One with no lock opens as the level starts.
         let open = record.starts_open() || record.lock == 0;
         Some(Self {
+            number,
             centre: [x as f32, z as f32],
             along_z: record.along_z(),
             floor,
@@ -258,7 +262,7 @@ mod tests {
             rotation: 2,
             model: 0,
         };
-        let door = Door::new(&record, &grid, 0..1, vec![80.0]).unwrap();
+        let door = Door::new(0, &record, &grid, 0..1, vec![80.0]).unwrap();
         door.set_cells(&mut grid);
         (grid, door)
     }

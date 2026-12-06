@@ -146,15 +146,16 @@ impl Logic {
             world.doors[door].open();
             return None;
         }
+        let number = world.doors[door].number;
         // The action that opens it, not one a switch turns on with it.
         let Some(action) = (1..self.actions.len()).find(|&action| {
-            self.has(action, Command::OPEN_DOOR, Some(door))
+            self.has(action, Command::OPEN_DOOR, Some(number))
                 && !self.has(action, Command::SWITCH, None)
         }) else {
             return Some(Said::UseItsSwitch);
         };
         if self.run_used(action, world) {
-            None
+            self.said
         } else {
             Some(self.said.unwrap_or(Said::Locked))
         }
@@ -264,7 +265,7 @@ impl Logic {
             }
             Command::UNLOCK_DOOR | Command::OPEN_DOOR => {
                 let open = command.op == Command::OPEN_DOOR;
-                let Some(door) = world.doors.get_mut(target) else {
+                let Some(door) = world.doors.iter_mut().find(|door| door.number == target) else {
                     return false;
                 };
                 if (open && !run.used) || (!open && run.again) {
@@ -307,7 +308,7 @@ impl Logic {
                 self.switched.push(target);
             }
             Command::LAST_LIFT_PRESS | Command::LIFT => {
-                let Some(lift) = world.lifts.get_mut(target) else {
+                let Some(lift) = world.lifts.iter_mut().find(|lift| lift.number == target) else {
                     return false;
                 };
                 if run.again {
@@ -472,7 +473,7 @@ mod tests {
     const SOUTH: [f32; 2] = [0.0, 1.0];
     const EAST: [f32; 2] = [1.0, 0.0];
 
-    /// A level: door 0 (lock 2) at cell (2, 8), door 1 (lock 1) at (9, 8), lift 0 at (9, 2), switch object 3 (kind
+    /// A level: door 0 (lock 2) at cell (2, 8), door 1 (lock 1) at (9, 8), door 2 (lock 1) at (5, 8), lift 0 at (9, 2), switch object 3 (kind
     /// 24) at cell (6, 2) and battery switch object 5 at (0, 2), light 0 that waits for 2 presses. Its actions:
     ///
     /// 1. switch 3: turns it on, a press for door 0, sends the lift; once.
@@ -483,6 +484,7 @@ mod tests {
     /// 6. a command not known.
     /// 7. a chain that goes round in a circle.
     /// 8. battery switch 5: turns it on and sends the lift.
+    /// 9. opening door 2, then the exit.
     struct Level {
         grid: Grid,
         doors: Vec<Door>,
@@ -496,9 +498,10 @@ mod tests {
     impl Level {
         fn new() -> Self {
             let grid = grid();
-            let doors = [door((2, 8), 2), door((9, 8), 1)]
+            let doors = [door((2, 8), 2), door((9, 8), 1), door((5, 8), 1)]
                 .iter()
-                .map(|record| Door::new(record, &grid, 0..0, Vec::new()).unwrap())
+                .enumerate()
+                .map(|(number, record)| Door::new(number, record, &grid, 0..0, Vec::new()).unwrap())
                 .collect();
             let lift = level::Lift {
                 cell: (9, 2),
@@ -511,7 +514,7 @@ mod tests {
                 pressed: 0,
                 model: 0,
             };
-            let lifts = vec![Lift::new(&lift, &grid, 0..0, Vec::new()).unwrap()];
+            let lifts = vec![Lift::new(0, &lift, &grid, 0..0, Vec::new()).unwrap()];
             let mut light = Light([0; 28]);
             light.0[27] = 2;
             let mut vertices = Vec::new();
@@ -544,6 +547,7 @@ mod tests {
                 action(1, 7, 255),
                 action(1, 8, 255),
                 action(1, 9, 1),
+                action(1, 11, 255),
             ];
             let commands = vec![
                 command(Command::SWITCH, 1, 3, 1),
@@ -557,6 +561,8 @@ mod tests {
                 command(Command::NOTHING, 0, 0, 8),
                 command(Command::SWITCH, 1, 5, 10),
                 command(Command::LIFT, 1, 0, 255),
+                command(Command::OPEN_DOOR, 1, 2, 12),
+                command(Command::EXIT, 0, 0, 255),
             ];
             Self {
                 panels: Panels::new(switches, &mut vertices),
@@ -607,9 +613,11 @@ mod tests {
         }
     }
 
-    /// Where the player stands to use door 0 (its middle at (-1792, 1536)) and door 1 ((1792, 1536)).
+    /// Where the player stands to use door 0 (its middle at (-1792, 1536)), door 1 ((1792, 1536)) and door 2
+    /// ((-256, 1536)).
     const AT_DOOR_0: [f32; 2] = [-2492.0, 1536.0];
     const AT_DOOR_1: [f32; 2] = [1092.0, 1536.0];
+    const AT_DOOR_2: [f32; 2] = [-956.0, 1536.0];
 
     #[test]
     fn a_door_says_it_is_locked_until_its_switch_and_then_opens() {
@@ -694,6 +702,23 @@ mod tests {
         // A switch is not turned on by walking in.
         level.walk_into(1);
         assert!(!level.switch_on(3));
+    }
+
+    #[test]
+    fn a_door_opened_by_a_chain_says_what_the_chain_said() {
+        let mut level = Level::new();
+        assert_eq!(level.use_from(AT_DOOR_2, EAST), Some(Said::Exit));
+        assert!(level.doors[2].unlocked());
+    }
+
+    #[test]
+    fn commands_name_doors_by_their_number_in_the_level() {
+        let mut level = Level::new();
+        // Door 0 left out (its cell outside the grid, say): the switch's press for it goes to no other door.
+        level.doors.remove(0);
+        assert_eq!(level.use_from(IN_FRONT, NORTH), None);
+        assert!(!level.switch_on(3));
+        assert!(!level.doors[0].unlocked() && !level.doors[1].unlocked());
     }
 
     #[test]

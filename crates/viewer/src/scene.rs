@@ -534,7 +534,7 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
             None => scene.skipped += 1,
         }
     }
-    for record in &doors {
+    for (number, record) in doors.iter().enumerate() {
         let Some(floor) = scene
             .grid
             .cell(u16::from(record.cell.0), u16::from(record.cell.1))
@@ -560,13 +560,14 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
             .iter()
             .map(|v| v.position[1])
             .collect();
-        if let Some(door) = Door::new(record, &scene.grid, range, shut) {
+        if let Some(door) = Door::new(number, record, &scene.grid, range, shut) {
             door.set_cells(&mut scene.grid);
             door.place(&mut scene.vertices);
             scene.doors.push(door);
         }
     }
-    for record in &lifts {
+    // A door or a lift left out keeps the others' numbers: commands name them by their place in the level's table.
+    for (number, record) in lifts.iter().enumerate() {
         // A lift whose rectangle is not all inside the grid is left out, its model too.
         if record.floors(&scene.grid).is_none() {
             continue;
@@ -587,7 +588,7 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
             .iter()
             .map(|v| v.position[1])
             .collect();
-        if let Some(lift) = Lift::new(record, &scene.grid, range, heights) {
+        if let Some(lift) = Lift::new(number, record, &scene.grid, range, heights) {
             lift.set_cells(&mut scene.grid);
             lift.place(&mut scene.vertices);
             scene.lifts.push(lift);
