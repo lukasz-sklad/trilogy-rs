@@ -20,6 +20,24 @@ pollster = "1"
 wgpu = "31"
 winit = "0.30"
 
+# What ships and what players run (the AppImage, the page, the private container): as fast and as small as the
+# compiler makes it, whatever the build costs. The whole program is optimised as one (fat LTO, one codegen unit), a
+# panic ends it at once instead of unwinding (nothing here catches one; the page's panic hook still runs), and
+# symbols are left out. Tests and clippy do not use this profile.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# For trying a change (cargo build --profile quick): optimised, but without LTO and in pieces, so that a change
+# rebuilds in seconds instead of a minute. Nothing ships from it.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

@@ -15,10 +15,12 @@ if [ "$have" != "$wanted" ]; then
     exit 1
 fi
 
-cargo build --release -p trilogy-viewer --lib --target wasm32-unknown-unknown
+# The release profile strips everything, which here would take the section that tells wasm-bindgen which WebAssembly
+# features the module uses: only debug information is stripped, and wasm-bindgen leaves out the names after.
+CARGO_PROFILE_RELEASE_STRIP=debuginfo cargo build --release -p trilogy-viewer --lib --target wasm32-unknown-unknown
 rm -rf web/dist
 mkdir -p web/dist
-wasm-bindgen --target web --no-typescript --out-dir web/dist/pkg \
-    target/wasm32-unknown-unknown/release/trilogy_viewer.wasm
+wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section \
+    --out-dir web/dist/pkg target/wasm32-unknown-unknown/release/trilogy_viewer.wasm
 cp web/index.html web/dist/
 echo "built web/dist"
