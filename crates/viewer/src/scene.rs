@@ -10,6 +10,7 @@ use trilogy_formats::level::{self, Face, Grid, Map, Model};
 
 use crate::animation::Animations;
 use crate::doors::Door;
+use crate::lifts::Lift;
 use crate::lighting::Lights;
 use trilogy_formats::psxt::{self, Depth, PAGE_SIZE, TextureFile};
 
@@ -41,8 +42,9 @@ pub struct Scene {
     pub start_yaw: f32,
     /// The cells, for walking; doors change them as they open and close.
     pub grid: Grid,
-    /// The doors, their models among `vertices`.
+    /// The doors and lifts, their models among `vertices`.
     pub doors: Vec<Door>,
+    pub lifts: Vec<Lift>,
     pub lights: Lights,
     pub animations: Animations,
     /// The faces with animated textures, their vertices together in `animated_vertices`.
@@ -230,8 +232,46 @@ fn add_face(
     Some(count)
 }
 
-/// How far above the floor a door's model stands.
-const DOOR_RAISED: f32 = 16.0;
+/// How far above the floor a door's or a lift's model stands.
+const MODEL_RAISED: f32 = 16.0;
+
+/// The models of a level's doors and lifts, by number ([`level::Door::model`], [`level::Lift::model`]).
+#[derive(Debug, Default)]
+pub struct Models {
+    pub doors: HashMap<u8, Model>,
+    pub lifts: HashMap<u8, Model>,
+}
+
+/// Adds a model's faces, its vertices where `point` puts them. Returns the vertices added.
+fn add_model(
+    scene: &mut Scene,
+    see_through: &mut Vec<u32>,
+    placed: &mut Textures,
+    model: Option<&Model>,
+    point: impl Fn(level::Vertex) -> [f32; 3],
+) -> Range<usize> {
+    let first = scene.vertices.len();
+    let Some(model) = model else {
+        return first..first;
+    };
+    for face in &model.faces {
+        let texture = placed.place(face.texture);
+        if add_face(
+            scene,
+            see_through,
+            texture,
+            face,
+            &model.vertices,
+            &point,
+            true,
+        )
+        .is_none()
+        {
+            scene.skipped += 1;
+        }
+    }
+    first..scene.vertices.len()
+}
 
 /// Reads one of the map's tables; a table that cannot be read is noted and left empty.
 fn table<T: Default>(
@@ -245,12 +285,13 @@ fn table<T: Default>(
     })
 }
 
-/// The scene of a level: its map (faces, doors, lights, animated textures), the door models by number
-/// ([`level::Door::model`]; a door without one still closes its cells) and its textures.
-pub fn build(map: &Map, models: &HashMap<u8, Model>, textures: &TextureFile) -> Scene {
+/// The scene of a level: its map (faces, doors, lifts, lights, animated textures), the models of its doors and
+/// lifts (a door without one still closes its cells, a lift without one still carries them) and its textures.
+pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
     let mut placed = Textures::new(textures);
     let mut problems = Vec::new();
     let doors = table(&mut problems, "doors", map.doors());
+    let lifts = table(&mut problems, "lifts", map.lifts());
     let lights = table(&mut problems, "lights", map.lights());
     let animations = Animations::new(&table(&mut problems, "animations", map.animations()));
     let frames: HashMap<u16, Placed> = animations
@@ -326,30 +367,12 @@ pub fn build(map: &Map, models: &HashMap<u8, Model>, textures: &TextureFile) -> 
             let (vx, vz) = (f32::from(v.x), f32::from(v.z));
             [
                 x as f32 + vx * cos + vz * sin,
-                floor as f32 + DOOR_RAISED + f32::from(v.y),
+                floor as f32 + MODEL_RAISED + f32::from(v.y),
                 z as f32 - vx * sin + vz * cos,
             ]
         };
-        let first = scene.vertices.len();
-        if let Some(model) = models.get(&record.model) {
-            for face in &model.faces {
-                let texture = placed.place(face.texture);
-                if add_face(
-                    &mut scene,
-                    &mut see_through,
-                    texture,
-                    face,
-                    &model.vertices,
-                    point,
-                    true,
-                )
-                .is_none()
-                {
-                    scene.skipped += 1;
-                }
-            }
-        }
-        let range = first..scene.vertices.len();
+        let model = models.doors.get(&record.model);
+        let range = add_model(&mut scene, &mut see_through, &mut placed, model, point);
         let shut = scene.vertices[range.clone()]
             .iter()
             .map(|v| v.position[1])
@@ -358,6 +381,32 @@ pub fn build(map: &Map, models: &HashMap<u8, Model>, textures: &TextureFile) -> 
             door.set_cells(&mut scene.grid);
             door.place(&mut scene.vertices);
             scene.doors.push(door);
+        }
+    }
+    for record in &lifts {
+        let (x, z) = (u16::from(record.cell.0), u16::from(record.cell.1));
+        if scene.grid.cell(x, z).is_none() {
+            continue;
+        }
+        // The model, as stored, from the middle of the lift's first cell; its heights from the lift's floor.
+        let (x, _, z) = scene.grid.cell_centre(x, z);
+        let point = |v: level::Vertex| {
+            [
+                x as f32 + f32::from(v.x),
+                MODEL_RAISED + f32::from(v.y),
+                z as f32 + f32::from(v.z),
+            ]
+        };
+        let model = models.lifts.get(&record.model);
+        let range = add_model(&mut scene, &mut see_through, &mut placed, model, point);
+        let heights = scene.vertices[range.clone()]
+            .iter()
+            .map(|v| v.position[1])
+            .collect();
+        if let Some(lift) = Lift::new(record, &scene.grid, range, heights) {
+            lift.set_cells(&mut scene.grid);
+            lift.place(&mut scene.vertices);
+            scene.lifts.push(lift);
         }
     }
     let opaque = scene.indices.len() as u32;
@@ -443,7 +492,7 @@ mod tests {
         ];
         let data = build::map(&vertices, &faces, 1, 1);
         let map = level::parse_map(&data).unwrap();
-        let scene = build(&map, &HashMap::new(), &texture_file());
+        let scene = build(&map, &Models::default(), &texture_file());
         assert_eq!(scene.skipped, 2);
         assert_eq!(scene.vertices.len(), 4 + 3 + 4 + 4);
         assert_eq!(scene.layers.len(), 1);
@@ -476,9 +525,9 @@ mod tests {
         data[36 + 4 * 8 + 19] = 0x80 | 5;
         // Slot 0 shows texture 0, then texture 1 for 2 ticks, and again.
         let steps = [[0, 0, 0, 0], [0, 0, 3, 0x80], [0, 0, 1, 0], [0, 0, 1, 0x80]];
-        build::tables(&mut data, &[], &[], &[[0, 0, 0, 0]], &steps);
+        build::tables(&mut data, &[], &[], &[], &[[0, 0, 0, 0]], &steps);
         let map = level::parse_map(&data).unwrap();
-        let mut scene = build(&map, &HashMap::new(), &texture_file());
+        let mut scene = build(&map, &Models::default(), &texture_file());
         assert!(scene.problems.is_empty());
         assert_eq!(scene.vertices[0].light, 20);
         assert_eq!(scene.vertices[3].light, 23);
@@ -498,10 +547,10 @@ mod tests {
     #[test]
     fn notes_tables_it_cannot_read() {
         let mut data = build::map(&[[0, 0, 0]], &[], 1, 1);
-        build::tables(&mut data, &[], &[[0; 28]], &[], &[]);
+        build::tables(&mut data, &[], &[], &[[0; 28]], &[], &[]);
         data.truncate(data.len() - 1);
         let map = level::parse_map(&data).unwrap();
-        let scene = build(&map, &HashMap::new(), &texture_file());
+        let scene = build(&map, &Models::default(), &texture_file());
         assert_eq!(scene.problems.len(), 2);
         assert!(scene.problems[0].starts_with("lights not read"));
     }
@@ -520,16 +569,19 @@ mod tests {
             &[([0, 1, 2, 3], 0, 0)],
         ))
         .unwrap();
-        let models = HashMap::from([(1, model)]);
+        let models = Models {
+            doors: HashMap::from([(1, model)]),
+            ..Models::default()
+        };
         let scene = build(&map, &models, &texture_file());
         assert_eq!(scene.doors.len(), 2);
         let door = &scene.doors[0];
         assert_eq!(door.vertices, 0..4);
         // Its middle is (0, 256): cell (2, 3) is centred on (-256, 256), the door 256 further along x.
-        assert_eq!(scene.vertices[0].position, [-512.0, DOOR_RAISED, 256.0]);
+        assert_eq!(scene.vertices[0].position, [-512.0, MODEL_RAISED, 256.0]);
         assert_eq!(
             scene.vertices[2].position,
-            [512.0, DOOR_RAISED + 1024.0, 256.0]
+            [512.0, MODEL_RAISED + 1024.0, 256.0]
         );
         assert_eq!(scene.opaque, 0..6);
         for x in 1..=4 {
@@ -539,6 +591,40 @@ mod tests {
         // The second starts open: its cells (along x from -1, the first outside the grid) let the player through.
         assert_eq!(scene.doors[1].vertices, 4..4);
         assert!(!scene.grid.cell(0, 0).unwrap().solid());
+    }
+
+    #[test]
+    fn places_lift_models_on_their_floors() {
+        let mut data = build::map(&[[0, 0, 0]], &[], 6, 6);
+        // Lift of 2×3 cells from (1, 2), rising 40 steps, up at the start, model 3; and one off the grid.
+        let lift = [1, 2, 2, 3, 0, 40, 1, 1, 0, 0, 1, 0, 3, 0, 0, 0];
+        let outside = [5, 5, 2, 1, 0, 40, 1, 1, 0, 0, 1, 0, 3, 0, 0, 0];
+        build::tables(&mut data, &[], &[lift, outside], &[], &[], &[]);
+        let map = level::parse_map(&data).unwrap();
+        let model = level::parse_model(&build::model(
+            &[
+                [-256, 0, -256],
+                [768, 0, -256],
+                [768, 0, 1280],
+                [-256, 0, 1280],
+            ],
+            &[([0, 1, 2, 3], 0, 0)],
+        ))
+        .unwrap();
+        let models = Models {
+            lifts: HashMap::from([(3, model)]),
+            ..Models::default()
+        };
+        let scene = build(&map, &models, &texture_file());
+        assert_eq!(scene.lifts.len(), 1);
+        assert_eq!(scene.lifts[0].vertices, 0..4);
+        // Cell (1, 2) is centred on (-768, -256); the lift is up, at 40 steps of 32.
+        assert_eq!(
+            scene.vertices[0].position,
+            [-1024.0, 1280.0 + MODEL_RAISED, -512.0]
+        );
+        assert_eq!(scene.grid.cell(2, 4).unwrap().floor(), 1280);
+        assert_eq!(scene.grid.cell(3, 4).unwrap().floor(), 0);
     }
 
     #[test]

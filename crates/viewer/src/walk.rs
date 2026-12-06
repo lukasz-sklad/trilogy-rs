@@ -4,9 +4,14 @@
 //! not measured: the game lets the player over them whatever their height. Any drop is taken. Moves along x and
 //! along z are tried apart, so that the player slides along walls; each is checked, as in the game, at points of
 //! the leading edge and the centre, not along the whole circle, which can graze a corner. [`stands`] checks the
-//! whole circle, for landing.
+//! whole circle, for landing. A cell with no floor face is outside the level, unless a model is its floor
+//! ([`MODEL_FLOOR`]).
 
 use trilogy_formats::level::{CELL_SIZE, Grid};
+
+/// The face number a cell is given when its floor is a model's, a lift's: no map has that many faces. Lifts have no
+/// floor faces of their own in the map; with this the player can walk on them.
+pub const MODEL_FLOOR: i32 = i32::MAX;
 
 /// From the player's centre to their edge, in world units (a cell is 512).
 pub const RADIUS: i32 = 200;

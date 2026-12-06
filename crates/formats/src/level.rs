@@ -7,8 +7,9 @@
 //! (four 32-bit vertex numbers, the fourth -1 on a triangle, a 16-bit texture number, flags and light, 20 bytes
 //! in all; the last face is all -1), and the grid: 16 bytes a cell, row by row along x. Cell `(x, z)` spans
 //! `CELL_SIZE` world units centred on `x * 512 - width * 256 + 256` (z likewise). The tables after the grid
-//! follow one another, each a count of fixed-size records ([`Map::doors`], [`Map::lights`], [`Map::animations`]; the
-//! others are kept as bytes). A door's model is chunk `Dnnn` of the level file, read by [`parse_model`].
+//! follow one another, each a count of fixed-size records ([`Map::doors`], [`Map::lifts`], [`Map::lights`],
+//! [`Map::animations`]; the others are kept as bytes). A door's model is chunk `Dnnn` of the level file, a lift's
+//! `Lnnn`, both read by [`parse_model`].
 
 use std::ops::Range;
 
@@ -32,7 +33,15 @@ pub struct LevelFile<'a> {
 impl<'a> LevelFile<'a> {
     /// The model of door number `model` ([`Door::model`]): chunk `Dnnn`, if the level has it.
     pub fn door_model(&self, model: u8) -> Option<&'a [u8]> {
-        let id = format!("D{model:03}");
+        self.chunk(&format!("D{model:03}"))
+    }
+
+    /// The model of lift number `model` ([`Lift::model`]): chunk `Lnnn`, if the level has it.
+    pub fn lift_model(&self, model: u8) -> Option<&'a [u8]> {
+        self.chunk(&format!("L{model:03}"))
+    }
+
+    fn chunk(&self, id: &str) -> Option<&'a [u8]> {
         self.extra
             .iter()
             .find(|c| c.id == id.as_bytes())
@@ -310,6 +319,57 @@ impl Door {
     }
 }
 
+/// A lift (16 bytes): a rectangle of cells whose floor goes between two heights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lift {
+    /// The rectangle's first cell, (x, z), and its size in cells along x and z.
+    pub cell: (u8, u8),
+    pub size: (u8, u8),
+    /// How far the top is above the bottom, in steps of 32. The bottom is the floor of the first cell.
+    pub rise: u8,
+    /// 1: up when the level starts; 16: twice as fast.
+    pub flags: u8,
+    /// Not 0: it goes back after `hold` from either end; 0: only when it is away from where it started.
+    pub returns: u8,
+    /// Game ticks (30 a second) it waits before it goes back; 0: it stays.
+    pub hold: u8,
+    /// Switch presses it needs before it moves.
+    pub switches: u8,
+    /// Its model: chunk `Lnnn` of the level file ([`LevelFile::lift_model`]). Some lifts have none.
+    pub model: u8,
+}
+
+impl Lift {
+    pub fn starts_up(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    pub fn fast(&self) -> bool {
+        self.flags & 16 != 0
+    }
+
+    /// The cells of its rectangle, (x, z); `None` when the rectangle is not inside the grid.
+    pub fn cells(&self, grid: &Grid) -> Option<Vec<(u16, u16)>> {
+        let (x, z) = (u16::from(self.cell.0), u16::from(self.cell.1));
+        let (width, depth) = (u16::from(self.size.0), u16::from(self.size.1));
+        if x + width > grid.width || z + depth > grid.depth {
+            return None;
+        }
+        Some(
+            (z..z + depth)
+                .flat_map(|cz| (x..x + width).map(move |cx| (cx, cz)))
+                .collect(),
+        )
+    }
+
+    /// Its bottom and top floors in steps of 32, as the cells keep them (a byte: the top wraps as the game's does);
+    /// `None` when its first cell is outside the grid.
+    pub fn floors(&self, grid: &Grid) -> Option<(u8, u8)> {
+        let bottom = grid.cell(u16::from(self.cell.0), u16::from(self.cell.1))?.0[11];
+        Some((bottom, bottom.wrapping_add(self.rise)))
+    }
+}
+
 /// One light (28 bytes). A face names its light by the low 7 bits of its light byte. Colours are RGB as the
 /// PlayStation shades a texture: 128 leaves it as it is, 255 nearly doubles it, 0 makes it black.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +484,7 @@ pub struct Animations {
 /// Where the tables after the grid that are read are, as byte ranges of [`Map::tables`].
 struct Layout {
     doors: Range<usize>,
+    lifts: Range<usize>,
     lights: Range<usize>,
     slots: Range<usize>,
     steps: Range<usize>,
@@ -469,6 +530,7 @@ impl Map<'_> {
             .collect();
         Layout {
             doors: ranges[4].clone(),
+            lifts: ranges[5].clone(),
             lights: ranges[8].clone(),
             slots: ranges[9].clone(),
             steps: ranges[10].clone(),
@@ -486,6 +548,26 @@ impl Map<'_> {
                 self.tables.len()
             ))
         })
+    }
+
+    /// The lifts table.
+    pub fn lifts(&self) -> Result<Vec<Lift>> {
+        let records = self.table("lifts", self.layout().lifts, 16)?;
+        Ok(records
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|r| Lift {
+                cell: (r[0], r[1]),
+                size: (r[2], r[3]),
+                rise: r[5],
+                flags: r[7],
+                returns: r[8],
+                hold: r[9],
+                switches: r[10],
+                model: r[12],
+            })
+            .collect())
     }
 
     /// The lights table.
@@ -700,23 +782,26 @@ pub fn parse_map(map: &[u8]) -> Result<Map<'_>> {
 pub mod build {
     /// Adds a doors table (8-byte records) to a map made by [`map`], which has no other tables.
     pub fn doors(map: &mut Vec<u8>, records: &[[u8; 8]]) {
-        tables(map, records, &[], &[], &[]);
+        tables(map, records, &[], &[], &[], &[]);
     }
 
-    /// Adds the tables that are read to a map made by [`map`], which has none: doors, lights, animation slots and
-    /// animation steps.
+    /// Adds the tables that are read to a map made by [`map`], which has none: doors, lifts, lights, animation
+    /// slots and animation steps.
     pub fn tables(
         map: &mut Vec<u8>,
         doors: &[[u8; 8]],
+        lifts: &[[u8; 16]],
         lights: &[[u8; 28]],
         slots: &[[u8; 4]],
         steps: &[[u8; 4]],
     ) {
         map[20..22].copy_from_slice(&(doors.len() as u16).to_le_bytes());
+        map[22..24].copy_from_slice(&(lifts.len() as u16).to_le_bytes());
         map[13] = lights.len() as u8;
         map[26..28].copy_from_slice(&(slots.len() as u16).to_le_bytes());
         map[30..32].copy_from_slice(&(steps.len() as u16).to_le_bytes());
         map.extend(doors.iter().flatten());
+        map.extend(lifts.iter().flatten());
         map.extend(lights.iter().flatten());
         map.extend(slots.iter().flatten());
         map.extend(steps.iter().flatten());
@@ -785,10 +870,16 @@ mod tests {
 
     #[test]
     fn splits_the_map_from_the_rest() {
-        let data = iff::build(b"0000", &[(b"MAP0", &[1, 2, 3, 4]), (b"D000", &[5])]);
+        let data = iff::build(
+            b"0000",
+            &[(b"MAP0", &[1, 2, 3, 4]), (b"D000", &[5]), (b"L003", &[6])],
+        );
         let level = parse(&data).unwrap();
         assert_eq!(level.map, &[1, 2, 3, 4]);
-        assert_eq!(level.extra.len(), 1);
+        assert_eq!(level.extra.len(), 2);
+        assert_eq!(level.door_model(0), Some(&[5][..]));
+        assert_eq!(level.lift_model(3), Some(&[6][..]));
+        assert_eq!((level.door_model(3), level.lift_model(0)), (None, None));
         assert!(parse(&iff::build(b"0000", &[(b"D000", &[5])])).is_err());
     }
 
@@ -945,9 +1036,36 @@ mod tests {
             [9, 0, 3, 0],
             [9, 0, 11, 0x80],
         ];
-        build::tables(&mut data, &[[0; 8]], &[light], &slots, &steps);
+        // A lift of 2×3 cells from (1, 0), rising 40 steps, up at the start, model 2.
+        let lift = [1, 0, 2, 3, 0, 40, 1, 17, 0, 90, 2, 0, 2, 0, 0, 0];
+        build::tables(&mut data, &[[0; 8]], &[lift], &[light], &slots, &steps);
         let map = parse_map(&data).unwrap();
         assert_eq!(map.doors().unwrap().len(), 1);
+        let lifts = map.lifts().unwrap();
+        assert_eq!(
+            lifts,
+            [Lift {
+                cell: (1, 0),
+                size: (2, 3),
+                rise: 40,
+                flags: 17,
+                returns: 0,
+                hold: 90,
+                switches: 2,
+                model: 2,
+            }]
+        );
+        assert!(lifts[0].starts_up() && lifts[0].fast());
+        // The map is one cell: the rectangle does not fit.
+        assert_eq!(lifts[0].cells(&map.grid), None);
+        let grid = Grid {
+            width: 3,
+            depth: 3,
+            cells: vec![Cell([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 250, 0, 0, 0, 0]); 9],
+        };
+        let cells = lifts[0].cells(&grid).unwrap();
+        assert_eq!(cells, [(1, 0), (2, 0), (1, 1), (2, 1), (1, 2), (2, 2)]);
+        assert_eq!(lifts[0].floors(&grid), Some((250, 34)));
         let lights = map.lights().unwrap();
         let light = lights[0];
         assert_eq!(

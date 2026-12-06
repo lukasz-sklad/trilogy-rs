@@ -6,6 +6,7 @@
 
 mod animation;
 mod doors;
+mod lifts;
 mod lighting;
 mod render;
 mod scene;
@@ -103,6 +104,30 @@ fn code(path: &str) -> &str {
     name.get(1..4).unwrap_or(name)
 }
 
+/// The models numbered `numbers`, each read once from the chunk `chunk` finds for it. One that cannot be read is
+/// reported and left out; one the level does not have is left out.
+fn read_models<'a>(
+    path: &str,
+    kind: &str,
+    numbers: impl Iterator<Item = u8>,
+    chunk: impl Fn(u8) -> Option<&'a [u8]>,
+) -> HashMap<u8, level::Model> {
+    let mut models = HashMap::new();
+    for number in numbers {
+        if models.contains_key(&number) {
+            continue;
+        }
+        match chunk(number).map(level::parse_model) {
+            Some(Ok(model)) => {
+                models.insert(number, model);
+            }
+            Some(Err(error)) => eprintln!("{path}: {kind} model {number}: {error}"),
+            None => {}
+        }
+    }
+    models
+}
+
 fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
     let data = game.read(path)?;
     let file = level::parse(&data).with_context(|| format!("reading {path}"))?;
@@ -116,30 +141,29 @@ fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
         .ok_or_else(|| anyhow!("no textures for {path} ({folder}/{code}GFX.BIN)"))?;
     let pages =
         psxt::parse(&game.read(&textures)?).with_context(|| format!("reading {textures}"))?;
-    let mut models = HashMap::new();
-    for door in map.doors().iter().flatten() {
-        if models.contains_key(&door.model) {
-            continue;
-        }
-        match file.door_model(door.model).map(level::parse_model) {
-            Some(Ok(model)) => {
-                models.insert(door.model, model);
-            }
-            Some(Err(error)) => eprintln!("{path}: door model {}: {error}", door.model),
-            None => {}
-        }
-    }
+    // The models the doors and lifts name (a table that cannot be read, the scene reports).
+    let doors = map.doors().unwrap_or_default();
+    let lifts = map.lifts().unwrap_or_default();
+    let models = scene::Models {
+        doors: read_models(path, "door", doors.iter().map(|d| d.model), |n| {
+            file.door_model(n)
+        }),
+        lifts: read_models(path, "lift", lifts.iter().map(|l| l.model), |n| {
+            file.lift_model(n)
+        }),
+    };
     let scene = scene::build(&map, &models, &pages);
     for problem in &scene.problems {
         eprintln!("{path}: {problem}");
     }
     eprintln!(
-        "{path}: {}×{} cells, {} triangles, {} faces left out, {} doors, {} texture layers",
+        "{path}: {}×{} cells, {} triangles, {} faces left out, {} doors, {} lifts, {} texture layers",
         map.grid.width,
         map.grid.depth,
         scene.indices.len() / 3,
         scene.skipped,
         scene.doors.len(),
+        scene.lifts.len(),
         scene.layers.len()
     );
     Ok(scene)
@@ -172,26 +196,36 @@ impl Camera {
         Vec3::new(-self.yaw.sin(), 0.0, self.yaw.cos())
     }
 
-    /// Opens the doors within reach.
-    fn open_doors(&self, scene: &mut Scene) {
+    /// Opens the doors and sends the lifts within reach.
+    fn use_within_reach(&self, scene: &mut Scene) {
         let at = [self.position.x, self.position.z];
         for door in &mut scene.doors {
             door.try_open(at);
         }
+        for lift in &mut scene.lifts {
+            lift.try_send(at);
+        }
     }
 
-    /// Moves the doors on, those the camera stands in kept open; `moved` hears of each door that moved.
-    fn doors(
+    /// Moves the doors and lifts on, the doors the camera stands in kept open; `moved` hears of the vertices of
+    /// each model that moved (from which one, and the vertices from there).
+    fn move_doors_and_lifts(
         &self,
         scene: &mut Scene,
         seconds: f32,
-        mut moved: impl FnMut(&doors::Door, &[scene::Vertex]),
+        mut moved: impl FnMut(usize, &[scene::Vertex]),
     ) {
         let at = [self.position.x, self.position.z];
         for door in &mut scene.doors {
             if door.update(seconds, at, &mut scene.grid) {
                 door.place(&mut scene.vertices);
-                moved(door, &scene.vertices[door.vertices.clone()]);
+                moved(door.vertices.start, &scene.vertices[door.vertices.clone()]);
+            }
+        }
+        for lift in &mut scene.lifts {
+            if lift.update(seconds, &mut scene.grid) {
+                lift.place(&mut scene.vertices);
+                moved(lift.vertices.start, &scene.vertices[lift.vertices.clone()]);
             }
         }
     }
@@ -270,8 +304,8 @@ fn screenshot(args: &Args, scene: &mut Scene, out: &std::path::Path) -> Result<(
         let tick = 1.0 / 60.0;
         for _ in 0..(seconds.clamp(0.0, 600.0) / tick) as usize {
             scene.update(tick);
-            camera.open_doors(scene);
-            camera.doors(scene, tick, |_, _| {});
+            camera.use_within_reach(scene);
+            camera.move_doors_and_lifts(scene, tick, |_, _| {});
             camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
         }
     }
@@ -549,10 +583,9 @@ impl App {
         }
         let gpu = &self.gpu;
         self.camera
-            .doors(&mut self.scene, seconds, |door, vertices| {
+            .move_doors_and_lifts(&mut self.scene, seconds, |first, vertices| {
                 if let Some(gpu) = gpu {
-                    gpu.renderer
-                        .write_vertices(&gpu.queue, door.vertices.start, vertices);
+                    gpu.renderer.write_vertices(&gpu.queue, first, vertices);
                 }
             });
         let cell = self
@@ -629,7 +662,7 @@ impl App {
             KeyCode::KeyP | KeyCode::PageUp => self.switch(-1),
             KeyCode::KeyR => self.reset(),
             KeyCode::KeyF => self.toggle_walking(),
-            KeyCode::Space if self.walking => self.camera.open_doors(&mut self.scene),
+            KeyCode::Space if self.walking => self.camera.use_within_reach(&mut self.scene),
             _ => {}
         }
     }
