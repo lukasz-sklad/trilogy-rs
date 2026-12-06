@@ -121,10 +121,11 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
         note(&format!("{path}: {problem}"));
     }
     note(&format!(
-        "{path}: {}×{} cells, {} triangles, {} faces left out, {} doors, {} lifts, {} texture layers",
+        "{path}: {}×{} cells, {} triangles ({} see-through), {} faces left out, {} doors, {} lifts, {} texture layers",
         map.grid.width,
         map.grid.depth,
         scene.indices.len() / 3,
+        scene.see_through.len() / 3,
         scene.skipped,
         scene.doors.len(),
         scene.lifts.len(),
@@ -621,6 +622,11 @@ impl App {
                     gpu.renderer.write_vertices(&gpu.queue, first, vertices);
                 }
             });
+        if self.scene.sort_see_through(self.camera.position.to_array())
+            && let Some(gpu) = &self.gpu
+        {
+            gpu.renderer.write_see_through(&gpu.queue, &self.scene);
+        }
         let cell = self
             .scene
             .grid

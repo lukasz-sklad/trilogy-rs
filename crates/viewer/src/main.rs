@@ -113,6 +113,7 @@ mod desktop {
                 camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
             }
         }
+        scene.sort_see_through(camera.position.to_array());
         let mut renderer = Renderer::new(&device, format);
         renderer.load(&device, &queue, scene)?;
         note(&format!(
