@@ -61,12 +61,12 @@ gry. Teksty menu są po polsku, gdy system jest po polsku, a po angielsku w pozo
 
 Sterowanie: kliknięcie w okno włącza rozglądanie myszą (Esc je wyłącza, drugi Esc zamyka okno); W A S D albo
 strzałki: ruch (strzałki w lewo i w prawo obracają, gdy mysz nie jest przechwycona); Shift: szybciej; Spacja:
-otwarcie drzwi, przy których się stoi, i wysłanie windy, na której albo obok której się stoi; F: latanie przez
+użycie przełącznika albo drzwi przed sobą; F: latanie przez
 ściany i z powrotem do chodzenia (w locie Spacja / E: w górę, C / Q: w dół); N / Page Down: następny poziom,
 P / Page Up: poprzedni; R: powrót na start; O: menu z wyborem kopii gry; F11 albo Alt+Enter: pełny ekran.
 
-Pad (także w przeglądarce): lewa gałka: ruch (jak mocno wychylona, tak szybko); prawa gałka: rozglądanie; A: drzwi
-i windy (w locie: w górę); B: w locie w dół; Y: latanie i chodzenie; LB / RB: poprzedni / następny poziom; lewy spust
+Pad (także w przeglądarce): lewa gałka: ruch (jak mocno wychylona, tak szybko); prawa gałka: rozglądanie; A: przełączniki
+i drzwi (w locie: w górę); B: w locie w dół; Y: latanie i chodzenie; LB / RB: poprzedni / następny poziom; lewy spust
 albo wciśnięta lewa gałka: szybciej; Back / Select: powrót na start; ☰ (Start): menu z wyborem kopii gry (w
 przeglądarce: pełny ekran); krzyżak jak strzałki (góra / dół: ruch, lewo / prawo: obrót).
 
@@ -81,23 +81,31 @@ Okno otwiera się zmaksymalizowane, z `--fullscreen` od razu na pełnym ekranie.
 okna.
 
 Chodzi się jak w grze: ściany i ukośne ściany zatrzymują, stopień wyższy niż 256 jednostek (pół komórki) też, za
-niski sufit też, z każdej wysokości można zeskoczyć. Drzwi (modele `Dnnn` z pliku poziomu) jadą w górę po wciśnięciu
-Spacji i zamykają się po czasie zapisanym w poziomie, kiedy nikt w nich nie stoi; część zostaje otwarta na stałe.
-Windy (prostokąty komórek, model `Lnnn`, jeśli go mają) jeżdżą między dwiema wysokościami i wiozą stojącego na
-nich; część wraca sama po czasie zapisanym w poziomie. Zamki i przełączniki przyjdą z logiką gry: na razie
-otwierają się wszystkie drzwi, a każdą windę wysyła Spacja.
+niski sufit też, z każdej wysokości można zeskoczyć. Drzwi (modele `Dnnn` z pliku poziomu) jadą w górę i zamykają
+się po czasie zapisanym w poziomie, kiedy nikt w nich nie stoi; część zostaje otwarta na stałe. Windy (prostokąty
+komórek, model `Lnnn`, jeśli go mają) jeżdżą między dwiema wysokościami i wiozą stojącego na nich; część wraca sama
+po czasie zapisanym w poziomie.
+
+Co się dzieje w poziomie, mówią jego akcje: łańcuchy poleceń, które uruchamia wejście na komórkę albo użycie
+przełącznika czy drzwi. Przełączniki na ścianach (modele z `GFX/OBJ3D.BND`, tekstury z `LANGUAGE/PNL0GFX?.BND`, w
+trzeciej sekcji obce z `PNL1GFX?`) czekają z migającym czerwonym światłem, a po wciśnięciu świecą. Drzwi z zamkiem
+otwierają się dopiero wtedy, gdy przełączniki dadzą im tyle wciśnięć, ile potrzebują; drzwi bez zamka otwierają się
+od razu. Windy jadą, gdy przełącznik je wyśle, światła i tekstury animowane czekające na przełącznik ruszają po jego
+wciśnięciu. Przełączniki na baterie działają na razie bez baterii (przedmioty przyjdą w następnym kroku), a wyjście
+z poziomu jeszcze nie prowadzi dalej. Komunikaty (np. że drzwi są zamknięte) trafiają na razie, po angielsku, do
+terminala albo konsoli przeglądarki: na ekran przyjdą z HUD-em.
 
 Ściany mają światła z tablicy poziomu: kolor, w jakim gra cieniuje teksturę (128 zostawia ją bez zmian, 255 prawie
 podwaja), w trybie 4 osobny dla każdego narożnika. Część świateł miga: na przemian w zapisanych odstępach, losowo
 albo kilka razy przy włączeniu. Tekstury animowane odtwarzają skrypty klatek
-z poziomu, 30 kroków na sekundę jak w grze. Światła i animacje czekające na przełącznik stoją, dopóki przełączników
-nie ma.
+z poziomu, 30 kroków na sekundę jak w grze. Światła i animacje czekające na przełącznik stoją, dopóki ktoś go nie
+wciśnie.
 
 Tytuł okna podaje numer poziomu, tryb i komórkę, w której się stoi (przydaje się do zgłaszania miejsc).
 
 Bez okna, do porównywania i testów: `--screenshot plik.png [--at x,y,z] [--look yaw,pitch] [--walk sekundy]
-[--size 1280x720]` (`--walk` idzie naprzód, otwiera drzwi i wysyła windy po drodze; w tym czasie biegną też
-światła i animacje). Z `--choose` zrzut pokazuje menu wyboru kopii zamiast poziomu.
+[--size 1280x720]` (`--walk` idzie naprzód, używa po drodze przełączników i drzwi; w tym czasie biegną też
+światła, animacje i windy). Z `--choose` zrzut pokazuje menu wyboru kopii zamiast poziomu.
 
 ## AppImage (Linux, SteamOS)
 

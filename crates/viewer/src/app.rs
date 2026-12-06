@@ -2,8 +2,8 @@
 //! another. The same on the desktop and in the browser; only how the window and the graphics device are made, and
 //! where messages go, differ.
 //!
-//! Mouse: click to look around (Esc lets go). W A S D or the arrows: move; Shift faster; Space: open a door, send a
-//! lift. F: fly through walls and back (Space / E up, C / Q down when flying). N / Page Down: next level, P / Page Up:
+//! Mouse: click to look around (Esc lets go). W A S D or the arrows: move; Shift faster; Space: use the switch or
+//! the door ahead (the level's logic says what it does, [`crate::logic`]). F: fly through walls and back (Space / E up, C / Q down when flying). N / Page Down: next level, P / Page Up:
 //! the one before; R: back to the start. F11 or Alt+Enter: full screen. O: the menu, where another copy of the game
 //! is chosen (on the desktop, see [`crate::choose`]; it also opens when no copy was found). A gamepad works too (see
 //! [`crate::pad`]).
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use glam::camera::rh::{proj, view};
 use glam::{Mat4, Vec3};
-use trilogy_formats::{level, psxt};
+use trilogy_formats::{bank, level, psxt};
 use trilogy_vfs::{GameData, Source};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -121,6 +121,10 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
         lifts: read_models(path, "lift", lifts.iter().map(|l| l.model), |n| {
             file.lift_model(n)
         }),
+        // Without them, switches are not drawn; they still work.
+        switches: read_switches(game, code.starts_with('3'))
+            .inspect_err(|error| note(&format!("switches not drawn: {error:#}")))
+            .ok(),
     };
     let scene = scene::build(&map, &models, &pages);
     for problem in &scene.problems {
@@ -138,6 +142,61 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
         scene.layers.len()
     ));
     Ok(scene)
+}
+
+/// The models of the switches on walls (`GFX/OBJ3D.BND`) and their textures (`LANGUAGE/PNL0GFX?.BND`, `PNL1` for
+/// the `alien` ones of the third section), in the system's language where the game has it.
+fn read_switches(game: &mut GameData, alien: bool) -> Result<scene::Switches> {
+    let data = game.read("GFX/OBJ3D.BND")?;
+    let models = bank::parse(&data)
+        .context("reading GFX/OBJ3D.BND")?
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let number = std::str::from_utf8(entry.id.get(1..)?).ok()?.parse().ok()?;
+            Some((number, level::parse_model(entry.data).ok()?))
+        })
+        .collect();
+    let set = if alien { '1' } else { '0' };
+    let files = game.files();
+    let textures = [language_letter(), 'E']
+        .iter()
+        .map(|letter| format!("LANGUAGE/PNL{set}GFX{letter}.BND"))
+        .find(|name| files.contains(name))
+        .or_else(|| {
+            let prefix = format!("LANGUAGE/PNL{set}GFX");
+            files
+                .iter()
+                .find(|f| f.starts_with(&prefix) && f.ends_with(".BND"))
+                .cloned()
+        })
+        .ok_or_else(|| anyhow!("no LANGUAGE/PNL{set}GFX?.BND"))?;
+    let textures =
+        psxt::parse(&game.read(&textures)?).with_context(|| format!("reading {textures}"))?;
+    Ok(scene::Switches {
+        models,
+        textures,
+        alien,
+    })
+}
+
+/// The letter the game's files in the system's language end with: French, Italian or Spanish, else English.
+fn language_letter() -> char {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let language = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+            .unwrap_or_default();
+        match language.get(..2) {
+            Some("fr") => 'F',
+            Some("it") => 'I',
+            Some("es") => 'S',
+            _ => 'E',
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    'E'
 }
 
 /// Walking speed, world units a second (a cell is 512); Shift doubles it.
@@ -170,15 +229,14 @@ impl Camera {
         Vec3::new(-self.yaw.sin(), 0.0, self.yaw.cos())
     }
 
-    /// Opens the doors and sends the lifts within reach.
-    pub fn use_within_reach(&self, scene: &mut Scene) {
-        let at = [self.position.x, self.position.z];
-        for door in &mut scene.doors {
-            door.try_open(at);
-        }
-        for lift in &mut scene.lifts {
-            lift.try_send(at);
-        }
+    /// Uses the switch or the door ahead. Returns what the player is told.
+    pub fn use_ahead(&self, scene: &mut Scene) -> Option<crate::logic::Said> {
+        let ahead = self.ahead();
+        scene.use_ahead(
+            [self.position.x, self.position.z],
+            self.position.y - scene::EYE_HEIGHT,
+            [ahead.x, ahead.z],
+        )
     }
 
     /// Moves the doors and lifts on, the doors the camera stands in kept open; `moved` hears of the vertices of
@@ -329,6 +387,8 @@ struct Viewer {
     took_off: Vec3,
     /// The cell the title names.
     cell: Option<(u16, u16)>,
+    /// What walking into the cell the player is in told them: said once while they stay.
+    told: Option<crate::logic::Said>,
 }
 
 impl Viewer {
@@ -346,7 +406,27 @@ impl Viewer {
             walking: true,
             took_off: camera.position,
             cell: None,
+            told: None,
         })
+    }
+
+    /// Uses the switch or the door ahead, and tells the player what came of it.
+    fn use_ahead(&mut self) {
+        if let Some(said) = self.camera.use_ahead(&mut self.scene) {
+            note(&said.to_string());
+        }
+    }
+
+    /// Runs the action of the cell the player is in, telling them what came of it once while they stay.
+    fn walk_into(&mut self) {
+        let at = [self.camera.position.x, self.camera.position.z];
+        let said = self.scene.walk_into(at);
+        if let Some(said) = said
+            && self.told != Some(said)
+        {
+            note(&said.to_string());
+        }
+        self.told = said;
     }
 
     fn title(&self) -> String {
@@ -469,6 +549,13 @@ impl Viewer {
                 gpu.renderer
                     .write_vertices(&gpu.queue, range.start, &self.scene.vertices[range]);
             }
+            for range in changes.panels {
+                gpu.renderer
+                    .write_vertices(&gpu.queue, range.start, &self.scene.vertices[range]);
+            }
+        }
+        if self.walking {
+            self.walk_into();
         }
         self.camera
             .move_doors_and_lifts(&mut self.scene, seconds, |first, vertices| {
@@ -672,7 +759,7 @@ impl App {
             return;
         };
         match action {
-            Action::Use if viewer.walking => viewer.camera.use_within_reach(&mut viewer.scene),
+            Action::Use if viewer.walking => viewer.use_ahead(),
             Action::ToggleFlying => viewer.toggle_walking(),
             Action::NextLevel => viewer.switch(1, self.gpu.as_mut()),
             Action::PreviousLevel => viewer.switch(-1, self.gpu.as_mut()),

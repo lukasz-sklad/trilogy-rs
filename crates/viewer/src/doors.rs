@@ -1,6 +1,6 @@
-//! Doors: a model that slides up when the player uses it ([`Door::try_open`]), and the four cells it closes, solid
-//! until the door is most of the way open. Here every door opens so: switches and locks come with the game's
-//! logic.
+//! Doors: a model that slides up when it opens, and the four cells it closes, solid until the door is most of the
+//! way open. A door is locked until switches have given it the presses it needs ([`Door::unlock`]); one with no
+//! lock, or unlocked by a switch for good, opens when the player uses it ([`Door::powered`]).
 
 use std::ops::Range;
 
@@ -19,11 +19,32 @@ const PASSABLE: f32 = 0.85;
 /// Where the player keeps a door from closing: across its line, and along it.
 const NEAR_ACROSS: f32 = 400.0;
 const NEAR_ALONG: f32 = 1150.0;
-/// How far across its line the player can open a door from: a little more than walking up to it leaves.
-const REACH_ACROSS: f32 = 900.0;
+/// How far from its middle the player can use a door: anywhere this near, or ahead of them `REACH_AHEAD` near.
+const REACH_NEAR: f32 = 400.0;
+const REACH_AHEAD: f32 = 1400.0;
+/// How nearly ahead of the player it has to be: the cosine of the angle.
+const AHEAD: f32 = 0.55;
+
+/// Record flags: open when the level starts.
+const STARTS_OPEN: u8 = 64;
+/// Record flags that keep switches from unlocking it.
+const SEALED: u8 = 8 | 16;
+
+/// What switch presses did to a door.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unlock {
+    /// It did not take them.
+    Refused,
+    /// It needs more.
+    Pressed,
+    /// It has all it needs, and opens.
+    Opened,
+}
 
 #[derive(Debug, Clone)]
 pub struct Door {
+    /// Its number in the level's table of doors: commands name it so.
+    pub number: usize,
     /// The door's middle, (x, z).
     centre: [f32; 2],
     along_z: bool,
@@ -37,6 +58,12 @@ pub struct Door {
     opening: bool,
     /// Seconds left before it may close.
     left: f32,
+    /// Switch presses it needs before it opens, and those it has.
+    lock: u8,
+    pressed: u8,
+    /// Whether using it opens it: it has no lock, or a switch unlocked it for good.
+    powered: bool,
+    flags: u8,
     /// The model's vertices in the scene.
     pub vertices: Range<usize>,
     /// Their heights when the door is shut.
@@ -44,9 +71,10 @@ pub struct Door {
 }
 
 impl Door {
-    /// A door from its record, its model's vertices in the scene and their heights when shut. `None` when its cell
-    /// is outside the grid.
+    /// Door `number` of the level from its record, its model's vertices in the scene and their heights when shut.
+    /// `None` when its cell is outside the grid.
     pub fn new(
+        number: usize,
         record: &level::Door,
         grid: &Grid,
         vertices: Range<usize>,
@@ -57,8 +85,10 @@ impl Door {
             .0[11];
         let (x, z) = record.centre(grid);
         let hold = (record.hold != 0).then(|| (f32::from(record.hold) * 4.0).max(90.0) / TICKS);
-        let open = record.starts_open();
+        // One with no lock opens as the level starts.
+        let open = record.starts_open() || record.lock == 0;
         Some(Self {
+            number,
             centre: [x as f32, z as f32],
             along_z: record.along_z(),
             floor,
@@ -67,9 +97,58 @@ impl Door {
             open: if open { 1.0 } else { 0.0 },
             opening: open,
             left: hold.unwrap_or(0.0),
+            lock: record.lock,
+            pressed: 0,
+            powered: record.lock == 0,
+            flags: record.flags,
             vertices,
             shut,
         })
+    }
+
+    /// How far the player, at `at` (x, z) looking along `ahead` (a unit vector), is from the door, if they can use
+    /// it from there.
+    pub fn reach(&self, at: [f32; 2], ahead: [f32; 2]) -> Option<f32> {
+        let (dx, dz) = (self.centre[0] - at[0], self.centre[1] - at[1]);
+        let distance = dx.hypot(dz);
+        let facing = (dx * ahead[0] + dz * ahead[1]) / distance.max(1.0);
+        (distance < REACH_AHEAD && (distance < REACH_NEAR || facing > AHEAD)).then_some(distance)
+    }
+
+    pub fn powered(&self) -> bool {
+        self.powered
+    }
+
+    /// Whether it has all the presses it needs (and switches may unlock it).
+    pub fn unlocked(&self) -> bool {
+        self.flags & SEALED == 0 && self.pressed >= self.lock
+    }
+
+    /// Opens the door (it closes again after its hold).
+    pub fn open(&mut self) {
+        self.opening = true;
+        self.left = self.hold.unwrap_or(0.0);
+    }
+
+    /// Adds `presses` switch presses to its lock (with `last_only`, only when it needs just one more); once it has
+    /// all it needs it opens. Unlocked so by a switch (not by the last press, and not a door open at the start), it
+    /// opens whenever the player uses it from then on; else it locks again with one press missing when it shuts.
+    pub fn unlock(&mut self, presses: u8, last_only: bool) -> Unlock {
+        if self.flags & SEALED != 0
+            || self.pressed >= self.lock
+            || (last_only && i32::from(self.pressed) < i32::from(self.lock) - 1)
+        {
+            return Unlock::Refused;
+        }
+        self.pressed = self.pressed.wrapping_add(presses);
+        if self.pressed < self.lock {
+            return Unlock::Pressed;
+        }
+        self.open();
+        if !last_only && self.flags & STARTS_OPEN == 0 {
+            self.powered = true;
+        }
+        Unlock::Opened
     }
 
     /// Whether `at` (x, z) is less than `across` from the door's line and `NEAR_ALONG` from its middle along it.
@@ -83,16 +162,6 @@ impl Door {
         } else {
             dz < across && dx < NEAR_ALONG
         }
-    }
-
-    /// Opens the door if the player, at `at` (x, z), can reach it. Returns whether it began to open.
-    pub fn try_open(&mut self, at: [f32; 2]) -> bool {
-        if self.opening || !self.within(at, REACH_ACROSS) {
-            return false;
-        }
-        self.opening = true;
-        self.left = self.hold.unwrap_or(0.0);
-        true
     }
 
     pub fn passable(&self) -> bool {
@@ -140,6 +209,19 @@ impl Door {
         if self.passable() != passable {
             self.set_cells(grid);
         }
+        // Shut, a door opened by its last press locks again, one press short (one open at the start, all of them).
+        if self.open == 0.0
+            && !self.opening
+            && !self.powered
+            && self.lock > 0
+            && self.pressed >= self.lock
+        {
+            self.pressed = if self.flags & STARTS_OPEN != 0 {
+                0
+            } else {
+                self.lock - 1
+            };
+        }
         self.open != was
     }
 
@@ -157,8 +239,13 @@ mod tests {
     use super::*;
     use trilogy_formats::level::Cell;
 
-    /// A 6×6 grid of open cells, floor 64, and a door at cell (2, 3) along z (its cells run from z 2 to 5).
+    /// A 6×6 grid of open cells, floor 64, and a door at cell (2, 3) along z (its cells run from z 2 to 5), with no
+    /// lock.
     fn setting(flags: u8, hold: u8) -> (Grid, Door) {
+        locked(flags, hold, 0)
+    }
+
+    fn locked(flags: u8, hold: u8, lock: u8) -> (Grid, Door) {
         let mut open = [0u8; 16];
         open[11] = 2;
         open[13] = 80;
@@ -171,11 +258,11 @@ mod tests {
             cell: (2, 3),
             flags,
             hold,
-            lock: 1,
+            lock,
             rotation: 2,
             model: 0,
         };
-        let door = Door::new(&record, &grid, 0..1, vec![80.0]).unwrap();
+        let door = Door::new(0, &record, &grid, 0..1, vec![80.0]).unwrap();
         door.set_cells(&mut grid);
         (grid, door)
     }
@@ -185,18 +272,66 @@ mod tests {
     const WALKED_UP: [f32; 2] = [-712.0, 512.0];
     const NEAR: [f32; 2] = [-600.0, 512.0];
     const FAR: [f32; 2] = [-2000.0, 512.0];
+    /// Looking along +x (at the door from where walking stops) and along -x.
+    const TOWARDS: [f32; 2] = [1.0, 0.0];
+    const AWAY: [f32; 2] = [-1.0, 0.0];
 
     #[test]
-    fn opens_when_used_from_where_walking_stops() {
+    fn is_reached_from_where_walking_stops_looking_at_it() {
+        let (_, door) = locked(0, 0, 1);
+        assert_eq!(door.reach(WALKED_UP, TOWARDS), Some(456.0));
+        assert_eq!(door.reach(WALKED_UP, AWAY), None);
+        assert!(door.reach([-500.0, 512.0], AWAY).is_some());
+        assert_eq!(door.reach(FAR, TOWARDS), None);
+    }
+
+    #[test]
+    fn a_locked_door_opens_once_switches_give_it_all_it_needs() {
+        let (mut grid, mut door) = locked(0, 0, 2);
+        assert!(!door.passable() && !door.powered() && !door.unlocked());
+        // The last press only when it needs just one more.
+        assert_eq!(door.unlock(1, true), Unlock::Refused);
+        assert_eq!(door.unlock(1, false), Unlock::Pressed);
+        assert_eq!(door.unlock(1, true), Unlock::Opened);
+        assert_eq!(door.unlock(1, true), Unlock::Refused);
+        assert!(door.unlocked() && !door.powered());
+        for _ in 0..10 {
+            door.update(0.1, FAR, &mut grid);
+        }
+        assert!(door.passable());
+        // Opened by its last press, it locks again one press short once it has shut.
+        let (mut grid, mut door) = locked(0, 30, 2);
+        door.unlock(1, false);
+        door.unlock(1, true);
+        for _ in 0..100 {
+            door.update(0.1, FAR, &mut grid);
+        }
+        assert!(!door.passable() && !door.unlocked());
+        assert_eq!(door.unlock(1, true), Unlock::Opened);
+        // Unlocked by a switch's press, it opens when used from then on.
+        let (_, mut door) = locked(0, 30, 1);
+        assert_eq!(door.unlock(1, false), Unlock::Opened);
+        assert!(door.powered());
+        // Sealed ones take no presses.
+        let (_, mut door) = locked(8, 0, 1);
+        assert_eq!(door.unlock(1, false), Unlock::Refused);
+    }
+
+    #[test]
+    fn one_with_no_lock_opens_as_the_level_starts_and_when_used() {
         let (mut grid, mut door) = setting(0, 0);
-        assert_eq!(grid.cell(2, 3).unwrap().kind(), 20);
-        assert_eq!(grid.cell(2, 5).unwrap().kind(), 20);
-        assert_eq!(grid.cell(3, 3).unwrap().kind(), 0);
+        assert!(door.powered() && door.unlocked());
+        assert!(door.opening);
+        let (mut grid2, mut shut) = locked(0, 0, 1);
+        assert_eq!(grid2.cell(2, 3).unwrap().kind(), 20);
+        assert_eq!(grid2.cell(2, 5).unwrap().kind(), 20);
+        assert_eq!(grid2.cell(3, 3).unwrap().kind(), 0);
         // Standing in it does not open it.
-        assert!(!door.update(0.1, NEAR, &mut grid));
-        assert!(!door.try_open(FAR));
-        assert!(door.try_open(WALKED_UP));
-        assert!(!door.try_open(WALKED_UP));
+        assert!(!shut.update(0.1, NEAR, &mut grid2));
+        door.opening = false;
+        door.open = 0.0;
+        door.set_cells(&mut grid);
+        door.open();
         // Most of the way open after 0.4 s, not before.
         for _ in 0..3 {
             door.update(0.1, NEAR, &mut grid);

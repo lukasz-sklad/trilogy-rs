@@ -7,9 +7,13 @@
 //! (four 32-bit vertex numbers, the fourth -1 on a triangle, a 16-bit texture number, flags and light, 20 bytes
 //! in all; the last face is all -1), and the grid: 16 bytes a cell, row by row along x. Cell `(x, z)` spans
 //! `CELL_SIZE` world units centred on `x * 512 - width * 256 + 256` (z likewise). The tables after the grid
-//! follow one another, each a count of fixed-size records ([`Map::doors`], [`Map::lifts`], [`Map::lights`],
-//! [`Map::animations`]; the others are kept as bytes). A door's model is chunk `Dnnn` of the level file, a lift's
-//! `Lnnn`, both read by [`parse_model`].
+//! follow one another, each a count of fixed-size records ([`Map::objects`], [`Map::doors`], [`Map::lifts`],
+//! [`Map::actions`], [`Map::commands`], [`Map::lights`], [`Map::animations`]; the others are kept as bytes). A
+//! door's model is chunk `Dnnn` of the level file, a lift's `Lnnn`, both read by [`parse_model`].
+//!
+//! What happens in a level is told by its actions: a cell names one that runs when the player walks into it
+//! ([`Cell::action`]), and a switch on a wall (an object, [`MapObject`]) is turned on by one. An action runs a
+//! chain of commands, each changing a door, a lift, a light, an animated texture or an object.
 
 use std::ops::Range;
 
@@ -144,6 +148,12 @@ impl Cell {
     /// ([`Grid::floor_at`]; 53 to 56 also carry the player along).
     pub fn kind(&self) -> u8 {
         self.0[10]
+    }
+
+    /// The action that runs when the player walks into the cell (byte 15): a number in [`Map::actions`], 0 for
+    /// none.
+    pub fn action(&self) -> u8 {
+        self.0[15]
     }
 
     /// Whether the game counts the cell as solid when the level starts: kinds 1 and 20 to 24. Doors change their
@@ -335,6 +345,8 @@ pub struct Lift {
     pub hold: u8,
     /// Switch presses it needs before it moves.
     pub switches: u8,
+    /// Switch presses it has when the level starts.
+    pub pressed: u8,
     /// Its model: chunk `Lnnn` of the level file ([`LevelFile::lift_model`]). Some lifts have none.
     pub model: u8,
 }
@@ -508,10 +520,93 @@ impl Animations {
     }
 }
 
+/// An object placed on the map (16 bytes): a crate, a barrel, a locker, a switch on a wall... The game knows it by
+/// its kind; those that switch are [`MapObject::switch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapObject {
+    /// The cell it stands in, (x, z).
+    pub cell: (u8, u8),
+    pub kind: u8,
+    /// Which way it faces, in eighths of a turn, as a door does (byte 14).
+    pub rotation: u8,
+    /// All its bytes, those not known too.
+    pub bytes: [u8; 16],
+}
+
+impl MapObject {
+    /// Whether it is a switch the player turns on (an action's command does it): a panel on a wall, kinds 22, 24,
+    /// 26 and 27 (22 and 26 take a battery), or a pod, kind 32.
+    pub fn switch(&self) -> bool {
+        matches!(self.kind, 22 | 24 | 26 | 27 | 32)
+    }
+
+    /// Whether it takes a battery to turn on.
+    pub fn takes_a_battery(&self) -> bool {
+        matches!(self.kind, 22 | 26)
+    }
+}
+
+/// Who runs an action ([`Action::by`]): the player, walking into a cell that names it or using a switch.
+pub const BY_PLAYER: u8 = 1;
+/// A shot flying into a cell that names it.
+pub const BY_SHOT: u8 = 2;
+
+/// An action (4 bytes): a chain of commands. Action 0 is none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Action {
+    /// Who may run it: [`BY_PLAYER`], [`BY_SHOT`], both, or none (an unused record).
+    pub by: u8,
+    /// Its first command, in [`Map::commands`]; 255: none.
+    pub first: u8,
+    /// How many times it runs; 255: every time.
+    pub runs: u8,
+}
+
+/// A command (4 bytes): what it does to what, and the command after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Command {
+    /// What it does ([`Command::op`] lists them).
+    pub op: u8,
+    /// The command after it; 255: the chain ends.
+    pub next: u8,
+    /// By how much: switch presses it adds.
+    pub delta: u8,
+    /// To which: a door, lift, light, animation slot or object, by its number in its table.
+    pub target: u8,
+}
+
+impl Command {
+    /// Adds `delta` presses to light `target`.
+    pub const LIGHT: u8 = 0;
+    /// Adds `delta` presses to door `target`'s lock; it opens once it has all it needs.
+    pub const UNLOCK_DOOR: u8 = 1;
+    /// Brings a pickup out.
+    pub const PICKUP: u8 = 2;
+    /// Brings an enemy out.
+    pub const ENEMY: u8 = 3;
+    /// Turns object `target` on (a switch: only when the player uses it).
+    pub const SWITCH: u8 = 4;
+    /// Adds the last press a lift needs.
+    pub const LAST_LIFT_PRESS: u8 = 5;
+    /// Adds the last press a door needs (only when the player uses it).
+    pub const OPEN_DOOR: u8 = 6;
+    /// Adds `delta` presses to lift `target`; it moves once it has all it needs.
+    pub const LIFT: u8 = 7;
+    /// Ends the level.
+    pub const EXIT: u8 = 8;
+    /// Adds `delta` presses to animation slot `target`.
+    pub const ANIMATION: u8 = 9;
+    /// Does nothing.
+    pub const NOTHING: u8 = 255;
+}
+
 /// Where the tables after the grid that are read are, as byte ranges of [`Map::tables`].
 struct Layout {
+    objects: Range<usize>,
     doors: Range<usize>,
     lifts: Range<usize>,
+    actions: Range<usize>,
+    commands: Range<usize>,
     lights: Range<usize>,
     slots: Range<usize>,
     steps: Range<usize>,
@@ -528,9 +623,10 @@ impl Map<'_> {
         }
     }
 
-    /// The tables after the grid follow one another, in this order: four not read yet (8, 20, 8 and 16 bytes a
-    /// record), the doors (8), the lifts (16), two of 4, the lights (28), the animation slots (4) and the animation
-    /// steps (4). The header counts the records of each.
+    /// The tables after the grid follow one another, in this order: three not read yet (8, 20 and 8 bytes a
+    /// record: the enemies' paths, the enemies and the pickups), the objects (16), the doors (8), the lifts (16), the
+    /// actions (4), the commands (4), the lights (28), the animation slots (4) and the animation steps (4). The header
+    /// counts the records of each.
     fn layout(&self) -> Layout {
         // (header byte of the count, whether it is 16-bit, record size)
         let order = [
@@ -556,8 +652,11 @@ impl Map<'_> {
             })
             .collect();
         Layout {
+            objects: ranges[3].clone(),
             doors: ranges[4].clone(),
             lifts: ranges[5].clone(),
+            actions: ranges[6].clone(),
+            commands: ranges[7].clone(),
             lights: ranges[8].clone(),
             slots: ranges[9].clone(),
             steps: ranges[10].clone(),
@@ -577,6 +676,53 @@ impl Map<'_> {
         })
     }
 
+    /// The objects table.
+    pub fn objects(&self) -> Result<Vec<MapObject>> {
+        let records = self.table("objects", self.layout().objects, 16)?;
+        Ok(records
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|r| MapObject {
+                cell: (r[0], r[1]),
+                kind: r[2],
+                rotation: r[14],
+                bytes: *r,
+            })
+            .collect())
+    }
+
+    /// The actions table.
+    pub fn actions(&self) -> Result<Vec<Action>> {
+        let records = self.table("actions", self.layout().actions, 4)?;
+        Ok(records
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|r| Action {
+                by: r[0],
+                first: r[1],
+                runs: r[2],
+            })
+            .collect())
+    }
+
+    /// The commands table.
+    pub fn commands(&self) -> Result<Vec<Command>> {
+        let records = self.table("commands", self.layout().commands, 4)?;
+        Ok(records
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|r| Command {
+                op: r[0],
+                next: r[1],
+                delta: r[2],
+                target: r[3],
+            })
+            .collect())
+    }
+
     /// The lifts table.
     pub fn lifts(&self) -> Result<Vec<Lift>> {
         let records = self.table("lifts", self.layout().lifts, 16)?;
@@ -592,6 +738,7 @@ impl Map<'_> {
                 returns: r[8],
                 hold: r[9],
                 switches: r[10],
+                pressed: r[11],
                 model: r[12],
             })
             .collect())
@@ -822,16 +969,53 @@ pub mod build {
         slots: &[[u8; 4]],
         steps: &[[u8; 4]],
     ) {
-        map[20..22].copy_from_slice(&(doors.len() as u16).to_le_bytes());
-        map[22..24].copy_from_slice(&(lifts.len() as u16).to_le_bytes());
-        map[13] = lights.len() as u8;
-        map[26..28].copy_from_slice(&(slots.len() as u16).to_le_bytes());
-        map[30..32].copy_from_slice(&(steps.len() as u16).to_le_bytes());
-        map.extend(doors.iter().flatten());
-        map.extend(lifts.iter().flatten());
-        map.extend(lights.iter().flatten());
-        map.extend(slots.iter().flatten());
-        map.extend(steps.iter().flatten());
+        all(
+            map,
+            &Tables {
+                doors,
+                lifts,
+                lights,
+                slots,
+                steps,
+                ..Tables::default()
+            },
+        );
+    }
+
+    /// The tables that are read, as their records' bytes.
+    #[derive(Debug, Default)]
+    pub struct Tables<'a> {
+        pub objects: &'a [[u8; 16]],
+        pub doors: &'a [[u8; 8]],
+        pub lifts: &'a [[u8; 16]],
+        pub actions: &'a [[u8; 4]],
+        pub commands: &'a [[u8; 4]],
+        pub lights: &'a [[u8; 28]],
+        pub slots: &'a [[u8; 4]],
+        pub steps: &'a [[u8; 4]],
+    }
+
+    /// Adds `tables` to a map made by [`map`], which has none.
+    pub fn all(map: &mut Vec<u8>, tables: &Tables) {
+        let wide = |map: &mut Vec<u8>, at: usize, count: usize| {
+            map[at..at + 2].copy_from_slice(&(count as u16).to_le_bytes());
+        };
+        wide(map, 18, tables.objects.len());
+        wide(map, 20, tables.doors.len());
+        wide(map, 22, tables.lifts.len());
+        map[28] = tables.actions.len() as u8;
+        map[29] = tables.commands.len() as u8;
+        map[13] = tables.lights.len() as u8;
+        wide(map, 26, tables.slots.len());
+        wide(map, 30, tables.steps.len());
+        map.extend(tables.objects.iter().flatten());
+        map.extend(tables.doors.iter().flatten());
+        map.extend(tables.lifts.iter().flatten());
+        map.extend(tables.actions.iter().flatten());
+        map.extend(tables.commands.iter().flatten());
+        map.extend(tables.lights.iter().flatten());
+        map.extend(tables.slots.iter().flatten());
+        map.extend(tables.steps.iter().flatten());
     }
 
     /// An `OBJ1` model.
@@ -894,6 +1078,74 @@ pub mod build {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_objects_actions_and_commands_between_the_other_tables() {
+        let mut data = build::map(&[], &[], 2, 1);
+        let mut switch = [0u8; 16];
+        switch[..3].copy_from_slice(&[1, 0, 24]);
+        switch[14] = 6;
+        let mut crate_ = [0u8; 16];
+        crate_[2] = 25;
+        build::all(
+            &mut data,
+            &build::Tables {
+                objects: &[switch, crate_],
+                doors: &[[1, 0, 0, 0, 2, 0, 2, 0]],
+                actions: &[[0, 255, 255, 0], [1, 0, 1, 0]],
+                commands: &[[4, 1, 1, 0], [1, 255, 1, 0]],
+                lights: &[[0; 28]],
+                ..build::Tables::default()
+            },
+        );
+        // The second cell runs action 1.
+        let second = 36 + 20 + 16;
+        data[second + 15] = 1;
+        let map = parse_map(&data).unwrap();
+        assert_eq!(map.grid.cell(1, 0).unwrap().action(), 1);
+        assert_eq!(map.grid.cell(0, 0).unwrap().action(), 0);
+        let objects = map.objects().unwrap();
+        assert_eq!(
+            (objects[0].cell, objects[0].kind, objects[0].rotation),
+            ((1, 0), 24, 6)
+        );
+        assert!(objects[0].switch() && !objects[0].takes_a_battery());
+        assert!(!objects[1].switch());
+        assert_eq!(map.doors().unwrap()[0].lock, 2);
+        assert_eq!(
+            map.actions().unwrap(),
+            [
+                Action {
+                    by: 0,
+                    first: 255,
+                    runs: 255
+                },
+                Action {
+                    by: BY_PLAYER,
+                    first: 0,
+                    runs: 1
+                },
+            ]
+        );
+        assert_eq!(
+            map.commands().unwrap(),
+            [
+                Command {
+                    op: Command::SWITCH,
+                    next: 1,
+                    delta: 1,
+                    target: 0
+                },
+                Command {
+                    op: Command::UNLOCK_DOOR,
+                    next: 255,
+                    delta: 1,
+                    target: 0
+                },
+            ]
+        );
+        assert_eq!(map.lights().unwrap().len(), 1);
+    }
 
     #[test]
     fn splits_the_map_from_the_rest() {
@@ -1079,6 +1331,7 @@ mod tests {
                 returns: 0,
                 hold: 90,
                 switches: 2,
+                pressed: 0,
                 model: 2,
             }]
         );

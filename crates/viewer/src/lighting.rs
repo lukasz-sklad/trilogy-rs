@@ -106,6 +106,20 @@ impl Lights {
         changed
     }
 
+    /// Adds `presses` to light `light`'s switch presses (no more than it needs): once it has them all, it blinks as
+    /// its mode says.
+    /// The presses light `light` has of those it waits for.
+    #[cfg(test)]
+    pub fn presses(&self, light: usize) -> Option<u8> {
+        self.lights.get(light).map(|(light, _)| light.0[26])
+    }
+
+    pub fn switch(&mut self, light: usize, presses: u8) {
+        if let Some((light, _)) = self.lights.get_mut(light) {
+            light.0[26] = light.0[27].min(light.0[26].wrapping_add(presses));
+        }
+    }
+
     /// Runs the lights on by `seconds`, a tick at a time. Returns whether a light went on or off.
     pub fn update(&mut self, seconds: f32) -> bool {
         let mut changed = false;
@@ -226,5 +240,10 @@ mod tests {
         for _ in 0..50 {
             assert!(!lights.tick());
         }
+        // Switched: it blinks from then on (and more presses than it needs change nothing).
+        lights.switch(0, 3);
+        assert_eq!(lights.lights[0].0.0[26], 1);
+        assert!((0..50).any(|_| lights.tick()));
+        lights.switch(5, 1);
     }
 }

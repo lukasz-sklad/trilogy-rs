@@ -17,7 +17,9 @@ struct Slot {
     /// Ticks left on this frame, and ticks each frame is shown.
     left: u16,
     ticks: u16,
-    running: bool,
+    /// Switch presses it has, and those it needs to run.
+    pressed: u8,
+    needs: u8,
     frame: Option<u16>,
 }
 
@@ -47,7 +49,8 @@ impl Animations {
                 at: 0,
                 left: 1,
                 ticks: 1,
-                running: slot.progress >= slot.required,
+                pressed: slot.progress,
+                needs: slot.required,
                 frame: None,
             });
             animations.enter(animations.slots.len() - 1);
@@ -99,6 +102,13 @@ impl Animations {
         self.slots[i].script = None;
     }
 
+    /// Adds `presses` to slot `slot`'s switch presses (no more than it needs): it runs once it has them all.
+    pub fn switch(&mut self, slot: usize, presses: u8) {
+        if let Some(slot) = self.slots.get_mut(slot) {
+            slot.pressed = slot.needs.min(slot.pressed.wrapping_add(presses));
+        }
+    }
+
     /// The frame slot `slot` shows, if it has one.
     pub fn frame(&self, slot: usize) -> Option<u16> {
         self.slots.get(slot)?.frame
@@ -112,7 +122,7 @@ impl Animations {
         for _ in 0..ticks {
             for i in 0..self.slots.len() {
                 let slot = &mut self.slots[i];
-                if slot.script.is_none() || !slot.running {
+                if slot.script.is_none() || slot.pressed < slot.needs {
                     continue;
                 }
                 slot.left -= 1;
@@ -200,6 +210,11 @@ mod tests {
         assert!(animations.update(3.0).is_empty());
         assert_eq!(animations.frame(0), Some(3));
         assert_eq!(animations.frame(1), Some(5));
+        // The waiting one, switched, runs on.
+        animations.switch(0, 1);
+        animations.switch(9, 1);
+        assert_eq!(animations.update(1.0), [0]);
+        assert_eq!(animations.frame(0), Some(4));
     }
 
     #[test]
