@@ -3,10 +3,10 @@
 
 use trilogy_formats::level::Light;
 
+use crate::clock::Clock;
+
 /// The lights a face can name: its light byte's low 7 bits.
 pub const LIGHTS: usize = 128;
-/// One game tick, in seconds.
-const TICK: f32 = 1.0 / 30.0;
 
 /// What changes as a light blinks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,8 +30,7 @@ impl State {
 pub struct Lights {
     lights: Vec<(Light, State)>,
     random: u32,
-    /// Seconds not yet run as a whole tick.
-    carry: f32,
+    clock: Clock,
 }
 
 impl Lights {
@@ -43,7 +42,7 @@ impl Lights {
                 .map(|l| (*l, State::of(l)))
                 .collect(),
             random: 0x2545_f491,
-            carry: 0.0,
+            clock: Clock::default(),
         }
     }
 
@@ -60,7 +59,8 @@ impl Lights {
     /// One game tick. Returns whether a light went on or off.
     fn tick(&mut self) -> bool {
         let random = self.random();
-        // A few ticks more or less, so that lights of one kind do not blink together.
+        // A few ticks more or less, so that lights of one kind do not blink together. One draw a tick for every
+        // light, as the game does: lights that switch in the same tick stay together.
         let short = (random & 3) as u16 + 1;
         let long = ((random >> 8) & 7) as u16 + 1;
         let mut changed = false;
@@ -108,11 +108,8 @@ impl Lights {
 
     /// Runs the lights on by `seconds`, a tick at a time. Returns whether a light went on or off.
     pub fn update(&mut self, seconds: f32) -> bool {
-        // No more than a second at once: after a long pause the lights need not catch up.
-        self.carry += seconds.clamp(0.0, 1.0);
         let mut changed = false;
-        while self.carry >= TICK {
-            self.carry -= TICK;
+        for _ in 0..self.clock.run(seconds) {
             changed |= self.tick();
         }
         changed

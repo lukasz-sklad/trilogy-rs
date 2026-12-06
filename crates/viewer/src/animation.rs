@@ -3,8 +3,8 @@
 
 use trilogy_formats::level::{self, Step};
 
-/// One game tick, in seconds.
-const TICK: f32 = 1.0 / 30.0;
+use crate::clock::Clock;
+
 /// Steps run at most to reach the next frame: a script of commands without a frame must not run for ever.
 const MOST_STEPS: usize = 1024;
 
@@ -26,23 +26,24 @@ pub struct Animations {
     slots: Vec<Slot>,
     scripts: Vec<Vec<Step>>,
     random: u32,
-    carry: f32,
+    clock: Clock,
 }
 
 impl Animations {
-    pub fn new(level: &level::Animations) -> Self {
+    /// The level's animations, of which only the slots `used` (that a face shows) run.
+    pub fn new(level: &level::Animations, used: impl Fn(usize) -> bool) -> Self {
         let mut animations = Self {
             slots: Vec::new(),
             scripts: level.scripts.clone(),
             random: 0x9e37_79b9,
-            carry: 0.0,
+            clock: Clock::default(),
         };
-        for slot in &level.slots {
+        for (i, slot) in level.slots.iter().enumerate() {
             animations.slots.push(Slot {
                 script: slot
                     .script
                     .map(usize::from)
-                    .filter(|&s| s < level.scripts.len()),
+                    .filter(|&s| s < level.scripts.len() && used(i)),
                 at: 0,
                 left: 1,
                 ticks: 1,
@@ -103,20 +104,12 @@ impl Animations {
         self.slots.get(slot)?.frame
     }
 
-    /// Every frame a script can show.
-    pub fn frames(&self) -> impl Iterator<Item = u16> + '_ {
-        self.scripts.iter().flatten().filter_map(|step| match step {
-            Step::Frame(frame) => Some(*frame),
-            _ => None,
-        })
-    }
-
-    /// Runs the slots on by `seconds`, a tick at a time. Returns the slots whose frame changed.
+    /// Runs the slots on by `seconds`, a tick at a time. Returns the slots whose frame changed, each once.
     pub fn update(&mut self, seconds: f32) -> Vec<usize> {
-        self.carry += seconds.clamp(0.0, 1.0);
+        let ticks = self.clock.run(seconds);
         let mut changed = Vec::new();
-        while self.carry >= TICK {
-            self.carry -= TICK;
+        let mut seen = Vec::new();
+        for _ in 0..ticks {
             for i in 0..self.slots.len() {
                 let slot = &mut self.slots[i];
                 if slot.script.is_none() || !slot.running {
@@ -130,8 +123,13 @@ impl Animations {
                 slot.at += 1;
                 let was = slot.frame;
                 self.enter(i);
-                if self.slots[i].frame != was && !changed.contains(&i) {
-                    changed.push(i);
+                if self.slots[i].frame != was {
+                    if seen.is_empty() {
+                        seen = vec![false; self.slots.len()];
+                    }
+                    if !std::mem::replace(&mut seen[i], true) {
+                        changed.push(i);
+                    }
                 }
             }
         }
@@ -143,6 +141,8 @@ impl Animations {
 mod tests {
     use super::*;
     use level::AnimationSlot;
+
+    const TICK: f32 = 1.0 / 30.0;
 
     fn slot(script: u16, required: u8) -> AnimationSlot {
         AnimationSlot {
@@ -165,7 +165,7 @@ mod tests {
                 Step::Restart,
             ]],
         };
-        let mut animations = Animations::new(&level);
+        let mut animations = Animations::new(&level, |_| true);
         assert_eq!(animations.frame(0), Some(7));
         let mut seen = Vec::new();
         for _ in 0..10 {
@@ -173,7 +173,6 @@ mod tests {
             seen.push(animations.frame(0).unwrap());
         }
         assert_eq!(seen, [8, 8, 8, 8, 7, 7, 7, 7, 8, 8]);
-        assert_eq!(animations.frames().collect::<Vec<_>>(), [7, 8]);
     }
 
     #[test]
@@ -194,7 +193,7 @@ mod tests {
                 vec![Step::RandomTicks(4), Step::Frame(5), Step::Stop],
             ],
         };
-        let mut animations = Animations::new(&level);
+        let mut animations = Animations::new(&level, |_| true);
         assert_eq!(animations.frame(0), Some(3));
         assert_eq!(animations.frame(1), Some(5));
         assert_eq!((animations.frame(2), animations.frame(3)), (None, None));
@@ -209,8 +208,38 @@ mod tests {
             slots: vec![slot(0, 0)],
             scripts: vec![vec![Step::Ticks(1), Step::Restart]],
         };
-        let mut animations = Animations::new(&level);
+        let mut animations = Animations::new(&level, |_| true);
         assert_eq!(animations.frame(0), None);
         animations.update(1.0);
+    }
+
+    #[test]
+    fn a_second_runs_thirty_ticks_and_reports_each_slot_once() {
+        let level = level::Animations {
+            slots: vec![slot(0, 0), slot(0, 0), slot(0, 0)],
+            scripts: vec![vec![
+                Step::Ticks(30),
+                Step::Frame(0),
+                Step::Ticks(1),
+                Step::Frame(1),
+                Step::Frame(2),
+                Step::Restart,
+            ]],
+        };
+        // Slot 1 is shown by no face: it does not run.
+        let used = |slot| slot != 1;
+        let mut whole = Animations::new(&level, used);
+        assert_eq!(whole.update(1.0), [0, 2]);
+        assert_eq!(whole.frame(0), Some(1));
+        assert_eq!(whole.frame(1), None);
+        let mut sixtieths = Animations::new(&level, used);
+        let mut changed = Vec::new();
+        for _ in 0..60 {
+            changed.extend(sixtieths.update(1.0 / 60.0));
+        }
+        assert_eq!(changed, [0, 2]);
+        assert_eq!(sixtieths.frame(0), Some(1));
+        // Frames 2, then 0 within one update: still once each.
+        assert_eq!(whole.update(4.0 * TICK), [0, 2]);
     }
 }

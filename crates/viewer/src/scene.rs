@@ -10,6 +10,7 @@ use trilogy_formats::level::{self, Face, Grid, Map, Model};
 
 use crate::animation::Animations;
 use crate::doors::Door;
+use crate::lifts::Lift;
 use crate::lighting::Lights;
 use trilogy_formats::psxt::{self, Depth, PAGE_SIZE, TextureFile};
 
@@ -35,14 +36,15 @@ pub struct Scene {
     pub see_through: Range<u32>,
     /// `PAGE_SIZE` × `PAGE_SIZE` RGBA pixels each: a texture page through one of its palette banks.
     pub layers: Vec<Vec<u8>>,
-    /// Eye position at the start cell.
-    pub start: [f32; 3],
+    /// The cell the player starts in ([`Scene::start`]).
+    start_cell: (u16, u16),
     /// Which way to look at the start, in radians (0 looks along +z): along the longest run of open cells.
     pub start_yaw: f32,
     /// The cells, for walking; doors change them as they open and close.
     pub grid: Grid,
-    /// The doors, their models among `vertices`.
+    /// The doors and lifts, their models among `vertices`.
     pub doors: Vec<Door>,
+    pub lifts: Vec<Lift>,
     pub lights: Lights,
     pub animations: Animations,
     /// The faces with animated textures, their vertices together in `animated_vertices`.
@@ -56,13 +58,15 @@ pub struct Scene {
     pub problems: Vec<String>,
 }
 
-/// A face whose texture is an animation's frame.
+/// A face whose texture is an animation's frame. Until its slot shows a frame the texture file has, its corners
+/// are drawn together at one point (nothing is drawn); `positions` is where they go.
 #[derive(Debug, Clone)]
 struct AnimatedFace {
     vertices: Range<usize>,
     slot: usize,
     face: Face,
     corners: usize,
+    positions: Vec<[f32; 3]>,
 }
 
 /// What changed as the scene ran on: the lights, and the vertices of faces that show a new frame.
@@ -73,6 +77,12 @@ pub struct Changes {
 }
 
 impl Scene {
+    /// Eye position at the start cell, on its floor as it is now (a lift there may have moved it).
+    pub fn start(&self) -> [f32; 3] {
+        let (x, y, z) = self.grid.cell_centre(self.start_cell.0, self.start_cell.1);
+        [x as f32, y as f32 + EYE_HEIGHT, z as f32]
+    }
+
     /// Runs the lights and animated textures on by `seconds`.
     pub fn update(&mut self, seconds: f32) -> Changes {
         let lights = self.lights.update(seconds);
@@ -100,7 +110,12 @@ impl Scene {
                 continue;
             };
             let uvs = corner_uvs(&face.face, face.corners, texture, false);
-            for (vertex, uv) in self.vertices[face.vertices.clone()].iter_mut().zip(uvs) {
+            for ((vertex, uv), &position) in self.vertices[face.vertices.clone()]
+                .iter_mut()
+                .zip(uvs)
+                .zip(&face.positions)
+            {
+                vertex.position = position;
                 vertex.uv = uv;
                 vertex.layer = texture.layer;
             }
@@ -188,19 +203,22 @@ fn corner_uvs(face: &Face, corners: usize, t: Placed, model: bool) -> [[f32; 2];
     }
 }
 
-/// Adds a face with `texture` whose corners are where `point` puts the vertices it names. Returns the number of
-/// corners, or `None`, adding nothing, for a damaged face or no texture.
+/// Where a face's vertices are among the scene's: the first, and how many (its corners).
+type Added = (u32, usize);
+
+/// Adds the vertices of a face whose corners are where `point` puts the vertices it names, its texture from
+/// `texture` (asked only once the corners are known to be there). `None`, adding nothing, for a damaged face or no
+/// texture. Its triangles are added apart ([`add_triangles`]).
 fn add_face(
     scene: &mut Scene,
-    see_through: &mut Vec<u32>,
-    texture: Option<Placed>,
+    texture: impl FnOnce() -> Option<Placed>,
     face: &Face,
     vertices: &[level::Vertex],
     point: impl Fn(level::Vertex) -> [f32; 3],
     model: bool,
-) -> Option<usize> {
+) -> Option<Added> {
     let (corners, count) = face.corners(vertices.len())?;
-    let texture = texture?;
+    let texture = texture()?;
     let uvs = corner_uvs(face, count, texture, model);
     let light = u32::from(face.light & 127) * 4;
     let first = scene.vertices.len() as u32;
@@ -216,6 +234,17 @@ fn add_face(
                 light: light + corner,
             }),
     );
+    Some((first, count))
+}
+
+/// Adds the triangles of a face whose vertices were added: to the scene's, or to `see_through` for a face drawn
+/// blended (blended faces are drawn in the order they come).
+fn add_triangles(
+    scene: &mut Scene,
+    see_through: &mut Vec<u32>,
+    face: &Face,
+    (first, count): Added,
+) {
     let triangles: &[u32] = if count == 3 {
         &[0, 1, 2]
     } else {
@@ -227,11 +256,48 @@ fn add_face(
         &mut scene.indices
     };
     target.extend(triangles.iter().map(|i| first + i));
-    Some(count)
 }
 
-/// How far above the floor a door's model stands.
-const DOOR_RAISED: f32 = 16.0;
+/// The texture of an animated face before its slot shows a frame there is: none, the face is not drawn.
+const HIDDEN: Placed = Placed {
+    layer: 0,
+    left: 0.0,
+    top: 0.0,
+    right: 0.0,
+    bottom: 0.0,
+};
+
+/// How far above the floor a door's or a lift's model stands.
+const MODEL_RAISED: f32 = 16.0;
+
+/// The models of a level's doors and lifts, by number ([`level::Door::model`], [`level::Lift::model`]).
+#[derive(Debug, Default)]
+pub struct Models {
+    pub doors: HashMap<u8, Model>,
+    pub lifts: HashMap<u8, Model>,
+}
+
+/// Adds a model's faces, its vertices where `point` puts them. Returns the vertices added.
+fn add_model(
+    scene: &mut Scene,
+    see_through: &mut Vec<u32>,
+    placed: &mut Textures,
+    model: Option<&Model>,
+    point: impl Fn(level::Vertex) -> [f32; 3],
+) -> Range<usize> {
+    let first = scene.vertices.len();
+    let Some(model) = model else {
+        return first..first;
+    };
+    for face in &model.faces {
+        let texture = || placed.place(face.texture);
+        match add_face(scene, texture, face, &model.vertices, &point, true) {
+            Some(added) => add_triangles(scene, see_through, face, added),
+            None => scene.skipped += 1,
+        }
+    }
+    first..scene.vertices.len()
+}
 
 /// Reads one of the map's tables; a table that cannot be read is noted and left empty.
 fn table<T: Default>(
@@ -245,18 +311,34 @@ fn table<T: Default>(
     })
 }
 
-/// The scene of a level: its map (faces, doors, lights, animated textures), the door models by number
-/// ([`level::Door::model`]; a door without one still closes its cells) and its textures.
-pub fn build(map: &Map, models: &HashMap<u8, Model>, textures: &TextureFile) -> Scene {
+/// The scene of a level: its map (faces, doors, lifts, lights, animated textures), the models of its doors and
+/// lifts (a door without one still closes its cells, a lift without one still carries them) and its textures.
+pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
     let mut placed = Textures::new(textures);
     let mut problems = Vec::new();
     let doors = table(&mut problems, "doors", map.doors());
+    let lifts = table(&mut problems, "lifts", map.lifts());
     let lights = table(&mut problems, "lights", map.lights());
-    let animations = Animations::new(&table(&mut problems, "animations", map.animations()));
-    let frames: HashMap<u16, Placed> = animations
-        .frames()
-        .filter_map(|frame| Some((frame, placed.place(frame)?)))
-        .collect();
+    let level_animations = table(&mut problems, "animations", map.animations());
+    // The slots that faces show (a face's texture number is its slot): only they run, and only their frames are
+    // placed, each frame the script can show as the face does not know which it starts on.
+    let mut used = vec![false; level_animations.slots.len()];
+    for face in map.faces.iter().filter(|f| f.animated()) {
+        if let Some(used) = used.get_mut(usize::from(face.texture)) {
+            *used = true;
+        }
+    }
+    let animations = Animations::new(&level_animations, |slot| used[slot]);
+    let mut frames = HashMap::new();
+    for slot in (0..used.len()).filter(|&slot| used[slot]) {
+        for frame in level_animations.frames(slot) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = frames.entry(frame)
+                && let Some(texture) = placed.place(frame)
+            {
+                entry.insert(texture);
+            }
+        }
+    }
     let mut scene = Scene {
         grid: map.grid.clone(),
         lights: Lights::new(&lights),
@@ -265,51 +347,59 @@ pub fn build(map: &Map, models: &HashMap<u8, Model>, textures: &TextureFile) -> 
     };
     let mut see_through = Vec::new();
     let point = |v: level::Vertex| [f32::from(v.x), f32::from(v.y), f32::from(v.z)];
-    // Faces with fixed textures first, then the animated ones, so that their vertices come together.
-    for face in map.faces.iter().filter(|f| !f.animated()) {
-        let texture = placed.place(face.texture);
-        if add_face(
-            &mut scene,
-            &mut see_through,
-            texture,
-            face,
-            &map.vertices,
-            point,
-            false,
-        )
-        .is_none()
-        {
-            scene.skipped += 1;
+    // The vertices of faces with fixed textures first, then those of the animated ones, so that these come
+    // together; the triangles after, in the map's order.
+    let mut added = vec![None; map.faces.len()];
+    for (i, face) in map.faces.iter().enumerate() {
+        if !face.animated() {
+            let texture = || placed.place(face.texture);
+            added[i] = add_face(&mut scene, texture, face, &map.vertices, point, false);
         }
     }
     let first_animated = scene.vertices.len();
-    for face in map.faces.iter().filter(|f| f.animated()) {
+    for (i, face) in map.faces.iter().enumerate() {
+        if !face.animated() {
+            continue;
+        }
         let slot = usize::from(face.texture);
         let texture = animations
             .frame(slot)
             .and_then(|frame| frames.get(&frame).copied());
-        let first = scene.vertices.len();
-        match add_face(
-            &mut scene,
-            &mut see_through,
-            texture,
-            face,
-            &map.vertices,
-            point,
-            false,
-        ) {
-            Some(corners) => scene.animated.push(AnimatedFace {
-                vertices: first..scene.vertices.len(),
-                slot,
-                face: *face,
-                corners,
-            }),
-            None => scene.skipped += 1,
+        // Without a frame yet it is added all the same, hidden: its slot may show one later.
+        let shown = || Some(texture.unwrap_or(HIDDEN));
+        let Some((first, corners)) = add_face(&mut scene, shown, face, &map.vertices, point, false)
+        else {
+            continue;
+        };
+        added[i] = Some((first, corners));
+        let vertices = first as usize..scene.vertices.len();
+        let positions = scene.vertices[vertices.clone()]
+            .iter()
+            .map(|v| v.position)
+            .collect();
+        if texture.is_none() {
+            let at = scene.vertices[vertices.start].position;
+            for vertex in &mut scene.vertices[vertices.clone()] {
+                vertex.position = at;
+            }
         }
+        scene.animated.push(AnimatedFace {
+            vertices,
+            slot,
+            face: *face,
+            corners,
+            positions,
+        });
     }
     scene.animated_vertices = first_animated..scene.vertices.len();
     scene.animations = animations;
     scene.frames = frames;
+    for (face, added) in map.faces.iter().zip(added) {
+        match added {
+            Some(added) => add_triangles(&mut scene, &mut see_through, face, added),
+            None => scene.skipped += 1,
+        }
+    }
     for record in &doors {
         let Some(floor) = scene
             .grid
@@ -326,30 +416,12 @@ pub fn build(map: &Map, models: &HashMap<u8, Model>, textures: &TextureFile) -> 
             let (vx, vz) = (f32::from(v.x), f32::from(v.z));
             [
                 x as f32 + vx * cos + vz * sin,
-                floor as f32 + DOOR_RAISED + f32::from(v.y),
+                floor as f32 + MODEL_RAISED + f32::from(v.y),
                 z as f32 - vx * sin + vz * cos,
             ]
         };
-        let first = scene.vertices.len();
-        if let Some(model) = models.get(&record.model) {
-            for face in &model.faces {
-                let texture = placed.place(face.texture);
-                if add_face(
-                    &mut scene,
-                    &mut see_through,
-                    texture,
-                    face,
-                    &model.vertices,
-                    point,
-                    true,
-                )
-                .is_none()
-                {
-                    scene.skipped += 1;
-                }
-            }
-        }
-        let range = first..scene.vertices.len();
+        let model = models.doors.get(&record.model);
+        let range = add_model(&mut scene, &mut see_through, &mut placed, model, point);
         let shut = scene.vertices[range.clone()]
             .iter()
             .map(|v| v.position[1])
@@ -360,13 +432,39 @@ pub fn build(map: &Map, models: &HashMap<u8, Model>, textures: &TextureFile) -> 
             scene.doors.push(door);
         }
     }
+    for record in &lifts {
+        // A lift whose rectangle is not all inside the grid is left out, its model too.
+        if record.floors(&scene.grid).is_none() {
+            continue;
+        }
+        let (x, z) = (u16::from(record.cell.0), u16::from(record.cell.1));
+        // The model, as stored, from the middle of the lift's first cell; its heights from the lift's floor.
+        let (x, _, z) = scene.grid.cell_centre(x, z);
+        let point = |v: level::Vertex| {
+            [
+                x as f32 + f32::from(v.x),
+                MODEL_RAISED + f32::from(v.y),
+                z as f32 + f32::from(v.z),
+            ]
+        };
+        let model = models.lifts.get(&record.model);
+        let range = add_model(&mut scene, &mut see_through, &mut placed, model, point);
+        let heights = scene.vertices[range.clone()]
+            .iter()
+            .map(|v| v.position[1])
+            .collect();
+        if let Some(lift) = Lift::new(record, &scene.grid, range, heights) {
+            lift.set_cells(&mut scene.grid);
+            lift.place(&mut scene.vertices);
+            scene.lifts.push(lift);
+        }
+    }
     let opaque = scene.indices.len() as u32;
     scene.indices.extend(see_through);
     scene.opaque = 0..opaque;
     scene.see_through = opaque..scene.indices.len() as u32;
     scene.layers = placed.pixels;
-    let (x, y, z) = map.grid.cell_centre(map.start.0, map.start.1);
-    scene.start = [x as f32, y as f32 + EYE_HEIGHT, z as f32];
+    scene.start_cell = map.start;
     scene.start_yaw = open_direction(map);
     scene
 }
@@ -411,14 +509,18 @@ mod tests {
     fn texture_file() -> TextureFile {
         let mut clut = 1u32.to_le_bytes().to_vec();
         clut.extend(std::iter::repeat_n([0xff, 0x7f], 256).flatten());
-        // Two rectangles on page 0: (0, 0) 32×32 and (32, 0) 64×16.
+        // Two rectangles on page 0: (0, 0) 32×32 and (32, 0) 64×16; one on page 1 (texture 2).
         let bx = [2, 0, 0, 0, 31, 31, 0, 0, 32, 0, 63, 15, 0, 0];
+        let bx1 = [1, 0, 0, 0, 15, 15, 0, 0];
         psxt::parse(&iff::build(
             b"PSXT",
             &[
                 (b"TP00", &vec![1u8; 65536]),
                 (b"CL00", &clut),
                 (b"BX00", &bx),
+                (b"TP01", &vec![2u8; 65536]),
+                (b"CL01", &clut),
+                (b"BX01", &bx1),
             ],
         ))
         .unwrap()
@@ -443,7 +545,7 @@ mod tests {
         ];
         let data = build::map(&vertices, &faces, 1, 1);
         let map = level::parse_map(&data).unwrap();
-        let scene = build(&map, &HashMap::new(), &texture_file());
+        let scene = build(&map, &Models::default(), &texture_file());
         assert_eq!(scene.skipped, 2);
         assert_eq!(scene.vertices.len(), 4 + 3 + 4 + 4);
         assert_eq!(scene.layers.len(), 1);
@@ -463,7 +565,7 @@ mod tests {
         let lights: Vec<u32> = scene.vertices[..5].iter().map(|v| v.light).collect();
         assert_eq!(lights, [0, 1, 2, 3, 0]);
         assert!(scene.problems.is_empty());
-        assert_eq!(scene.start, [0.0, EYE_HEIGHT, 0.0]);
+        assert_eq!(scene.start(), [0.0, EYE_HEIGHT, 0.0]);
     }
 
     #[test]
@@ -476,9 +578,9 @@ mod tests {
         data[36 + 4 * 8 + 19] = 0x80 | 5;
         // Slot 0 shows texture 0, then texture 1 for 2 ticks, and again.
         let steps = [[0, 0, 0, 0], [0, 0, 3, 0x80], [0, 0, 1, 0], [0, 0, 1, 0x80]];
-        build::tables(&mut data, &[], &[], &[[0, 0, 0, 0]], &steps);
+        build::tables(&mut data, &[], &[], &[], &[[0, 0, 0, 0]], &steps);
         let map = level::parse_map(&data).unwrap();
-        let mut scene = build(&map, &HashMap::new(), &texture_file());
+        let mut scene = build(&map, &Models::default(), &texture_file());
         assert!(scene.problems.is_empty());
         assert_eq!(scene.vertices[0].light, 20);
         assert_eq!(scene.vertices[3].light, 23);
@@ -496,12 +598,48 @@ mod tests {
     }
 
     #[test]
+    fn animated_faces_wait_hidden_for_a_frame_and_keep_the_maps_order() {
+        let vertices = [[0, 0, 0], [512, 0, 0], [512, 0, 512], [0, 0, 512]];
+        let faces = [
+            ([0, 1, 2, 3], 0, 30), // see-through, animated by slot 0
+            ([0, 1, 2, 3], 0, 12), // see-through
+            ([0, 1, 7, 3], 2, 0),  // no such vertex, a texture on page 1
+        ];
+        let mut data = build::map(&vertices, &faces, 1, 1);
+        // Slot 0 shows texture 9 (there is none), then 1, and again; slot 1, which no face shows, texture 2.
+        let slots = [[0, 0, 0, 0], [1, 0, 0, 0]];
+        let steps = [[0, 0, 9, 0], [0, 0, 1, 0], [0, 0, 1, 0x80], [1, 0, 2, 0]];
+        build::tables(&mut data, &[], &[], &[], &slots, &steps);
+        let map = level::parse_map(&data).unwrap();
+        let mut scene = build(&map, &Models::default(), &texture_file());
+        assert!(scene.problems.is_empty());
+        // Neither the damaged face nor the frame of the slot no face shows takes page 1.
+        assert_eq!(scene.layers.len(), 1);
+        assert_eq!(scene.skipped, 1);
+        assert_eq!(scene.animated_vertices, 4..8);
+        // Blended faces are drawn in the map's order, the animated one first.
+        assert_eq!(scene.opaque, 0..0);
+        let blended = &scene.indices[scene.see_through.start as usize..];
+        assert_eq!(blended, [4, 5, 6, 4, 6, 7, 0, 1, 2, 0, 2, 3]);
+        // No frame yet: its corners are together, nothing is drawn.
+        assert!(scene.vertices[4..8].iter().all(|v| v.position == [0.0; 3]));
+        assert_eq!(scene.update(1.0 / 30.0).vertices, Some(4..8));
+        assert_eq!(scene.vertices[6].position, [512.0, 0.0, 512.0]);
+        let texel = |p: f32| (p + 0.5) / 256.0;
+        assert_eq!(scene.vertices[4].uv, [texel(32.0), texel(15.0)]);
+        // Texture 9 again: it keeps showing texture 1.
+        assert_eq!(scene.update(1.0 / 30.0).vertices, None);
+        assert_eq!(scene.vertices[6].position, [512.0, 0.0, 512.0]);
+        assert_eq!(scene.vertices[4].uv, [texel(32.0), texel(15.0)]);
+    }
+
+    #[test]
     fn notes_tables_it_cannot_read() {
         let mut data = build::map(&[[0, 0, 0]], &[], 1, 1);
-        build::tables(&mut data, &[], &[[0; 28]], &[], &[]);
+        build::tables(&mut data, &[], &[], &[[0; 28]], &[], &[]);
         data.truncate(data.len() - 1);
         let map = level::parse_map(&data).unwrap();
-        let scene = build(&map, &HashMap::new(), &texture_file());
+        let scene = build(&map, &Models::default(), &texture_file());
         assert_eq!(scene.problems.len(), 2);
         assert!(scene.problems[0].starts_with("lights not read"));
     }
@@ -520,16 +658,19 @@ mod tests {
             &[([0, 1, 2, 3], 0, 0)],
         ))
         .unwrap();
-        let models = HashMap::from([(1, model)]);
+        let models = Models {
+            doors: HashMap::from([(1, model)]),
+            ..Models::default()
+        };
         let scene = build(&map, &models, &texture_file());
         assert_eq!(scene.doors.len(), 2);
         let door = &scene.doors[0];
         assert_eq!(door.vertices, 0..4);
         // Its middle is (0, 256): cell (2, 3) is centred on (-256, 256), the door 256 further along x.
-        assert_eq!(scene.vertices[0].position, [-512.0, DOOR_RAISED, 256.0]);
+        assert_eq!(scene.vertices[0].position, [-512.0, MODEL_RAISED, 256.0]);
         assert_eq!(
             scene.vertices[2].position,
-            [512.0, DOOR_RAISED + 1024.0, 256.0]
+            [512.0, MODEL_RAISED + 1024.0, 256.0]
         );
         assert_eq!(scene.opaque, 0..6);
         for x in 1..=4 {
@@ -539,6 +680,47 @@ mod tests {
         // The second starts open: its cells (along x from -1, the first outside the grid) let the player through.
         assert_eq!(scene.doors[1].vertices, 4..4);
         assert!(!scene.grid.cell(0, 0).unwrap().solid());
+    }
+
+    #[test]
+    fn places_lift_models_on_their_floors() {
+        let mut data = build::map(&[[0, 0, 0]], &[], 6, 6);
+        // The player starts on the lift.
+        data[8] = 1;
+        data[10] = 2;
+        // Lift of 2×3 cells from (1, 2), rising 40 steps, up at the start, model 3; and one off the grid.
+        let lift = [1, 2, 2, 3, 0, 40, 1, 1, 0, 0, 1, 0, 3, 0, 0, 0];
+        let outside = [5, 5, 2, 1, 0, 40, 1, 1, 0, 0, 1, 0, 3, 0, 0, 0];
+        build::tables(&mut data, &[], &[lift, outside], &[], &[], &[]);
+        let map = level::parse_map(&data).unwrap();
+        let model = level::parse_model(&build::model(
+            &[
+                [-256, 0, -256],
+                [768, 0, -256],
+                [768, 0, 1280],
+                [-256, 0, 1280],
+            ],
+            &[([0, 1, 2, 3], 0, 0)],
+        ))
+        .unwrap();
+        let models = Models {
+            lifts: HashMap::from([(3, model)]),
+            ..Models::default()
+        };
+        let scene = build(&map, &models, &texture_file());
+        assert_eq!(scene.lifts.len(), 1);
+        assert_eq!(scene.lifts[0].vertices, 0..4);
+        // The one off the grid adds nothing, not even its model.
+        assert_eq!(scene.vertices.len(), 4);
+        // Cell (1, 2) is centred on (-768, -256); the lift is up, at 40 steps of 32.
+        assert_eq!(
+            scene.vertices[0].position,
+            [-1024.0, 1280.0 + MODEL_RAISED, -512.0]
+        );
+        assert_eq!(scene.grid.cell(2, 4).unwrap().floor(), 1280);
+        assert_eq!(scene.grid.cell(3, 4).unwrap().floor(), 0);
+        // The eye starts on the lift's floor as it is, not as the map has it.
+        assert_eq!(scene.start()[1], 1280.0 + EYE_HEIGHT);
     }
 
     #[test]
