@@ -196,18 +196,8 @@ fn read_pickups(game: &mut GameData) -> Result<scene::PickupModels> {
 fn read_switches(game: &mut GameData, alien: bool) -> Result<scene::Switches> {
     let models = read_bundle_models(game, "GFX/OBJ3D.BND")?;
     let set = if alien { '1' } else { '0' };
-    let files = game.files();
-    let textures = [language_letter(), 'E']
-        .iter()
-        .map(|letter| format!("LANGUAGE/PNL{set}GFX{letter}.BND"))
-        .find(|name| files.contains(name))
-        .or_else(|| {
-            let prefix = format!("LANGUAGE/PNL{set}GFX");
-            files
-                .iter()
-                .find(|f| f.starts_with(&prefix) && f.ends_with(".BND"))
-                .cloned()
-        })
+    let textures = panel_file(&game.files(), set)
+        .map(|(name, _)| name)
         .ok_or_else(|| anyhow!("no LANGUAGE/PNL{set}GFX?.BND"))?;
     let textures =
         psxt::parse(&game.read(&textures)?).with_context(|| format!("reading {textures}"))?;
@@ -216,6 +206,24 @@ fn read_switches(game: &mut GameData, alien: bool) -> Result<scene::Switches> {
         textures,
         alien,
     })
+}
+
+/// The panel page of set `set` (`LANGUAGE/PNL{set}GFX?.BND`, `1` for the third section) and the letter of its
+/// language: in the system's language where the copy has it, else in English, else in the one it has.
+fn panel_file(files: &[String], set: char) -> Option<(String, char)> {
+    [language_letter(), 'E']
+        .into_iter()
+        .map(|letter| (format!("LANGUAGE/PNL{set}GFX{letter}.BND"), letter))
+        .find(|(name, _)| files.contains(name))
+        .or_else(|| {
+            let prefix = format!("LANGUAGE/PNL{set}GFX");
+            files.iter().find_map(|name| {
+                let letter = name.strip_prefix(&prefix)?.strip_suffix(".BND")?;
+                let mut letters = letter.chars();
+                let letter = letters.next().filter(|_| letters.next().is_none())?;
+                Some((name.clone(), letter))
+            })
+        })
 }
 
 /// The panels and the game's messages for level `path` ([`crate::hud`]): the panel page of its section
@@ -227,15 +235,10 @@ pub fn read_hud(game: &mut GameData, path: &str) -> Hud {
     } else {
         '0'
     };
-    let files = game.files();
-    let Some(letter) = [language_letter(), 'E']
-        .into_iter()
-        .find(|letter| files.contains(&format!("LANGUAGE/PNL{set}GFX{letter}.BND")))
-    else {
+    let Some((panels, letter)) = panel_file(&game.files(), set) else {
         note(&format!("no LANGUAGE/PNL{set}GFX?.BND: no panels"));
         return Hud::default();
     };
-    let panels = format!("LANGUAGE/PNL{set}GFX{letter}.BND");
     let art = game
         .read(&panels)
         .map_err(anyhow::Error::from)
@@ -1565,6 +1568,21 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panels_are_taken_in_the_language_the_copy_has() {
+        let files = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        // Only French: French, whatever the system's language.
+        let only = files(&["LANGUAGE/PNL0GFXF.BND", "LANGUAGE/PNL1GFXF.16"]);
+        assert_eq!(
+            panel_file(&only, '0'),
+            Some(("LANGUAGE/PNL0GFXF.BND".to_string(), 'F'))
+        );
+        assert_eq!(panel_file(&only, '1'), None);
+        // English, when the system's language is not there.
+        let some = files(&["LANGUAGE/PNL0GFXE.BND", "LANGUAGE/PNL0GFXQ.BND"]);
+        assert_eq!(panel_file(&some, '0').map(|(_, letter)| letter), Some('E'));
+    }
 
     #[test]
     fn a_cell_is_two_numbers_with_anything_between_them() {
