@@ -80,14 +80,12 @@ pub struct Face {
 
 impl Face {
     /// The face's corners as vertex numbers below `vertex_count`: three or four of them, or `None` for a face
-    /// that does not name a triangle or a quad of the map's vertices.
-    pub fn corners(&self, vertex_count: usize) -> Option<([u16; 4], usize)> {
+    /// that does not name a triangle or a quad of the vertices (the map's or a model's).
+    pub fn corners(&self, vertex_count: usize) -> Option<([usize; 4], usize)> {
         let count = if self.vertices[3] == -1 { 3 } else { 4 };
-        let mut corners = [0u16; 4];
+        let mut corners = [0usize; 4];
         for (corner, &vertex) in corners.iter_mut().zip(&self.vertices[..count]) {
-            *corner = u16::try_from(vertex)
-                .ok()
-                .filter(|&v| usize::from(v) < vertex_count)?;
+            *corner = usize::try_from(vertex).ok().filter(|&v| v < vertex_count)?;
         }
         Some((corners, count))
     }
@@ -162,36 +160,49 @@ impl Grid {
             .get(usize::from(z) * usize::from(self.width) + usize::from(x))
     }
 
-    /// The world position of a cell's centre on its floor, (x, y, z).
+    /// The world position of a cell's centre on its floor, (x, y, z): on a half step or a ramp, the floor's height
+    /// there ([`Grid::floor_at`]).
     pub fn cell_centre(&self, x: u16, z: u16) -> (i32, i32, i32) {
         let half = CELL_SIZE / 2;
-        let floor = self.cell(x, z).map_or(0, Cell::floor);
-        (
+        let (cx, cz) = (
             i32::from(x) * CELL_SIZE - i32::from(self.width) * half + half,
-            floor,
             i32::from(z) * CELL_SIZE - i32::from(self.depth) * half + half,
+        );
+        let floor = self
+            .floor_at(cx, cz)
+            .or_else(|| self.cell(x, z).map(Cell::floor))
+            .unwrap_or(0);
+        (cx, floor, cz)
+    }
+
+    /// A world position counted from the grid's corner, in 64 bits so that no position overflows.
+    fn corner_offset(&self, x: i32, z: i32) -> (i64, i64) {
+        let half = i64::from(CELL_SIZE / 2);
+        (
+            i64::from(x) + i64::from(self.width) * half,
+            i64::from(z) + i64::from(self.depth) * half,
         )
     }
 
     /// Which cell, (x, z), is under a world position.
     pub fn locate(&self, x: i32, z: i32) -> Option<(u16, u16)> {
-        let half = CELL_SIZE / 2;
-        let column =
-            u16::try_from((x + i32::from(self.width) * half).div_euclid(CELL_SIZE)).ok()?;
-        let row = u16::try_from((z + i32::from(self.depth) * half).div_euclid(CELL_SIZE)).ok()?;
+        let (gx, gz) = self.corner_offset(x, z);
+        let size = i64::from(CELL_SIZE);
+        let column = u16::try_from(gx.div_euclid(size)).ok()?;
+        let row = u16::try_from(gz.div_euclid(size)).ok()?;
         (column < self.width && row < self.depth).then_some((column, row))
     }
 
     /// The cell under a world position, and the position inside it (0 to 511 along x and z).
     pub fn cell_at(&self, x: i32, z: i32) -> Option<(&Cell, i32, i32)> {
         let (column, row) = self.locate(x, z)?;
-        let half = CELL_SIZE / 2;
-        let gx = x + i32::from(self.width) * half;
-        let gz = z + i32::from(self.depth) * half;
+        let (gx, gz) = self.corner_offset(x, z);
+        let size = i64::from(CELL_SIZE);
+        // Below CELL_SIZE, so it fits.
         Some((
             self.cell(column, row)?,
-            gx.rem_euclid(CELL_SIZE),
-            gz.rem_euclid(CELL_SIZE),
+            gx.rem_euclid(size) as i32,
+            gz.rem_euclid(size) as i32,
         ))
     }
 
@@ -306,10 +317,13 @@ impl Map<'_> {
         // Header bytes 12, 14, 16, 18 and 20, as offsets into `counts`.
         let at = usize::from(self.counts[0]) * 8 + word(2) * 20 + word(4) * 8 + word(6) * 16;
         let count = word(8);
-        let records = self
-            .tables
-            .get(at..at + count * 8)
-            .ok_or_else(|| Error::new(format!("{count} doors do not fit after the grid")))?;
+        let end = at + count * 8;
+        let records = self.tables.get(at..end).ok_or_else(|| {
+            Error::new(format!(
+                "{count} doors from byte {at} of the tables after the grid need {end} bytes, there are {}",
+                self.tables.len()
+            ))
+        })?;
         Ok(records
             .as_chunks::<8>()
             .0
@@ -427,8 +441,21 @@ pub fn parse_map(map: &[u8]) -> Result<Map<'_>> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    if faces.pop().map(|f| f.vertices) != Some([-1; 4]) {
-        return Err(Error::new("the faces do not end with an all -1 face"));
+    match faces.pop() {
+        None => {
+            return Err(Error::new(
+                "no faces: not even the all -1 face that ends them",
+            ));
+        }
+        Some(last) if last.vertices != [-1; 4] => {
+            return Err(Error::new(format!(
+                "face {} (byte {}) should be the all -1 face that ends the faces, it names vertices {:?}",
+                face_count - 1,
+                faces_at + (face_count - 1) * FACE,
+                last.vertices
+            )));
+        }
+        Some(_) => {}
     }
     let cells = map[cells_at..tables_at]
         .as_chunks::<CELL>()
@@ -580,6 +607,8 @@ mod tests {
         );
         assert!(map.grid.cell_at(512, 0).is_none());
         assert!(map.grid.cell_at(0, -769).is_none());
+        assert!(map.grid.cell_at(i32::MAX, i32::MIN).is_none());
+        assert!(map.grid.floor_at(i32::MIN, i32::MAX).is_none());
         assert_eq!(map.grid.floor_at(300, 600), Some(128));
         // A ceiling left at 0 is 1536 above the floor.
         let mut low = *start;
@@ -605,6 +634,12 @@ mod tests {
         assert_eq!((floor(51, 0, 0), floor(51, 400, 0)), (64, 164));
         assert_eq!((floor(50, 0, 0), floor(50, 400, 0)), (64, -36));
         assert_eq!((floor(52, 0, 0), floor(52, 0, 400)), (64, -36));
+        // The centre of a half step stands on its raised half.
+        data[cell + 10] = 46;
+        assert_eq!(
+            parse_map(&data).unwrap().grid.cell_centre(0, 0),
+            (0, 192, 0)
+        );
     }
 
     #[test]

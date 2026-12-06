@@ -153,8 +153,21 @@ impl Renderer {
         }
     }
 
-    /// Uploads a level, replacing the one before.
-    pub fn load(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
+    /// Uploads a level, replacing the one before. A level with more texture layers than the device takes is
+    /// refused, the one before kept.
+    pub fn load(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+    ) -> anyhow::Result<()> {
+        let most = device.limits().max_texture_array_layers;
+        if scene.layers.len() > most as usize {
+            anyhow::bail!(
+                "{} texture layers (pages and palette banks in use), the graphics device takes {most}",
+                scene.layers.len()
+            );
+        }
         let layers = scene.layers.len().max(1) as u32;
         let size = wgpu::Extent3d {
             width: PAGE_SIZE as u32,
@@ -249,6 +262,7 @@ impl Renderer {
             see_through: scene.see_through.clone(),
             bind_group,
         });
+        Ok(())
     }
 
     /// Replaces vertices of the level, from vertex `first` on: a door that moved.

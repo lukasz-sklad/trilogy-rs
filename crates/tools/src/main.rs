@@ -134,7 +134,10 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Cat { data, file } => {
             let mut game = trilogy_vfs::open_game(&data)?;
             let bytes = game.read(&file)?;
-            std::io::Write::write_all(&mut std::io::stdout().lock(), &bytes)?;
+            let mut out = std::io::stdout().lock();
+            std::io::Write::write_all(&mut out, &bytes)?;
+            // The last bytes may still be buffered: their write error would be lost at exit.
+            std::io::Write::flush(&mut out)?;
         }
         Command::Export { data, out, rate } => {
             let mut game = trilogy_vfs::open_game(&data)?;

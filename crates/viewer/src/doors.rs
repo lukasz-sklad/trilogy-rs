@@ -131,6 +131,9 @@ impl Door {
         let step = SPEED * seconds;
         self.open = if self.opening {
             (was + step).min(1.0)
+        } else if near {
+            // Someone stands in it: it stops closing, as in the game.
+            was
         } else {
             (was - step).max(0.0)
         };
@@ -241,5 +244,26 @@ mod tests {
         }
         assert!(!door.passable());
         assert_eq!(grid.cell(2, 4).unwrap().kind(), 20);
+    }
+
+    #[test]
+    fn stops_closing_while_someone_stands_in_it() {
+        let (mut grid, mut door) = setting(64, 30);
+        for _ in 0..40 {
+            door.update(0.1, FAR, &mut grid);
+        }
+        for _ in 0..10 {
+            if door.open < 1.0 {
+                break;
+            }
+            door.update(0.02, FAR, &mut grid);
+        }
+        // Begun closing, still passable.
+        assert!(door.open < 1.0 && door.passable());
+        for _ in 0..20 {
+            assert!(!door.update(0.1, NEAR, &mut grid));
+        }
+        assert!(door.passable());
+        assert_eq!(grid.cell(2, 4).unwrap().kind(), 0);
     }
 }

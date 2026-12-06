@@ -1,8 +1,12 @@
-//! Walking on the grid of cells. The player is a circle of [`RADIUS`]: a cell the game counts as solid stops them,
-//! as do the solid half of a diagonal wall, a ceiling too low to pass under and a step up higher than [`STEP`]. Any
-//! drop is taken. Moves along x and along z are tried apart, so that the player slides along walls.
+//! Walking on the grid of cells, as the game does it. The player is a circle of [`RADIUS`]: a cell the game counts
+//! as solid stops them, as do the solid half of a diagonal wall, a ceiling too low to pass under and a step up
+//! higher than [`STEP`], both measured from the floor they stand on. Half steps and ramps (kinds 45 and above) are
+//! not measured: the game lets the player over them whatever their height. Any drop is taken. Moves along x and
+//! along z are tried apart, so that the player slides along walls; each is checked, as in the game, at points of
+//! the leading edge and the centre, not along the whole circle, which can graze a corner. [`stands`] checks the
+//! whole circle, for landing.
 
-use trilogy_formats::level::Grid;
+use trilogy_formats::level::{CELL_SIZE, Grid};
 
 /// From the player's centre to their edge, in world units (a cell is 512).
 pub const RADIUS: i32 = 200;
@@ -50,15 +54,40 @@ pub fn floor(grid: &Grid, at: [f32; 2]) -> Option<i32> {
     grid.floor_at(at[0].round() as i32, at[1].round() as i32)
 }
 
-/// Whether a player standing at `at` touches nothing they could not walk into.
+/// Whether a player standing at `at` touches nothing they could not walk into: their centre, eight points of their
+/// edge, and the point nearest the centre of each cell the edge reaches.
 pub fn stands(grid: &Grid, at: [f32; 2]) -> bool {
     let Some(floor) = floor(grid, at) else {
         return false;
     };
     let (x, z) = (at[0].round() as i32, at[1].round() as i32);
-    [(0, 0), (RADIUS, 0), (-RADIUS, 0), (0, RADIUS), (0, -RADIUS)]
-        .iter()
-        .all(|&(dx, dz)| open(grid, x + dx, z + dz, floor))
+    let slant = (RADIUS as f32 * std::f32::consts::FRAC_1_SQRT_2) as i32;
+    let edge = [
+        (RADIUS, 0),
+        (-RADIUS, 0),
+        (0, RADIUS),
+        (0, -RADIUS),
+        (slant, slant),
+        (slant, -slant),
+        (-slant, slant),
+        (-slant, -slant),
+    ]
+    .map(|(dx, dz)| (x + dx, z + dz));
+    let nearest = edge.iter().filter_map(|&(px, pz)| {
+        let (column, row) = grid.locate(px, pz)?;
+        let left = i32::from(column) * CELL_SIZE - i32::from(grid.width) * CELL_SIZE / 2;
+        let top = i32::from(row) * CELL_SIZE - i32::from(grid.depth) * CELL_SIZE / 2;
+        Some((
+            x.clamp(left, left + CELL_SIZE - 1),
+            z.clamp(top, top + CELL_SIZE - 1),
+        ))
+    });
+    open(grid, x, z, floor)
+        && edge
+            .iter()
+            .copied()
+            .chain(nearest)
+            .all(|(px, pz)| open(grid, px, pz, floor))
 }
 
 /// Whether the player can have their centre at `at`, having moved along `axis` (0 is x, 1 is z) towards `sign`,
@@ -193,6 +222,12 @@ mod tests {
         let g = grid(3, vec![cell(0, 0, ROOM); 9]);
         assert!(stands(&g, [0.0, 0.0]));
         assert!(!stands(&g, [700.0, 0.0]));
+        // A solid cell's corner, (256, 256), is 192 from (120, 120): inside the circle.
+        let mut cells = vec![cell(0, 0, ROOM); 9];
+        cells[8] = cell(20, 0, ROOM);
+        let g = grid(3, cells);
+        assert!(!stands(&g, [120.0, 120.0]));
+        assert!(stands(&g, [40.0, 40.0]));
         assert!(!walk(&g, [0.0, 0.0], [f32::NAN, 0.0])[0].is_nan());
     }
 }

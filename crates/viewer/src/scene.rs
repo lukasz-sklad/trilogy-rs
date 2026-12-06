@@ -104,15 +104,18 @@ impl<'a> Textures<'a> {
     }
 }
 
-/// Texture coordinates of a face's corners, in the order the corners are stored.
-fn corner_uvs(face: &Face, corners: usize, t: Placed) -> [[f32; 2]; 4] {
+/// Texture coordinates of a face's corners, in the order the corners are stored. A map's triangle takes the same
+/// corners whatever its flags (flag 2 mirrors only quads); a model's face (`model`) has its own two cases, flag 2
+/// and flag 11 (mirrored).
+fn corner_uvs(face: &Face, corners: usize, t: Placed, model: bool) -> [[f32; 2]; 4] {
     let (l, r, top, b) = (t.left, t.right, t.top, t.bottom);
-    if corners == 3 {
-        [[l, top], [r, top], [l, b], [l, b]]
-    } else if face.flags == 2 {
-        [[r, b], [l, b], [l, top], [r, top]]
-    } else {
-        [[l, b], [r, b], [r, top], [l, top]]
+    let mirrored = [[r, b], [l, b], [l, top], [r, top]];
+    match (model, face.flags) {
+        (true, 2) => [[l, b], [r, top], [l, top], [l, top]],
+        (true, 11) => mirrored,
+        _ if corners == 3 => [[l, top], [r, top], [l, b], [l, b]],
+        (false, 2) => mirrored,
+        _ => [[l, b], [r, b], [r, top], [l, top]],
     }
 }
 
@@ -144,6 +147,7 @@ fn add_face(
     face: &Face,
     vertices: &[level::Vertex],
     point: impl Fn(level::Vertex) -> [f32; 3],
+    model: bool,
 ) -> bool {
     let Some((corners, count)) = face.corners(vertices.len()) else {
         return false;
@@ -153,10 +157,10 @@ fn add_face(
     };
     let points: Vec<[f32; 3]> = corners[..count]
         .iter()
-        .map(|&i| point(vertices[usize::from(i)]))
+        .map(|&i| point(vertices[i]))
         .collect();
     let shade = slope_shade(&points);
-    let uvs = corner_uvs(face, count, texture);
+    let uvs = corner_uvs(face, count, texture, model);
     let first = scene.vertices.len() as u32;
     scene
         .vertices
@@ -206,6 +210,7 @@ pub fn build(
             face,
             &map.vertices,
             point,
+            false,
         ) {
             scene.skipped += 1;
         }
@@ -240,6 +245,7 @@ pub fn build(
                     face,
                     &model.vertices,
                     point,
+                    true,
                 ) {
                     scene.skipped += 1;
                 }

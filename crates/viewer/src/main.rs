@@ -202,7 +202,12 @@ impl Camera {
             return;
         };
         let eye = floor as f32 + scene::EYE_HEIGHT;
-        let y = eye + (self.position.y - eye) * (-12.0 * seconds).exp();
+        let mut y = eye + (self.position.y - eye) * (-12.0 * seconds).exp();
+        // Easing down from a higher floor must not leave the eye above a lower ceiling.
+        if let Some((cell, _, _)) = grid.cell_at(x as i32, z as i32) {
+            let below = (cell.ceiling() - 32) as f32;
+            y = y.min(below.max(floor as f32 + 64.0));
+        }
         self.position = Vec3::new(x, y, z);
     }
 
@@ -269,7 +274,7 @@ fn screenshot(args: &Args, scene: &mut Scene, out: &std::path::Path) -> Result<(
         }
     }
     let mut renderer = Renderer::new(&device, format);
-    renderer.load(&device, &queue, scene);
+    renderer.load(&device, &queue, scene)?;
     eprintln!(
         "camera at {:?}, yaw {:.0}°, pitch {:.0}°",
         camera.position.to_array(),
@@ -330,6 +335,8 @@ fn screenshot(args: &Args, scene: &mut Scene, out: &std::path::Path) -> Result<(
 }
 
 struct Gpu {
+    /// Kept to make the surface anew when it is lost.
+    instance: wgpu::Instance,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -379,13 +386,17 @@ impl App {
         self.took_off = self.camera.position;
     }
 
+    /// Walking to flying, or back: landing where the camera is if there is room to stand, else where flying began,
+    /// else (a door has closed there since) flying on.
     fn toggle_walking(&mut self) {
+        let stands = |at: Vec3| walk::stands(&self.scene.grid, [at.x, at.z]);
         if self.walking {
             self.took_off = self.camera.position;
-        } else if !walk::stands(
-            &self.scene.grid,
-            [self.camera.position.x, self.camera.position.z],
-        ) {
+        } else if !stands(self.camera.position) {
+            if !stands(self.took_off) {
+                eprintln!("no room to stand here, nor where flying began: still flying");
+                return;
+            }
             self.camera.position = self.took_off;
         }
         self.walking = !self.walking;
@@ -394,22 +405,32 @@ impl App {
         }
     }
 
+    /// Goes `step` levels on (back when negative), past any that cannot be opened.
     fn switch(&mut self, step: isize) {
         let count = self.levels.len() as isize;
-        self.current = (self.current as isize + step).rem_euclid(count) as usize;
-        match load_scene(&mut self.game, &self.levels[self.current]) {
-            Ok(scene) => {
-                self.scene = scene;
-                self.reset();
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.renderer.load(&gpu.device, &gpu.queue, &self.scene);
-                }
+        let mut next = self.current as isize;
+        for _ in 0..count {
+            next = (next + step).rem_euclid(count);
+            match self.open_level(next as usize) {
+                Ok(()) => return,
+                Err(error) => eprintln!("{error:#}"),
             }
-            Err(error) => eprintln!("{error:#}"),
         }
+    }
+
+    /// Opens level `index`, keeping the one shown if it cannot be.
+    fn open_level(&mut self, index: usize) -> Result<()> {
+        let scene = load_scene(&mut self.game, &self.levels[index])?;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.renderer.load(&gpu.device, &gpu.queue, &scene)?;
+        }
+        self.scene = scene;
+        self.current = index;
+        self.reset();
         if let Some(gpu) = &self.gpu {
             gpu.window.set_title(&self.title());
         }
+        Ok(())
     }
 
     fn set_looking(&mut self, looking: bool) {
@@ -420,8 +441,9 @@ impl App {
         if !looking {
             let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
         }
-        gpu.window.set_cursor_visible(!looking);
         self.looking = looking && grabbed;
+        // Hidden only when grabbed: else the mouse would be lost and still not look around.
+        gpu.window.set_cursor_visible(!self.looking);
     }
 
     fn toggle_fullscreen(&self) {
@@ -459,8 +481,9 @@ impl App {
             .ok_or_else(|| anyhow!("the window cannot be drawn into"))?;
         surface.configure(&device, &config);
         let mut renderer = Renderer::new(&device, config.format);
-        renderer.load(&device, &queue, &self.scene);
+        renderer.load(&device, &queue, &self.scene)?;
         self.gpu = Some(Gpu {
+            instance,
             window,
             surface,
             device,
@@ -541,14 +564,23 @@ impl App {
 
     fn draw(&mut self) {
         let Some(gpu) = &mut self.gpu else { return };
-        let frame = match gpu.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+        // A suboptimal frame is still shown; the surface is configured anew once it has been (not while it is held).
+        let (frame, suboptimal) = match gpu.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
+            wgpu::CurrentSurfaceTexture::Outdated => {
                 gpu.surface.configure(&gpu.device, &gpu.config);
-                frame
+                return;
             }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                gpu.surface.configure(&gpu.device, &gpu.config);
+            // A lost surface cannot be configured again: it is made anew for the same window.
+            wgpu::CurrentSurfaceTexture::Lost => {
+                match gpu.instance.create_surface(gpu.window.clone()) {
+                    Ok(surface) => {
+                        surface.configure(&gpu.device, &gpu.config);
+                        gpu.surface = surface;
+                    }
+                    Err(error) => eprintln!("the window's surface was lost: {error}"),
+                }
                 return;
             }
             // Minimised, behind other windows, or slow: try at the next frame.
@@ -566,6 +598,9 @@ impl App {
         );
         gpu.window.pre_present_notify();
         gpu.queue.present(frame);
+        if suboptimal {
+            gpu.surface.configure(&gpu.device, &gpu.config);
+        }
     }
 
     fn pressed(&mut self, event_loop: &ActiveEventLoop, key: KeyCode) {
