@@ -13,6 +13,9 @@ use trilogy_viewer::app::{self, note};
 /// A CD image of the game is a few hundred megabytes: smaller or larger files of these kinds are something else.
 const IMAGE_SIZES: std::ops::RangeInclusive<u64> = 50_000_000..=900_000_000;
 const IMAGE_EXTENSIONS: [&str; 4] = ["iso", "dmg", "bin", "img"];
+/// A cue sheet, which names the image and where its data track starts in it, is short text: some are named `.dat`.
+const SHEET_SIZES: std::ops::RangeInclusive<u64> = 1..=64 * 1024;
+const SHEET_EXTENSIONS: [&str; 2] = ["cue", "dat"];
 /// Folders that hold no copy of a game and can be large: build output, packages.
 const SKIPPED: [&str; 4] = ["target", "node_modules", "proc", "sys"];
 /// How deep to look below each place, and how many entries to look at in each (a home folder can be very large).
@@ -91,7 +94,8 @@ fn saved_file() -> Option<PathBuf> {
 
 fn read_saved(file: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(file).ok()?;
-    let line = text.lines().next()?.trim();
+    // A name can end in a space: only the line break goes.
+    let line = text.lines().next()?;
     (!line.is_empty()).then(|| PathBuf::from(line))
 }
 
@@ -164,14 +168,16 @@ fn likely_folders(home: &Path, user_dirs: &str) -> Vec<PathBuf> {
 }
 
 /// What under a place looks like a copy of the game, before it is opened to be sure, found as it is looked for: a
-/// CD image of a likely size, or a folder holding the game's files (`GFX/FONT1GFX.BND`, not looked into further).
-/// Hidden and build folders are left out, and the ones given to skip; folders are looked through depth first in
-/// order of their names.
+/// CD image of a likely size, a cue sheet, or a folder holding the game's files (`GFX/FONT1GFX.BND`, in any case).
+/// In each folder its images come first, then the folder itself, then what is in its folders: these are looked through
+/// depth first in order of their names, and only when asked for more, so a game's folder that opens is not looked
+/// into. Hidden and build folders are left out, and the ones given to skip.
 struct Candidates {
     pending: Vec<(PathBuf, usize)>,
     ready: VecDeque<PathBuf>,
     skip: Vec<PathBuf>,
-    entries: usize,
+    /// How many more entries may be looked at.
+    left: usize,
 }
 
 impl Candidates {
@@ -180,29 +186,20 @@ impl Candidates {
             pending: vec![(place.to_owned(), 0)],
             ready: VecDeque::new(),
             skip,
-            entries: 0,
+            left: ENTRIES,
         }
     }
 
-    /// Looks through `folder`: it is the game's, or what it holds is looked at.
+    /// Looks through `folder`: what in it may be a copy is made ready, and its folders are left for later.
     fn look(&mut self, folder: PathBuf, depth: usize) {
         let Ok(listing) = fs::read_dir(&folder) else {
             return;
         };
-        let mut listing: Vec<_> = listing.flatten().collect();
-        self.entries += listing.len();
-        // Told by the folder's own listing: no lookup for a marker in every folder.
-        let holds_the_game = listing.iter().any(|entry| {
-            entry.file_name().eq_ignore_ascii_case("GFX")
-                && ["FONT1GFX.BND", "font1gfx.bnd"]
-                    .iter()
-                    .any(|marker| entry.path().join(marker).is_file())
-        });
-        if holds_the_game {
-            self.ready.push_back(folder);
-            return;
-        }
+        // Not more than is left to look at, even of a folder of millions.
+        let mut listing: Vec<_> = listing.flatten().take(self.left).collect();
+        self.left -= listing.len();
         listing.sort_by_key(|entry| entry.file_name());
+        let mut holds_the_game = false;
         let mut folders = Vec::new();
         for entry in listing {
             let name = entry.file_name();
@@ -215,13 +212,17 @@ impl Candidates {
             };
             let path = entry.path();
             if kind.is_dir() {
+                holds_the_game |= name.eq_ignore_ascii_case("GFX") && holds_the_marker(&path);
                 if depth < DEPTH && !SKIPPED.contains(&name.as_ref()) && !self.skip.contains(&path)
                 {
                     folders.push(path);
                 }
-            } else if kind.is_file() && looks_like_an_image(&name, &entry) {
+            } else if kind.is_file() && may_be_a_copy(&name, &entry) {
                 self.ready.push_back(path);
             }
+        }
+        if holds_the_game {
+            self.ready.push_back(folder);
         }
         // Depth first, in name order: the stack takes the last pushed first.
         self.pending
@@ -237,7 +238,7 @@ impl Iterator for Candidates {
             if let Some(found) = self.ready.pop_front() {
                 return Some(found);
             }
-            if self.entries > ENTRIES {
+            if self.left == 0 {
                 return None;
             }
             let (folder, depth) = self.pending.pop()?;
@@ -246,14 +247,29 @@ impl Iterator for Candidates {
     }
 }
 
-fn looks_like_an_image(name: &str, entry: &fs::DirEntry) -> bool {
+/// Whether a `GFX` folder holds the game's first font, named in any case (the game's files are found so).
+fn holds_the_marker(gfx: &Path) -> bool {
+    fs::read_dir(gfx).is_ok_and(|listing| {
+        listing
+            .flatten()
+            .any(|entry| entry.file_name().eq_ignore_ascii_case("FONT1GFX.BND"))
+    })
+}
+
+/// A CD image of a likely size, or what may be a cue sheet.
+fn may_be_a_copy(name: &str, entry: &fs::DirEntry) -> bool {
     let Some((_, extension)) = name.rsplit_once('.') else {
         return false;
     };
-    IMAGE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-        && entry
-            .metadata()
-            .is_ok_and(|m| IMAGE_SIZES.contains(&m.len()))
+    let extension = extension.to_ascii_lowercase();
+    let sizes = if IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+        IMAGE_SIZES
+    } else if SHEET_EXTENSIONS.contains(&extension.as_str()) {
+        SHEET_SIZES
+    } else {
+        return false;
+    };
+    entry.metadata().is_ok_and(|m| sizes.contains(&m.len()))
 }
 
 #[cfg(test)]
@@ -276,26 +292,55 @@ mod tests {
     }
 
     #[test]
-    fn finds_images_of_a_likely_size_and_game_folders() {
+    fn finds_images_of_a_likely_size_cue_sheets_and_game_folders() {
         let home = scratch("find");
         file(&home.join("Games/alien.ISO"), 132_000_000);
         file(&home.join("Downloads/small.iso"), 1_000);
         file(&home.join("Downloads/huge.img"), 4_000_000_000);
         file(&home.join("Downloads/video.mkv"), 300_000_000);
+        file(&home.join("Downloads/large.cue"), 1_000_000);
         file(&home.join(".hidden/hidden.iso"), 132_000_000);
         file(&home.join("code/target/built.bin"), 132_000_000);
-        file(&home.join("Copy/TRILOGY/GFX/FONT1GFX.BND"), 10);
-        // Inside a game's folder nothing more is looked for.
-        file(&home.join("Copy/TRILOGY/CD.ISO"), 132_000_000);
+        // The game's files, named in any case: an image beside them comes first, and what is in its folders after.
+        file(&home.join("Copy/Trilogy/Gfx/Font1Gfx.Bnd"), 10);
+        file(&home.join("Copy/Trilogy/CD.ISO"), 132_000_000);
+        file(&home.join("Copy/Trilogy/Backup/disc.cue"), 200);
         file(&home.join("a/b/c/d/e/f/g/too-deep.iso"), 132_000_000);
         let found: Vec<_> = Candidates::new(&home, Vec::new()).collect();
         assert_eq!(
             found,
-            [home.join("Copy/TRILOGY"), home.join("Games/alien.ISO")]
+            [
+                home.join("Copy/Trilogy/CD.ISO"),
+                home.join("Copy/Trilogy"),
+                home.join("Copy/Trilogy/Backup/disc.cue"),
+                home.join("Games/alien.ISO"),
+            ]
         );
         // A folder searched already is skipped.
         let found: Vec<_> = Candidates::new(&home, vec![home.join("Copy")]).collect();
         assert_eq!(found, [home.join("Games/alien.ISO")]);
+        // Looking is over once a game's folder opens: nothing in it is looked through.
+        let mut candidates = Candidates::new(&home, Vec::new());
+        assert_eq!(candidates.nth(1), Some(home.join("Copy/Trilogy")));
+        assert!(candidates.ready.is_empty());
+        assert!(
+            candidates
+                .pending
+                .contains(&(home.join("Copy/Trilogy/Backup"), 3))
+        );
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn looks_at_no_more_entries_than_allowed() {
+        let home = scratch("many");
+        for n in 0..5 {
+            file(&home.join(format!("many/{n}.iso")), 132_000_000);
+        }
+        let mut candidates = Candidates::new(&home, Vec::new());
+        candidates.left = 4;
+        // The folder `many` is one, so three images are left.
+        assert_eq!(candidates.count(), 3);
         fs::remove_dir_all(&home).unwrap();
     }
 
@@ -336,6 +381,9 @@ mod tests {
             read_saved(&file),
             Some(PathBuf::from("/games/alien trilogy.iso"))
         );
+        // A name can end in a space.
+        save(&file, Path::new("/games/Copy ")).unwrap();
+        assert_eq!(read_saved(&file), Some(PathBuf::from("/games/Copy ")));
         fs::write(&file, "\n").unwrap();
         assert_eq!(read_saved(&file), None);
         fs::remove_dir_all(&folder).unwrap();
