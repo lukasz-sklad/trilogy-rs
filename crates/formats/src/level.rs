@@ -546,6 +546,25 @@ impl MapObject {
     }
 }
 
+/// Something to pick up (8 bytes): a weapon, ammunition, a battery, a medikit... Those with [`Pickup::needs`] 0 lie
+/// in the level from its start; the others come out once the commands that name them (or a crate broken open, or an
+/// enemy killed) have counted that many.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pickup {
+    /// The cell it lies in the middle of, (x, z).
+    pub cell: (u8, u8),
+    /// What it is (byte 2): 0 to 4 the weapons, then ammunition and the rest ([`Pickup::kind`] numbers them).
+    pub kind: u8,
+    /// How much of it: rounds, fuel, health or armour (byte 3).
+    pub amount: u8,
+    /// A second amount: the spare clips that come with a weapon or with its ammunition (byte 4).
+    pub reserve: u8,
+    /// How many counts bring it out (byte 6); 0: it is there from the start.
+    pub needs: u8,
+    /// All its bytes, those not known too.
+    pub bytes: [u8; 8],
+}
+
 /// Who runs an action ([`Action::by`]): the player, walking into a cell that names it or using a switch.
 pub const BY_PLAYER: u8 = 1;
 /// A shot flying into a cell that names it.
@@ -602,6 +621,7 @@ impl Command {
 
 /// Where the tables after the grid that are read are, as byte ranges of [`Map::tables`].
 struct Layout {
+    pickups: Range<usize>,
     objects: Range<usize>,
     doors: Range<usize>,
     lifts: Range<usize>,
@@ -623,8 +643,8 @@ impl Map<'_> {
         }
     }
 
-    /// The tables after the grid follow one another, in this order: three not read yet (8, 20 and 8 bytes a
-    /// record: the enemies' paths, the enemies and the pickups), the objects (16), the doors (8), the lifts (16), the
+    /// The tables after the grid follow one another, in this order: two not read yet (8 and 20 bytes a record: the
+    /// enemies' paths and the enemies), the pickups (8), the objects (16), the doors (8), the lifts (16), the
     /// actions (4), the commands (4), the lights (28), the animation slots (4) and the animation steps (4). The header
     /// counts the records of each.
     fn layout(&self) -> Layout {
@@ -652,6 +672,7 @@ impl Map<'_> {
             })
             .collect();
         Layout {
+            pickups: ranges[2].clone(),
             objects: ranges[3].clone(),
             doors: ranges[4].clone(),
             lifts: ranges[5].clone(),
@@ -674,6 +695,24 @@ impl Map<'_> {
                 self.tables.len()
             ))
         })
+    }
+
+    /// The pickups table.
+    pub fn pickups(&self) -> Result<Vec<Pickup>> {
+        let records = self.table("pickups", self.layout().pickups, 8)?;
+        Ok(records
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|r| Pickup {
+                cell: (r[0], r[1]),
+                kind: r[2],
+                amount: r[3],
+                reserve: r[4],
+                needs: r[6],
+                bytes: *r,
+            })
+            .collect())
     }
 
     /// The objects table.
@@ -985,6 +1024,7 @@ pub mod build {
     /// The tables that are read, as their records' bytes.
     #[derive(Debug, Default)]
     pub struct Tables<'a> {
+        pub pickups: &'a [[u8; 8]],
         pub objects: &'a [[u8; 16]],
         pub doors: &'a [[u8; 8]],
         pub lifts: &'a [[u8; 16]],
@@ -1000,6 +1040,7 @@ pub mod build {
         let wide = |map: &mut Vec<u8>, at: usize, count: usize| {
             map[at..at + 2].copy_from_slice(&(count as u16).to_le_bytes());
         };
+        wide(map, 16, tables.pickups.len());
         wide(map, 18, tables.objects.len());
         wide(map, 20, tables.doors.len());
         wide(map, 22, tables.lifts.len());
@@ -1008,6 +1049,7 @@ pub mod build {
         map[13] = tables.lights.len() as u8;
         wide(map, 26, tables.slots.len());
         wide(map, 30, tables.steps.len());
+        map.extend(tables.pickups.iter().flatten());
         map.extend(tables.objects.iter().flatten());
         map.extend(tables.doors.iter().flatten());
         map.extend(tables.lifts.iter().flatten());
@@ -1080,7 +1122,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_the_objects_actions_and_commands_between_the_other_tables() {
+    fn reads_the_pickups_objects_actions_and_commands_between_the_other_tables() {
         let mut data = build::map(&[], &[], 2, 1);
         let mut switch = [0u8; 16];
         switch[..3].copy_from_slice(&[1, 0, 24]);
@@ -1090,6 +1132,7 @@ mod tests {
         build::all(
             &mut data,
             &build::Tables {
+                pickups: &[[1, 0, 7, 1, 1, 0, 0, 0], [0, 0, 20, 25, 1, 0, 2, 15]],
                 objects: &[switch, crate_],
                 doors: &[[1, 0, 0, 0, 2, 0, 2, 0]],
                 actions: &[[0, 255, 255, 0], [1, 0, 1, 0]],
@@ -1111,6 +1154,20 @@ mod tests {
         );
         assert!(objects[0].switch() && !objects[0].takes_a_battery());
         assert!(!objects[1].switch());
+        let pickups = map.pickups().unwrap();
+        assert_eq!(
+            (pickups[0].cell, pickups[0].kind, pickups[0].needs),
+            ((1, 0), 7, 0)
+        );
+        assert_eq!(
+            (
+                pickups[1].kind,
+                pickups[1].amount,
+                pickups[1].reserve,
+                pickups[1].needs
+            ),
+            (20, 25, 1, 2)
+        );
         assert_eq!(map.doors().unwrap()[0].lock, 2);
         assert_eq!(
             map.actions().unwrap(),

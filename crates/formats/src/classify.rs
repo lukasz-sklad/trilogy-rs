@@ -95,12 +95,13 @@ pub fn check(kind: Kind, data: &[u8]) -> Result<String> {
                 .filter(|f| f.corners(map.vertices.len()).is_none())
                 .count();
             format!(
-                "{}×{} cells, {} vertices, {} faces ({damaged} damaged), {} objects, {} doors, {} lifts, \
-                 {} actions, {} commands, {} other chunks",
+                "{}×{} cells, {} vertices, {} faces ({damaged} damaged), {} pickups, {} objects, {} doors, \
+                 {} lifts, {} actions, {} commands, {} other chunks",
                 map.grid.width,
                 map.grid.depth,
                 map.vertices.len(),
                 map.faces.len(),
+                map.pickups()?.len(),
                 map.objects()?.len(),
                 map.doors()?.len(),
                 map.lifts()?.len(),

@@ -94,9 +94,18 @@ przełącznika czy drzwi. Przełączniki na ścianach (modele z `GFX/OBJ3D.BND`,
 trzeciej sekcji obce z `PNL1GFX?`) czekają z migającym czerwonym światłem, a po wciśnięciu świecą. Drzwi z zamkiem
 otwierają się dopiero wtedy, gdy przełączniki dadzą im tyle wciśnięć, ile potrzebują; drzwi bez zamka otwierają się
 od razu. Windy jadą, gdy przełącznik je wyśle, światła i tekstury animowane czekające na przełącznik ruszają po jego
-wciśnięciu. Przełączniki na baterie działają na razie bez baterii (przedmioty przyjdą w następnym kroku), a wyjście
-z poziomu jeszcze nie prowadzi dalej. Komunikaty (np. że drzwi są zamknięte) trafiają na razie, po angielsku, do
-terminala albo konsoli przeglądarki: na ekran przyjdą z HUD-em.
+wciśnięciu. Wyjście z poziomu jeszcze nie prowadzi dalej.
+
+Przedmioty (modele z `GFX/PICKMOD.BND`, tekstury z `GFX/PICKGFX.BND`) leżą na środku swoich komórek i powoli się
+obracają: broń, amunicja, baterie, apteczki, pancerze i reszta. Podnosi się je, przechodząc obok, ale tylko te, które
+się przydadzą: amunicji ponad zapas, apteczki przy pełnym zdrowiu czy słabszego pancerza gra nie zabiera. Część
+przedmiotów pojawia się dopiero, gdy akcje poziomu je wywołają. Te ze skrzyń i od pokonanych wrogów przyjdą razem ze
+strzelaniem. Przełączniki na baterie zużywają jedną baterię; gdy ich akcja się nie uda (np. winda jest w drodze),
+bateria wraca. Gracz zaczyna jak w nowej grze: pełne zdrowie i pistolet z zapasowymi magazynkami. Każdy poziom zaczyna
+się od nowa.
+
+Komunikaty (np. że drzwi są zamknięte albo co się podniosło) trafiają na razie, po angielsku, do terminala albo
+konsoli przeglądarki: na ekran przyjdą z HUD-em.
 
 Ściany mają światła z tablicy poziomu: kolor, w jakim gra cieniuje teksturę (128 zostawia ją bez zmian, 255 prawie
 podwaja), w trybie 4 osobny dla każdego narożnika. Część świateł miga: na przemian w zapisanych odstępach, losowo
@@ -107,8 +116,8 @@ wciśnie.
 Tytuł okna podaje numer poziomu, tryb i komórkę, w której się stoi (przydaje się do zgłaszania miejsc).
 
 Bez okna, do porównywania i testów: `--screenshot plik.png [--at x,y,z] [--look yaw,pitch] [--walk sekundy]
-[--size 1280x720]` (`--walk` idzie naprzód, używa po drodze przełączników i drzwi; w tym czasie biegną też
-światła, animacje i windy). Z `--choose` zrzut pokazuje menu wyboru kopii zamiast poziomu.
+[--size 1280x720]` (`--walk` idzie naprzód, używa po drodze przełączników i drzwi i podnosi przedmioty; w tym
+czasie biegną też światła, animacje i windy). Z `--choose` zrzut pokazuje menu wyboru kopii zamiast poziomu.
 
 ## AppImage (Linux, SteamOS)
 

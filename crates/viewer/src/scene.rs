@@ -11,10 +11,12 @@ use trilogy_formats::level::{self, Face, Grid, Map, Model};
 
 use crate::animation::Animations;
 use crate::doors::Door;
+use crate::inventory::{Inventory, kind};
 use crate::lifts::Lift;
 use crate::lighting::Lights;
 use crate::logic::{Logic, Said, World};
 use crate::panels::{self, Panel, Panels};
+use crate::pickups::{Item, Pickups};
 use trilogy_formats::psxt::{self, Depth, PAGE_SIZE, TextureFile};
 
 /// Eye height above the floor, in world units (a cell is 512).
@@ -50,6 +52,9 @@ pub struct Scene {
     pub lifts: Vec<Lift>,
     /// The switches on walls, their looks among `vertices`.
     pub panels: Panels,
+    /// The things to pick up, their models among `vertices`, and what the player carries.
+    pub pickups: Pickups,
+    pub inventory: Inventory,
     /// What the level's actions do.
     pub logic: Logic,
     pub lights: Lights,
@@ -78,13 +83,14 @@ struct AnimatedFace {
     positions: Vec<[f32; 3]>,
 }
 
-/// What changed as the scene ran on: the lights, the vertices of faces that show a new frame, and those of
-/// switches that changed their look.
+/// What changed as the scene ran on: the lights, the vertices of faces that show a new frame, those of switches
+/// that changed their look and those of the pickups.
 #[derive(Debug, Default)]
 pub struct Changes {
     pub lights: bool,
     pub vertices: Option<Range<usize>>,
     pub panels: Vec<Range<usize>>,
+    pub pickups: Option<Range<usize>>,
 }
 
 impl Scene {
@@ -142,6 +148,15 @@ impl Scene {
         logic.use_ahead(at, feet, ahead, &mut world)
     }
 
+    /// The player, their feet at `feet`, picks up what lies near them and they want. Returns what they are told.
+    pub fn pick_up(&mut self, feet: [f32; 3]) -> Vec<Said> {
+        self.pickups
+            .pick_up(feet, &self.grid, &mut self.inventory, &mut self.vertices)
+            .into_iter()
+            .map(Said::PickedUp)
+            .collect()
+    }
+
     fn world(&mut self) -> (&mut Logic, World<'_>) {
         let Scene {
             logic,
@@ -151,6 +166,8 @@ impl Scene {
             lights,
             animations,
             panels,
+            pickups,
+            inventory,
             ..
         } = self;
         (
@@ -162,20 +179,24 @@ impl Scene {
                 lights,
                 animations,
                 panels,
+                pickups,
+                inventory,
             },
         )
     }
 
-    /// Runs the lights, animated textures and switches on by `seconds`.
+    /// Runs the lights, animated textures, switches and pickups on by `seconds`.
     pub fn update(&mut self, seconds: f32) -> Changes {
         let lights = self.lights.update(seconds);
         let panels = self.panels.update(seconds, &mut self.vertices);
+        let pickups = self.pickups.update(seconds, &self.grid, &mut self.vertices);
         let slots = self.animations.update(seconds);
         if slots.is_empty() {
             return Changes {
                 lights,
                 vertices: None,
                 panels,
+                pickups,
             };
         }
         let mut moved = vec![false; slots.iter().max().map_or(0, |&s| s + 1)];
@@ -210,6 +231,7 @@ impl Scene {
             lights,
             vertices: any.then(|| self.animated_vertices.clone()),
             panels,
+            pickups,
         }
     }
 }
@@ -372,12 +394,36 @@ const HIDDEN: Placed = Placed {
 const MODEL_RAISED: f32 = 16.0;
 
 /// The models of a level's doors and lifts, by number ([`level::Door::model`], [`level::Lift::model`]), and those
-/// of the switches on its walls with their textures.
+/// of the switches on its walls and of the pickups, with their textures.
 #[derive(Debug, Default)]
 pub struct Models {
     pub doors: HashMap<u8, Model>,
     pub lifts: HashMap<u8, Model>,
     pub switches: Option<Switches>,
+    pub pickups: Option<PickupModels>,
+}
+
+/// The pickups' models (`GFX/PICKMOD.BND`, by kind) and textures (`GFX/PICKGFX.BND`).
+#[derive(Debug)]
+pub struct PickupModels {
+    pub models: HashMap<u8, Model>,
+    pub textures: TextureFile,
+}
+
+/// How large each kind of pickup is drawn, of its model's size; kinds past these, as most. These are the game's own
+/// sizes, from the table its program keeps for them (`TRILOGY.EXE` of the PC version, at 0xBB268: fixed-point scales,
+/// 4096 for 1): numbers of how the game behaves, as the limits and distances elsewhere here are. The program is not
+/// on the disc, so they cannot be read from the player's copy as the models are.
+const PICKUP_SCALES: [f32; 26] = [
+    1.0, 1.0, 1.0, 1.0, 1.25, 0.25, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75,
+    1.75, 0.75, 2.75, 2.75, 2.5, 2.0, 1.75, 1.75, 1.75, 1.75,
+];
+const PICKUP_SCALE: f32 = 1.75;
+
+/// How far above the floor a pickup turns: a medikit higher (the game's own heights, from the table after the
+/// scales).
+fn pickup_above(kind: u8) -> f32 {
+    if kind == kind::MEDIKIT { 96.0 } else { 64.0 }
 }
 
 /// The switches' models (`GFX/OBJ3D.BND`, by number) and textures (`LANGUAGE/PNL0GFX?.BND`, or `PNL1` for the
@@ -444,9 +490,14 @@ fn table<T: Default>(
 /// lifts (a door without one still closes its cells, a lift without one still carries them) and its textures.
 pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
     let mut files = vec![textures];
+    // The switches' textures and the pickups', when there are, after the level's.
+    let switch_file = files.len();
     files.extend(models.switches.as_ref().map(|switches| &switches.textures));
+    let pickup_file = files.len();
+    files.extend(models.pickups.as_ref().map(|pickups| &pickups.textures));
     let mut placed = Textures::new(files);
     let mut problems = Vec::new();
+    let pickups = table(&mut problems, "pickups", map.pickups());
     let objects = table(&mut problems, "objects", map.objects());
     let actions = table(&mut problems, "actions", map.actions());
     let commands = table(&mut problems, "commands", map.commands());
@@ -623,7 +674,13 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
                 .as_ref()
                 .zip(first)
                 .and_then(|(switches, first)| switches.models.get(&(first + look as u8)));
-            add_model(&mut scene, &mut see_through, &mut placed, (model, 1), point)
+            add_model(
+                &mut scene,
+                &mut see_through,
+                &mut placed,
+                (model, switch_file),
+                point,
+            )
         });
         // A pod is used from any side.
         let front = (record.kind != 32).then(|| [turn.sin(), -turn.cos()]);
@@ -637,7 +694,70 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
         ));
     }
     scene.panels = Panels::new(switches, &mut scene.vertices);
-    scene.logic = Logic::new(actions, commands);
+    // Each pickup's model about its middle, scaled; the pickups place them.
+    let first_pickup = scene.vertices.len();
+    let items = pickups
+        .iter()
+        .map(|record| {
+            let (x, z) = (u16::from(record.cell.0), u16::from(record.cell.1));
+            scene.grid.cell(x, z)?;
+            let (x, _, z) = scene.grid.cell_centre(x, z);
+            // The game lays this one out as another.
+            let kind = if record.kind == kind::PATCH_TOO {
+                kind::PATCH
+            } else {
+                record.kind
+            };
+            let scale = PICKUP_SCALES
+                .get(usize::from(kind))
+                .copied()
+                .unwrap_or(PICKUP_SCALE);
+            let point = |v: level::Vertex| {
+                [
+                    f32::from(v.x) * scale,
+                    f32::from(v.y) * scale,
+                    f32::from(v.z) * scale,
+                ]
+            };
+            let model = models
+                .pickups
+                .as_ref()
+                .and_then(|pickups| pickups.models.get(&kind));
+            let range = add_model(
+                &mut scene,
+                &mut see_through,
+                &mut placed,
+                (model, pickup_file),
+                point,
+            );
+            let shape = scene.vertices[range.clone()]
+                .iter()
+                .map(|v| v.position)
+                .collect();
+            Some(Item::new(
+                (kind, record.amount, record.reserve),
+                record.needs,
+                [x as f32, z as f32],
+                pickup_above(kind),
+                range,
+                shape,
+            ))
+        })
+        .collect();
+    scene.pickups = Pickups::new(
+        items,
+        first_pickup..scene.vertices.len(),
+        &scene.grid,
+        &mut scene.vertices,
+    );
+    // Only one the level has room for counts: a battery off the grid cannot be picked up.
+    let batteries = scene
+        .pickups
+        .items
+        .iter()
+        .flatten()
+        .any(|item| item.kind == kind::BATTERY);
+    scene.logic = Logic::new(actions, commands, batteries);
     let opaque = scene.indices.len() as u32;
     scene.indices.extend(see_through);
     scene.opaque = 0..opaque;
@@ -907,6 +1027,58 @@ mod tests {
         // The second starts open: its cells (along x from -1, the first outside the grid) let the player through.
         assert_eq!(scene.doors[1].vertices, 4..4);
         assert!(!scene.grid.cell(0, 0).unwrap().solid());
+    }
+
+    #[test]
+    fn places_pickups_in_the_middle_of_their_cells_and_hides_those_not_out() {
+        let mut data = build::map(&[[0, 0, 0]], &[], 4, 4);
+        // A battery in cell (1, 2); a patch of the other kind that needs a count, in (2, 2); one off the grid.
+        build::all(
+            &mut data,
+            &build::Tables {
+                pickups: &[
+                    [1, 2, 7, 1, 1, 0, 0, 0],
+                    [2, 2, 24, 10, 1, 0, 1, 0],
+                    [9, 9, 7, 1, 1, 0, 0, 0],
+                ],
+                ..build::Tables::default()
+            },
+        );
+        let map = level::parse_map(&data).unwrap();
+        let model = level::parse_model(&build::model(
+            &[[-10, 0, 0], [10, 0, 0], [10, 20, 0], [-10, 20, 0]],
+            &[([0, 1, 2, 3], 0, 0)],
+        ))
+        .unwrap();
+        let models = Models {
+            pickups: Some(PickupModels {
+                models: HashMap::from([(kind::BATTERY, model.clone()), (kind::PATCH, model)]),
+                textures: texture_file(),
+            }),
+            ..Models::default()
+        };
+        let scene = build(&map, &models, &texture_file());
+        let items = &scene.pickups.items;
+        assert_eq!(items.len(), 3);
+        assert!(items[2].is_none());
+        let battery = items[0].as_ref().unwrap();
+        let patch = items[1].as_ref().unwrap();
+        assert_eq!(
+            (battery.vertices.clone(), patch.vertices.clone()),
+            (0..4, 4..8)
+        );
+        assert!(battery.lying() && !patch.lying());
+        assert_eq!(patch.kind, kind::PATCH);
+        // The battery 1.75 times its model's size, 64 above the floor; the patch not out, at its middle.
+        let (x, floor, z) = scene.grid.cell_centre(1, 2);
+        let (x, floor, z) = (x as f32, floor as f32, z as f32);
+        assert_eq!(scene.vertices[0].position, [x - 17.5, floor + 64.0, z]);
+        assert_eq!(scene.vertices[2].position, [x + 17.5, floor + 99.0, z]);
+        let (x, _, z) = scene.grid.cell_centre(2, 2);
+        for vertex in &scene.vertices[4..8] {
+            assert_eq!(vertex.position, [x as f32, floor + 64.0, z as f32]);
+        }
+        assert_eq!(scene.opaque, 0..12);
     }
 
     #[test]

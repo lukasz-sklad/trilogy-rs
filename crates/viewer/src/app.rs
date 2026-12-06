@@ -138,9 +138,12 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
         lifts: read_models(path, "lift", lifts.iter().map(|l| l.model), |n| {
             file.lift_model(n)
         }),
-        // Without them, switches are not drawn; they still work.
+        // Without them, switches and pickups are not drawn; they still work.
         switches: read_switches(game, code.starts_with('3'))
             .inspect_err(|error| note(&format!("switches not drawn: {error:#}")))
+            .ok(),
+        pickups: read_pickups(game)
+            .inspect_err(|error| note(&format!("pickups not drawn: {error:#}")))
             .ok(),
     };
     let scene = scene::build(&map, &models, &pages);
@@ -148,7 +151,8 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
         note(&format!("{path}: {problem}"));
     }
     note(&format!(
-        "{path}: {}×{} cells, {} triangles ({} see-through), {} faces left out, {} doors, {} lifts, {} texture layers",
+        "{path}: {}×{} cells, {} triangles ({} see-through), {} faces left out, {} doors, {} lifts, {} pickups, \
+         {} texture layers",
         map.grid.width,
         map.grid.depth,
         scene.indices.len() / 3,
@@ -156,24 +160,39 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
         scene.skipped,
         scene.doors.len(),
         scene.lifts.len(),
+        scene.pickups.items.iter().flatten().count(),
         scene.layers.len()
     ));
     Ok(scene)
 }
 
-/// The models of the switches on walls (`GFX/OBJ3D.BND`) and their textures (`LANGUAGE/PNL0GFX?.BND`, `PNL1` for
-/// the `alien` ones of the third section), in the system's language where the game has it.
-fn read_switches(game: &mut GameData, alien: bool) -> Result<scene::Switches> {
-    let data = game.read("GFX/OBJ3D.BND")?;
-    let models = bank::parse(&data)
-        .context("reading GFX/OBJ3D.BND")?
+/// The models of a bundle of them, by the number in each one's name (`M000`...).
+fn read_bundle_models(game: &mut GameData, path: &str) -> Result<HashMap<u8, level::Model>> {
+    let data = game.read(path)?;
+    Ok(bank::parse(&data)
+        .with_context(|| format!("reading {path}"))?
         .entries
         .iter()
         .filter_map(|entry| {
             let number = std::str::from_utf8(entry.id.get(1..)?).ok()?.parse().ok()?;
             Some((number, level::parse_model(entry.data).ok()?))
         })
-        .collect();
+        .collect())
+}
+
+/// The pickups' models (`GFX/PICKMOD.BND`, by kind) and their textures (`GFX/PICKGFX.BND`).
+fn read_pickups(game: &mut GameData) -> Result<scene::PickupModels> {
+    let models = read_bundle_models(game, "GFX/PICKMOD.BND")?;
+    let textures = "GFX/PICKGFX.BND";
+    let textures =
+        psxt::parse(&game.read(textures)?).with_context(|| format!("reading {textures}"))?;
+    Ok(scene::PickupModels { models, textures })
+}
+
+/// The models of the switches on walls (`GFX/OBJ3D.BND`) and their textures (`LANGUAGE/PNL0GFX?.BND`, `PNL1` for
+/// the `alien` ones of the third section), in the system's language where the game has it.
+fn read_switches(game: &mut GameData, alien: bool) -> Result<scene::Switches> {
+    let models = read_bundle_models(game, "GFX/OBJ3D.BND")?;
     let set = if alien { '1' } else { '0' };
     let files = game.files();
     let textures = [language_letter(), 'E']
@@ -251,6 +270,11 @@ impl Camera {
             yaw: scene.start_yaw,
             pitch: 0.0,
         })
+    }
+
+    /// Where the player's feet are, under the camera.
+    pub fn feet(&self) -> [f32; 3] {
+        (self.position - Vec3::Y * scene::EYE_HEIGHT).to_array()
     }
 
     /// Where the camera looks, level with the floor.
@@ -446,6 +470,13 @@ impl Viewer {
         }
     }
 
+    /// Picks up what lies near the player and they want, telling them what.
+    fn pick_up(&mut self) {
+        for said in self.scene.pick_up(self.camera.feet()) {
+            note(&said.to_string());
+        }
+    }
+
     /// Runs the action of the cell the player is in, telling them what came of it once while they stay.
     fn walk_into(&mut self) {
         let at = [self.camera.position.x, self.camera.position.z];
@@ -602,13 +633,14 @@ impl Viewer {
                 gpu.renderer
                     .write_vertices(&gpu.queue, range.start, &self.scene.vertices[range]);
             }
-            for range in changes.panels {
+            for range in changes.panels.into_iter().chain(changes.pickups) {
                 gpu.renderer
                     .write_vertices(&gpu.queue, range.start, &self.scene.vertices[range]);
             }
         }
         if self.walking {
             self.walk_into();
+            self.pick_up();
         }
         self.camera
             .move_doors_and_lifts(&mut self.scene, seconds, |first, vertices| {
