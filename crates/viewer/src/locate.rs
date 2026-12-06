@@ -212,7 +212,8 @@ impl Candidates {
             };
             let path = entry.path();
             if kind.is_dir() {
-                holds_the_game |= name.eq_ignore_ascii_case("GFX") && holds_the_marker(&path);
+                holds_the_game |=
+                    name.eq_ignore_ascii_case("GFX") && holds_the_marker(&path, &mut self.left);
                 if depth < DEPTH && !SKIPPED.contains(&name.as_ref()) && !self.skip.contains(&path)
                 {
                     folders.push(path);
@@ -247,13 +248,22 @@ impl Iterator for Candidates {
     }
 }
 
-/// Whether a `GFX` folder holds the game's first font, named in any case (the game's files are found so).
-fn holds_the_marker(gfx: &Path) -> bool {
-    fs::read_dir(gfx).is_ok_and(|listing| {
-        listing
-            .flatten()
-            .any(|entry| entry.file_name().eq_ignore_ascii_case("FONT1GFX.BND"))
-    })
+/// Whether a `GFX` folder holds the game's first font, named in any case (the game's files are found so). What it
+/// looks at counts against the entries `left` to look at.
+fn holds_the_marker(gfx: &Path, left: &mut usize) -> bool {
+    let Ok(listing) = fs::read_dir(gfx) else {
+        return false;
+    };
+    for entry in listing.flatten() {
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        if entry.file_name().eq_ignore_ascii_case("FONT1GFX.BND") {
+            return true;
+        }
+    }
+    false
 }
 
 /// A CD image of a likely size, or what may be a cue sheet.
@@ -341,6 +351,19 @@ mod tests {
         candidates.left = 4;
         // The folder `many` is one, so three images are left.
         assert_eq!(candidates.count(), 3);
+        // Looking for the game's marker counts too.
+        for n in 0..5 {
+            file(&home.join(format!("GFX/{n}.BND")), 10);
+        }
+        let mut left = 3;
+        assert!(!holds_the_marker(&home.join("GFX"), &mut left));
+        assert_eq!(left, 0);
+        file(&home.join("Gfx2/font1gfx.bnd"), 10);
+        let mut left = 10;
+        assert!(holds_the_marker(&home.join("Gfx2"), &mut left));
+        assert_eq!(left, 9);
+        let mut left = 0;
+        assert!(!holds_the_marker(&home.join("Gfx2"), &mut left));
         fs::remove_dir_all(&home).unwrap();
     }
 
