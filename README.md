@@ -96,15 +96,25 @@ przełącznika czy drzwi. Przełączniki na ścianach (modele z `GFX/OBJ3D.BND`,
 trzeciej sekcji obce z `PNL1GFX?`) czekają z migającym czerwonym światłem, a po wciśnięciu świecą. Drzwi z zamkiem
 otwierają się dopiero wtedy, gdy przełączniki dadzą im tyle wciśnięć, ile potrzebują; drzwi bez zamka otwierają się
 od razu. Windy jadą, gdy przełącznik je wyśle, światła i tekstury animowane czekające na przełącznik ruszają po jego
-wciśnięciu. Wyjście z poziomu jeszcze nie prowadzi dalej.
+wciśnięciu.
+
+Wyjście z poziomu kończy misję. Misje idą w kolejności odpraw z płyty (`LANGUAGE/MISSION?.TXT`), a gra ocenia, ile
+zrobiono z tego, czego misja wymaga: włączonych paneli, otwartych zamków, uruchomionych wind, zebranych
+identyfikatorów, zabitych wrogów, zniszczonych skrzyń. Kto zrobi dość (w pierwszych misjach 16%, potem 26%, na
+końcu 46%), idzie do następnej; kto za mało, zaczyna misję od nowa, z tym, co miał na jej początku. Z 85% gra
+wpuszcza do misji dodatkowej na czas (30 do 60 sekund), która kończy się wyjściem albo z upływem czasu. Na następny
+poziom przechodzą zdrowie, pancerz, broń, amunicja, granaty i ładunki; baterie, lampy, gogle, identyfikatory i mapa
+zostają na poprzednim. Dopóki nie ma strzelania, cele, które go wymagają (wrogowie, skrzynie, beczki, zapory,
+identyfikatory, które wypadają tylko ze skrzyń i z wrogów), liczą się jako wykonane. Poziomy spoza kampanii (np.
+`9xx`) nigdzie nie prowadzą.
 
 Przedmioty (modele z `GFX/PICKMOD.BND`, tekstury z `GFX/PICKGFX.BND`) leżą na środku swoich komórek i powoli się
 obracają: broń, amunicja, baterie, apteczki, pancerze i reszta. Podnosi się je, przechodząc obok, ale tylko te, które
 się przydadzą: amunicji ponad zapas, apteczki przy pełnym zdrowiu czy słabszego pancerza gra nie zabiera. Część
 przedmiotów pojawia się dopiero, gdy akcje poziomu je wywołają. Te ze skrzyń i od pokonanych wrogów przyjdą razem ze
 strzelaniem. Przełączniki na baterie zużywają jedną baterię; gdy ich akcja się nie uda (np. winda jest w drodze),
-bateria wraca. Gracz zaczyna jak w nowej grze: pełne zdrowie i pistolet z zapasowymi magazynkami. Każdy poziom zaczyna
-się od nowa.
+bateria wraca. Poziom wybrany z listy (N i P, `--level`) gracz zaczyna jak w nowej grze: pełne zdrowie i
+pistolet z zapasowymi magazynkami.
 
 Nad poziomem są panele gry (z `LANGUAGE/PNL0GFX?.BND`, w trzeciej sekcji `PNL1`): u góry po prawej zdrowie, pod
 nim ładunki (z karabinem pulsacyjnym w ręku: granaty) i pancerz, na dole po lewej amunicja broni w ręku (z

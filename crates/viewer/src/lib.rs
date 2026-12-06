@@ -5,6 +5,7 @@ mod animation;
 pub mod app;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bundle;
+pub mod campaign;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod choose;
 mod clock;

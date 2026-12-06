@@ -10,6 +10,7 @@ use glam::Vec3;
 use trilogy_formats::level::{self, Face, Grid, Map, Model};
 
 use crate::animation::Animations;
+use crate::campaign;
 use crate::doors::Door;
 use crate::inventory::{Inventory, kind};
 use crate::lifts::Lift;
@@ -56,6 +57,10 @@ pub struct Scene {
     /// The things to pick up, their models among `vertices`, and what the player carries.
     pub pickups: Pickups,
     pub inventory: Inventory,
+    /// How many there are of each kind of thing only shooting does for a mission ([`campaign::objectives`]): the
+    /// enemies and the vents (kinds 1 to 19, the enemies' table) and the objects to destroy (kinds 20, 21, 23, 25
+    /// and 28 to 31, among the map objects).
+    pub to_shoot: HashMap<u8, usize>,
     /// What the level's actions do.
     pub logic: Logic,
     pub lights: Lights,
@@ -147,6 +152,44 @@ impl Scene {
     pub fn use_ahead(&mut self, at: [f32; 2], feet: f32, ahead: [f32; 2]) -> Vec<Said> {
         let (logic, mut world) = self.world();
         logic.use_ahead(at, feet, ahead, &mut world)
+    }
+
+    /// How much of what a mission asks (`kinds`, [`campaign::objectives`]) the player has done here, in percent.
+    /// Until there is shooting, what only it does counts as done: enemies killed, vents shut, objects destroyed, and
+    /// identity tags that only crates and enemies drop picked up.
+    pub fn objectives(&self, kinds: &[u8]) -> u8 {
+        let (mut done, mut total) = (0, 0);
+        for &kind in kinds {
+            let (d, t) = match kind {
+                kind if campaign::SWITCHES.contains(&kind) => {
+                    let panels = self.panels.panels.iter().filter(|p| p.kind == kind);
+                    let counted = panels.clone().filter(|p| p.counted).count();
+                    (counted, panels.count())
+                }
+                campaign::DOORS => (
+                    self.doors.iter().filter(|door| door.counted()).count(),
+                    self.doors.len(),
+                ),
+                campaign::LIFTS => (
+                    self.lifts.iter().filter(|lift| lift.used).count(),
+                    self.lifts.len(),
+                ),
+                // Until there is shooting, those only it brings out count as picked up.
+                campaign::TAGS => {
+                    let tags = self.pickups.items.iter().flatten();
+                    let tags = tags.filter(|item| item.kind == kind::TAG);
+                    let shot_only = tags.clone().filter(|item| item.shot_only).count();
+                    (usize::from(self.inventory.tags) + shot_only, tags.count())
+                }
+                kind => {
+                    let all = self.to_shoot.get(&kind).copied().unwrap_or(0);
+                    (all, all)
+                }
+            };
+            done += d;
+            total += t;
+        }
+        campaign::percent(done, total)
     }
 
     /// The player, their feet at `feet`, picks up what lies near them and they want. Returns what they are told.
@@ -498,6 +541,7 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
     files.extend(models.pickups.as_ref().map(|pickups| &pickups.textures));
     let mut placed = Textures::new(files);
     let mut problems = Vec::new();
+    let enemies = table(&mut problems, "enemies", map.enemies());
     let pickups = table(&mut problems, "pickups", map.pickups());
     let objects = table(&mut problems, "objects", map.objects());
     let actions = table(&mut problems, "actions", map.actions());
@@ -695,6 +739,15 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
         ));
     }
     scene.panels = Panels::new(switches, &mut scene.vertices);
+    // What only shooting does for a mission: as the game counts it, the enemies and vents of each kind, and the
+    // objects that are not switches.
+    let objects_to_destroy = objects
+        .iter()
+        .map(|o| o.kind)
+        .filter(|&kind| (20..33).contains(&kind) && !campaign::SWITCHES.contains(&kind));
+    for kind in enemies.iter().map(|e| e.kind).chain(objects_to_destroy) {
+        *scene.to_shoot.entry(kind).or_default() += 1;
+    }
     // Each pickup's model about its middle, scaled; the pickups place them.
     let first_pickup = scene.vertices.len();
     let items = pickups
@@ -759,6 +812,9 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
         .flatten()
         .any(|item| item.kind == kind::BATTERY);
     scene.logic = Logic::new(actions, commands, batteries);
+    scene
+        .pickups
+        .shot_only(&scene.logic.brought_out_by_the_player());
     let opaque = scene.indices.len() as u32;
     scene.indices.extend(see_through);
     scene.opaque = 0..opaque;
@@ -824,6 +880,52 @@ mod tests {
             ],
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_mission_counts_what_can_be_done_yet() {
+        // Three identity tags in a strip of three cells: one lying there, one an action of the player brings out
+        // and one only shooting does.
+        // Two enemies of kind 5, a crate (kind 20) and a switch (kind 22, counted otherwise).
+        let mut data = build::map(&[], &[], 3, 1);
+        let tag = |x, needs| [x, 0, kind::TAG, 1, 1, 0, needs, 0];
+        let object = |kind| {
+            let mut record = [0; 16];
+            record[2] = kind;
+            record
+        };
+        build::all(
+            &mut data,
+            &build::Tables {
+                enemies: &[[5; 20], [5; 20]],
+                objects: &[object(20), object(22)],
+                pickups: &[tag(0, 0), tag(1, 1), tag(2, 1)],
+                actions: &[[0; 4], [level::BY_PLAYER, 0, 1, 0]],
+                commands: &[[level::Command::PICKUP, 255, 1, 1]],
+                ..build::Tables::default()
+            },
+        );
+        let map = level::parse_map(&data).unwrap();
+        let mut scene = build(&map, &Models::default(), &texture_file());
+        let shot_only: Vec<bool> = scene
+            .pickups
+            .items
+            .iter()
+            .flatten()
+            .map(|i| i.shot_only)
+            .collect();
+        assert_eq!(shot_only, [false, false, true]);
+        assert_eq!(scene.to_shoot, HashMap::from([(5, 2), (20, 1)]));
+        // Until there is shooting, the third tag counts as picked up, and the enemies and the crate as done; what
+        // can be done without it still counts.
+        assert_eq!(scene.objectives(&[campaign::TAGS]), 33);
+        assert_eq!(scene.objectives(&[5, campaign::TAGS]), 60);
+        assert_eq!(scene.objectives(&[5, 20, 23]), 100);
+        scene.inventory.tags = 2;
+        assert_eq!(scene.objectives(&[5, campaign::TAGS]), 100);
+        // Nothing asked: all done. No doors or lifts here.
+        assert_eq!(scene.objectives(&[]), 100);
+        assert_eq!(scene.objectives(&[campaign::DOORS, campaign::LIFTS]), 100);
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub struct Panel {
     /// Which way its front faces: a unit vector (x, z). `None` for one used from any side (a pod).
     pub front: Option<[f32; 2]>,
     on: bool,
+    /// Whether it was turned on once, its action done (it counts so for the mission, [`crate::campaign`]).
+    pub counted: bool,
     /// The tick it was last pressed.
     pressed: Option<u32>,
     /// The vertices of each look, together `vertices`, and where they go when it is shown.
@@ -53,6 +55,7 @@ impl Panel {
             at,
             front,
             on: false,
+            counted: false,
             pressed: None,
             positions: vertices[all.clone()].iter().map(|v| v.position).collect(),
             looks,
@@ -144,6 +147,7 @@ impl Panels {
         let tick = self.tick;
         if let Some(panel) = self.object(object) {
             panel.pressed = Some(tick);
+            panel.counted = true;
         }
     }
 
@@ -206,7 +210,9 @@ mod tests {
         }
         assert_eq!(seen, [1, 0]);
         panels.object(7).unwrap().set(true);
+        assert!(!panels.object(7).unwrap().counted);
         panels.pressed(7);
+        assert!(panels.object(7).unwrap().counted);
         assert!(panels.object(3).is_none());
         let mut seen = Vec::new();
         for _ in 0..60 {

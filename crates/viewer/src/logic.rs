@@ -79,7 +79,7 @@ impl fmt::Display for Said {
             Said::DoorPowered => "a door's lock has a press, and needs more",
             Said::DoorOpened => "a door's lock has all it needs: it opens",
             Said::PickedUp(what) => return write!(out, "picked up {}", kind::name(*what)),
-            Said::Exit => "the level's exit (going on to the next level comes later)",
+            Said::Exit => "the level's exit",
             Said::Unknown => "this does something the game's logic here does not do yet",
         })
     }
@@ -132,6 +132,33 @@ impl Logic {
             batteries,
             ..Self::default()
         }
+    }
+
+    /// The pickups that commands of actions the player may run count towards: the others that do not lie there
+    /// from the start come out only as the player shoots (from crates and enemies).
+    pub fn brought_out_by_the_player(&self) -> Vec<usize> {
+        let mut pickups = Vec::new();
+        // As `run` and `chain` go: not action 0 (none), nor one with no runs, and the chain ends at 255.
+        for action in self.actions.iter().skip(1) {
+            if action.runs == 0 || action.by & level::BY_PLAYER == 0 {
+                continue;
+            }
+            let mut at = action.first;
+            // A chain is no longer than the commands there are.
+            for _ in 0..self.commands.len() {
+                if at == 255 {
+                    break;
+                }
+                let Some(command) = self.commands.get(usize::from(at)) else {
+                    break;
+                };
+                if command.op == Command::PICKUP {
+                    pickups.push(usize::from(command.target));
+                }
+                at = command.next;
+            }
+        }
+        pickups
     }
 
     /// The player is in a cell whose action is `action` (0: none). It runs as they walk in; while they stay, what
@@ -895,6 +922,32 @@ mod tests {
         assert_eq!(level.use_from(IN_FRONT, NORTH), NOTHING);
         assert!(!level.switch_on(3));
         assert!(!level.doors[0].unlocked() && !level.doors[1].unlocked());
+    }
+
+    #[test]
+    fn only_what_the_player_can_run_brings_pickups_out_by_them() {
+        let pickup = |target| Command {
+            op: Command::PICKUP,
+            next: 255,
+            delta: 1,
+            target,
+        };
+        let action = |by, first, runs| level::Action { by, first, runs };
+        // 256 commands: the chains end at 255, which is a command too, never run.
+        let mut commands = vec![pickup(9); 256];
+        for target in 0..4 {
+            commands[usize::from(target)] = pickup(target);
+        }
+        let actions = vec![
+            // Action 0 is none.
+            action(level::BY_PLAYER, 1, 1),
+            action(level::BY_PLAYER, 0, 1),
+            // No runs.
+            action(level::BY_PLAYER, 2, 0),
+            action(level::BY_SHOT, 3, 1),
+        ];
+        let logic = Logic::new(actions, commands, true);
+        assert_eq!(logic.brought_out_by_the_player(), [0]);
     }
 
     #[test]

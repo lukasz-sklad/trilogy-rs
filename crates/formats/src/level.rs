@@ -565,6 +565,15 @@ pub struct Pickup {
     pub bytes: [u8; 8],
 }
 
+/// An enemy (20 bytes), or a vent of steam or flame, which the enemies' code runs too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enemy {
+    /// What it is (byte 0): 1 to 14 the enemies, 16 to 19 the vents.
+    pub kind: u8,
+    /// All its bytes, those not known yet too.
+    pub bytes: [u8; 20],
+}
+
 /// Who runs an action ([`Action::by`]): the player, walking into a cell that names it or using a switch.
 pub const BY_PLAYER: u8 = 1;
 /// A shot flying into a cell that names it.
@@ -621,6 +630,7 @@ impl Command {
 
 /// Where the tables after the grid that are read are, as byte ranges of [`Map::tables`].
 struct Layout {
+    enemies: Range<usize>,
     pickups: Range<usize>,
     objects: Range<usize>,
     doors: Range<usize>,
@@ -643,10 +653,10 @@ impl Map<'_> {
         }
     }
 
-    /// The tables after the grid follow one another, in this order: two not read yet (8 and 20 bytes a record: the
-    /// enemies' paths and the enemies), the pickups (8), the objects (16), the doors (8), the lifts (16), the
-    /// actions (4), the commands (4), the lights (28), the animation slots (4) and the animation steps (4). The header
-    /// counts the records of each.
+    /// The tables after the grid follow one another, in this order: the enemies' paths (8 bytes a record, not read
+    /// yet), the enemies (20), the pickups (8), the objects (16), the doors (8), the lifts (16), the actions (4), the
+    /// commands (4), the lights (28), the animation slots (4) and the animation steps (4). The header counts the
+    /// records of each.
     fn layout(&self) -> Layout {
         // (header byte of the count, whether it is 16-bit, record size)
         let order = [
@@ -672,6 +682,7 @@ impl Map<'_> {
             })
             .collect();
         Layout {
+            enemies: ranges[1].clone(),
             pickups: ranges[2].clone(),
             objects: ranges[3].clone(),
             doors: ranges[4].clone(),
@@ -695,6 +706,20 @@ impl Map<'_> {
                 self.tables.len()
             ))
         })
+    }
+
+    /// The enemies table.
+    pub fn enemies(&self) -> Result<Vec<Enemy>> {
+        let records = self.table("enemies", self.layout().enemies, 20)?;
+        Ok(records
+            .as_chunks::<20>()
+            .0
+            .iter()
+            .map(|r| Enemy {
+                kind: r[0],
+                bytes: *r,
+            })
+            .collect())
     }
 
     /// The pickups table.
@@ -1024,6 +1049,7 @@ pub mod build {
     /// The tables that are read, as their records' bytes.
     #[derive(Debug, Default)]
     pub struct Tables<'a> {
+        pub enemies: &'a [[u8; 20]],
         pub pickups: &'a [[u8; 8]],
         pub objects: &'a [[u8; 16]],
         pub doors: &'a [[u8; 8]],
@@ -1040,6 +1066,7 @@ pub mod build {
         let wide = |map: &mut Vec<u8>, at: usize, count: usize| {
             map[at..at + 2].copy_from_slice(&(count as u16).to_le_bytes());
         };
+        wide(map, 14, tables.enemies.len());
         wide(map, 16, tables.pickups.len());
         wide(map, 18, tables.objects.len());
         wide(map, 20, tables.doors.len());
@@ -1049,6 +1076,7 @@ pub mod build {
         map[13] = tables.lights.len() as u8;
         wide(map, 26, tables.slots.len());
         wide(map, 30, tables.steps.len());
+        map.extend(tables.enemies.iter().flatten());
         map.extend(tables.pickups.iter().flatten());
         map.extend(tables.objects.iter().flatten());
         map.extend(tables.doors.iter().flatten());
@@ -1122,7 +1150,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_the_pickups_objects_actions_and_commands_between_the_other_tables() {
+    fn reads_the_enemies_pickups_objects_actions_and_commands_between_the_other_tables() {
         let mut data = build::map(&[], &[], 2, 1);
         let mut switch = [0u8; 16];
         switch[..3].copy_from_slice(&[1, 0, 24]);
@@ -1132,6 +1160,7 @@ mod tests {
         build::all(
             &mut data,
             &build::Tables {
+                enemies: &[[5; 20]],
                 pickups: &[[1, 0, 7, 1, 1, 0, 0, 0], [0, 0, 20, 25, 1, 0, 2, 15]],
                 objects: &[switch, crate_],
                 doors: &[[1, 0, 0, 0, 2, 0, 2, 0]],
@@ -1154,6 +1183,8 @@ mod tests {
         );
         assert!(objects[0].switch() && !objects[0].takes_a_battery());
         assert!(!objects[1].switch());
+        let enemies = map.enemies().unwrap();
+        assert_eq!((enemies.len(), enemies[0].kind), (1, 5));
         let pickups = map.pickups().unwrap();
         assert_eq!(
             (pickups[0].cell, pickups[0].kind, pickups[0].needs),

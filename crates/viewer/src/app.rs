@@ -23,9 +23,12 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+use crate::campaign::{self, After, Campaign};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::choose::{Choice, Chooser};
+use crate::clock::{Clock, TICKS};
 use crate::hud::{self, Hud};
+use crate::inventory::Inventory;
 use crate::logic::Said;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::overlay::Overlay;
@@ -57,6 +60,67 @@ pub fn levels(game: &GameData) -> Vec<String> {
 pub fn code(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.get(1..4).unwrap_or(name)
+}
+
+/// How the mission of level `code` ended, as the player is told: where it leads, from how much of what it asks
+/// was done ([`Scene::objectives`]). `None` for a level that is not one of the game's missions.
+pub fn judge(campaign: &Campaign, scene: &Scene, code: &str) -> Option<After> {
+    let Some(mission) = campaign.mission(code) else {
+        note(&format!(
+            "level {code} is not one of the game's missions: its exit leads nowhere"
+        ));
+        return None;
+    };
+    let kinds = campaign::objectives(mission);
+    let percent = scene.objectives(kinds);
+    let after = campaign.after(mission, percent);
+    let shooting = if kinds.iter().any(|&kind| campaign::needs_shooting(kind)) {
+        " (what needs shooting counted as done)"
+    } else {
+        ""
+    };
+    let done = format!("{percent}% of what it asks done{shooting}");
+    let next = match after {
+        After::Next(next) => format!(
+            "on to {}",
+            campaign.code(next).map(dotted).unwrap_or_default()
+        ),
+        After::Again => "not enough: it starts again".into(),
+        After::End => "the last mission".into(),
+    };
+    note(&format!("mission {}: {done}; {next}", dotted(code)));
+    Some(after)
+}
+
+/// Where the player goes when level `current` of `levels` is done: to the next mission's level with what they have
+/// (all but what belongs to the level), or to the same level with `entry`, what they had as it began, when too
+/// little of what its mission asks was done. `None` when it leads nowhere: not one of the game's missions, the last
+/// one, or the next one's level is not in the copy.
+pub fn after_level(
+    campaign: &Campaign,
+    scene: &Scene,
+    (levels, current): (&[String], usize),
+    entry: &Inventory,
+) -> Option<(usize, Inventory)> {
+    match judge(campaign, scene, code(&levels[current]))? {
+        After::Next(next) => {
+            let next = campaign.code(next)?;
+            let Some(index) = levels.iter().position(|level| code(level) == next) else {
+                note(&format!("this copy has no level {next}"));
+                return None;
+            };
+            let mut inventory = scene.inventory.clone();
+            inventory.next_level();
+            Some((index, inventory))
+        }
+        After::Again => Some((current, entry.clone())),
+        After::End => None,
+    }
+}
+
+/// A level's number as the game writes its mission: `112` as `1.1.2`.
+fn dotted(code: &str) -> String {
+    code.chars().map(String::from).collect::<Vec<_>>().join(".")
 }
 
 /// The index of level `wanted` (its number, `311`) among `levels`, or of the first without one.
@@ -259,6 +323,51 @@ pub fn read_hud(game: &mut GameData, path: &str) -> Hud {
         .inspect_err(|error| note(&format!("no messages: {error:#}")))
         .unwrap_or_default();
     Hud::new(art, lines)
+}
+
+/// The missions in order, from the headings of the copy's briefings (`LANGUAGE/MISSION?.TXT`): those in the
+/// system's language, else in English, else in another language (the French ones have no headings), the first with
+/// all the missions (a mission's place says what it asks); without, the one with the most. Without any, exits lead
+/// nowhere.
+pub fn read_campaign(game: &mut GameData) -> Campaign {
+    let files = game.files();
+    let mut names: Vec<String> = [language_letter(), 'E']
+        .into_iter()
+        .map(|letter| format!("LANGUAGE/MISSION{letter}.TXT"))
+        .collect();
+    names.extend(
+        files
+            .iter()
+            .filter(|name| name.starts_with("LANGUAGE/MISSION") && name.ends_with(".TXT"))
+            .cloned(),
+    );
+    let mut best = Campaign::default();
+    for name in names.iter().filter(|name| files.contains(name)) {
+        match game.read(name) {
+            Ok(data) => {
+                let campaign = Campaign::from_briefings(&text::decode_cp850(&data));
+                if campaign.len() == campaign::MISSIONS {
+                    return campaign;
+                }
+                if campaign.len() > best.len() {
+                    best = campaign;
+                }
+            }
+            Err(error) => note(&format!("{name}: {error}")),
+        }
+    }
+    if best.is_empty() {
+        note(
+            "no briefings with the missions' headings (LANGUAGE/MISSION?.TXT): the levels' exits lead nowhere",
+        );
+    } else {
+        note(&format!(
+            "the briefings name {} of the {} missions: those after a missing one may be judged by another's rules",
+            best.len(),
+            campaign::MISSIONS
+        ));
+    }
+    best
 }
 
 /// The letter the game's files in the system's language end with: French, Italian or Spanish, else English.
@@ -493,6 +602,18 @@ struct Viewer {
     told: Vec<Said>,
     /// What is shown over the level.
     hud: Hud,
+    /// The game's missions in order.
+    campaign: Campaign,
+    /// What the player had as the level began: they have it again when its mission starts again.
+    entry: Inventory,
+    /// The game's ticks left in a bonus mission, and the clock that counts them (as the world's, no more than a
+    /// second at once).
+    time_left: Option<u32>,
+    clock: Clock,
+    /// The level is done (its exit reached, its time up): what comes next is up to [`Viewer::finish`].
+    finished: bool,
+    /// The level has just begun: the time of the frame it began in was before it.
+    begun: bool,
 }
 
 impl Viewer {
@@ -500,8 +621,9 @@ impl Viewer {
     fn new(mut game: GameData, levels: Vec<String>, current: usize) -> Result<Self> {
         let scene = load_scene(&mut game, &levels[current])?;
         let hud = read_hud(&mut game, &levels[current]);
+        let campaign = read_campaign(&mut game);
         let camera = Camera::at_start(&scene);
-        Ok(Self {
+        let mut viewer = Self {
             game,
             copy: None,
             levels,
@@ -513,14 +635,58 @@ impl Viewer {
             cell: None,
             told: Vec::new(),
             hud,
-        })
+            campaign,
+            entry: Inventory::default(),
+            time_left: None,
+            clock: Clock::default(),
+            finished: false,
+            begun: false,
+        };
+        viewer.begin();
+        Ok(viewer)
     }
 
-    /// Tells the player `said`: on the screen what the game shows, the rest (and all of it) in the terminal.
+    /// The level has just begun: what the player has is kept for when its mission starts again, a bonus mission's
+    /// time starts.
+    fn begin(&mut self) {
+        self.entry = self.scene.inventory.clone();
+        self.told.clear();
+        self.finished = false;
+        let mission = self.campaign.mission(code(&self.levels[self.current]));
+        let seconds = mission.and_then(campaign::time);
+        if let Some(seconds) = seconds {
+            note(&format!("a bonus mission: {seconds:.0} seconds"));
+        }
+        self.time_left = seconds.map(|seconds| (seconds * TICKS) as u32);
+        self.clock = Clock::default();
+        self.begun = true;
+    }
+
+    /// After the level is done: on to the next mission with what the player has (all but what belongs to the
+    /// level), or this one again as it began when too little of what it asks was done.
+    fn finish(&mut self, gpu: Option<&mut Gpu>) {
+        self.finished = false;
+        let after = after_level(
+            &self.campaign,
+            &self.scene,
+            (&self.levels, self.current),
+            &self.entry,
+        );
+        let Some((index, inventory)) = after else {
+            return;
+        };
+        if let Err(error) = self.open_level(index, gpu, Some(inventory)) {
+            note(&format!("{error:#}"));
+        }
+    }
+
+    /// Tells the player `said`: on the screen what the game shows, the rest (and all of it) in the terminal. The
+    /// level's exit ends it.
     fn tell(&mut self, said: &[Said]) {
         for &said in said {
             note(&said.to_string());
             self.hud.say(said);
+            self.finished |= said == Said::Exit;
         }
     }
 
@@ -611,16 +777,25 @@ impl Viewer {
         let mut next = self.current as isize;
         for _ in 0..count {
             next = (next + step).rem_euclid(count);
-            match self.open_level(next as usize, gpu.as_deref_mut()) {
+            match self.open_level(next as usize, gpu.as_deref_mut(), None) {
                 Ok(()) => return,
                 Err(error) => note(&format!("{error:#}")),
             }
         }
     }
 
-    /// Opens level `index`, keeping the one shown if it cannot be.
-    fn open_level(&mut self, index: usize, gpu: Option<&mut Gpu>) -> Result<()> {
-        let scene = load_scene(&mut self.game, &self.levels[index])?;
+    /// Opens level `index`, the player with `inventory` (else as a new game starts), keeping the one shown if it
+    /// cannot be.
+    fn open_level(
+        &mut self,
+        index: usize,
+        gpu: Option<&mut Gpu>,
+        inventory: Option<Inventory>,
+    ) -> Result<()> {
+        let mut scene = load_scene(&mut self.game, &self.levels[index])?;
+        if let Some(inventory) = inventory {
+            scene.inventory = inventory;
+        }
         if let Some(gpu) = gpu {
             gpu.renderer.load(&gpu.device, &gpu.queue, &scene)?;
         }
@@ -628,6 +803,7 @@ impl Viewer {
         self.scene = scene;
         self.current = index;
         self.reset();
+        self.begin();
         Ok(())
     }
 
@@ -635,6 +811,12 @@ impl Viewer {
     /// ask for. Moving (the camera, doors and lifts) takes no more than a tenth of a second at once, so that a slow
     /// frame does not carry through walls; lights and animated textures take the time as it is.
     fn update(&mut self, elapsed: f32, keys: &HashSet<KeyCode>, pad: &PadInput, gpu: Option<&Gpu>) {
+        // A level opened in this frame (by the pad, before this update) starts its time from now.
+        let elapsed = if std::mem::take(&mut self.begun) {
+            0.0
+        } else {
+            elapsed
+        };
         let seconds = elapsed.min(0.1);
         let held = |codes: &[KeyCode]| codes.iter().any(|c| keys.contains(c));
         let fast = held(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) || pad.fast;
@@ -683,6 +865,14 @@ impl Viewer {
         }
         let changes = self.scene.update(elapsed);
         self.hud.update(elapsed);
+        if let Some(left) = &mut self.time_left {
+            *left = left.saturating_sub(self.clock.run(elapsed));
+            if *left == 0 {
+                self.time_left = None;
+                note("the bonus mission's time is up");
+                self.finished = true;
+            }
+        }
         if let Some(gpu) = gpu {
             if changes.lights {
                 gpu.renderer
@@ -956,8 +1146,12 @@ impl App {
             Action::Use if viewer.walking => viewer.use_ahead(),
             Action::NextWeapon => viewer.scene.inventory.next_weapon(),
             Action::ToggleFlying => viewer.toggle_walking(),
-            Action::NextLevel => viewer.switch(1, self.gpu.as_mut()),
-            Action::PreviousLevel => viewer.switch(-1, self.gpu.as_mut()),
+            Action::NextLevel | Action::PreviousLevel => {
+                let step = if action == Action::NextLevel { 1 } else { -1 };
+                viewer.switch(step, self.gpu.as_mut());
+                // The time the level took to load is not the player's.
+                self.last_frame = Instant::now();
+            }
             Action::Reset => viewer.reset(),
             _ => {}
         }
@@ -1323,9 +1517,14 @@ impl App {
         let Some(viewer) = &mut self.viewer else {
             return;
         };
-        let cell = viewer.cell;
+        let (cell, current) = (viewer.cell, viewer.current);
         viewer.update(elapsed, &self.keys, &pad, self.gpu.as_ref());
-        if viewer.cell != cell {
+        if viewer.finished {
+            viewer.finish(self.gpu.as_mut());
+            // The time the next level took to load is not the player's.
+            self.last_frame = Instant::now();
+        }
+        if viewer.cell != cell || viewer.current != current {
             self.show_title();
         }
     }
@@ -1582,6 +1781,39 @@ mod tests {
         // English, when the system's language is not there.
         let some = files(&["LANGUAGE/PNL0GFXE.BND", "LANGUAGE/PNL0GFXQ.BND"]);
         assert_eq!(panel_file(&some, '0').map(|(_, letter)| letter), Some('E'));
+    }
+
+    #[test]
+    fn missions_are_read_from_briefings_with_headings() {
+        let game = |files: &[(&str, &[u8])]| {
+            let mut source = trilogy_vfs::memory::MemorySource::default();
+            source.insert(trilogy_vfs::MARKER, Vec::new());
+            for &(name, data) in files {
+                source.insert(name, data.to_vec());
+            }
+            GameData::new(Box::new(source)).unwrap()
+        };
+        // The French briefings have no headings: others are read, whatever the system's language.
+        let without = b"*\r\nText\r\n#\r\n*\r\n".as_slice();
+        let some = b"1.1.1 One\r\n*\r\nText\r\n1.1.2 Two\r\n".as_slice();
+        let mut copy = game(&[
+            ("LANGUAGE/MISSIONF.TXT", without),
+            ("LANGUAGE/MISSIONQ.TXT", some),
+        ]);
+        assert_eq!(read_campaign(&mut copy).mission("112"), Some(1));
+        let mut copy = game(&[("LANGUAGE/MISSIONF.TXT", without)]);
+        assert!(read_campaign(&mut copy).is_empty());
+        // Those with all the missions before those with some, whatever the language.
+        let all: String = (0..campaign::MISSIONS)
+            .map(|n| format!("{}.{}.{} Title\r\n*\r\n", 1 + n / 10, n % 10, 1))
+            .collect();
+        let mut copy = game(&[
+            ("LANGUAGE/MISSIONA.TXT", some),
+            ("LANGUAGE/MISSIONZ.TXT", all.as_bytes()),
+        ]);
+        let campaign = read_campaign(&mut copy);
+        assert_eq!(campaign.len(), campaign::MISSIONS);
+        assert_eq!(campaign.mission("121"), Some(2));
     }
 
     #[test]

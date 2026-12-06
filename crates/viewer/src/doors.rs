@@ -63,6 +63,9 @@ pub struct Door {
     pressed: u8,
     /// Whether using it opens it: it has no lock, or a switch unlocked it for good.
     powered: bool,
+    /// Whether it counts as unlocked for the mission: open or with no lock from the start, or its lock had all it
+    /// needs once.
+    counted: bool,
     flags: u8,
     /// The model's vertices in the scene.
     pub vertices: Range<usize>,
@@ -100,6 +103,7 @@ impl Door {
             lock: record.lock,
             pressed: 0,
             powered: record.lock == 0,
+            counted: open,
             flags: record.flags,
             vertices,
             shut,
@@ -117,6 +121,11 @@ impl Door {
 
     pub fn powered(&self) -> bool {
         self.powered
+    }
+
+    /// Whether it counts as unlocked for the mission ([`crate::campaign`]).
+    pub fn counted(&self) -> bool {
+        self.counted
     }
 
     /// Whether it has all the presses it needs (and switches may unlock it).
@@ -145,6 +154,7 @@ impl Door {
             return Unlock::Pressed;
         }
         self.open();
+        self.counted = true;
         if !last_only && self.flags & STARTS_OPEN == 0 {
             self.powered = true;
         }
@@ -289,12 +299,15 @@ mod tests {
     fn a_locked_door_opens_once_switches_give_it_all_it_needs() {
         let (mut grid, mut door) = locked(0, 0, 2);
         assert!(!door.passable() && !door.powered() && !door.unlocked());
+        assert!(!door.counted());
         // The last press only when it needs just one more.
         assert_eq!(door.unlock(1, true), Unlock::Refused);
         assert_eq!(door.unlock(1, false), Unlock::Pressed);
         assert_eq!(door.unlock(1, true), Unlock::Opened);
         assert_eq!(door.unlock(1, true), Unlock::Refused);
         assert!(door.unlocked() && !door.powered());
+        // Unlocked for the mission, even by its last press.
+        assert!(door.counted());
         for _ in 0..10 {
             door.update(0.1, FAR, &mut grid);
         }
@@ -320,7 +333,7 @@ mod tests {
     #[test]
     fn one_with_no_lock_opens_as_the_level_starts_and_when_used() {
         let (mut grid, mut door) = setting(0, 0);
-        assert!(door.powered() && door.unlocked());
+        assert!(door.powered() && door.unlocked() && door.counted());
         assert!(door.opening);
         let (mut grid2, mut shut) = locked(0, 0, 1);
         assert_eq!(grid2.cell(2, 3).unwrap().kind(), 20);

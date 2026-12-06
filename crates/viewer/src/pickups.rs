@@ -32,6 +32,8 @@ pub struct Item {
     /// Out in the level, since this tick.
     out: Option<u32>,
     taken: bool,
+    /// Whether only shooting brings it out ([`Pickups::shot_only`]).
+    pub shot_only: bool,
     /// Its vertices, and where they are from its middle as it stands unturned.
     pub vertices: Range<usize>,
     shape: Vec<[f32; 3]>,
@@ -58,6 +60,7 @@ impl Item {
             above,
             out: (needs == 0).then_some(0),
             taken: false,
+            shot_only: false,
             vertices,
             shape,
         }
@@ -124,6 +127,16 @@ impl Pickups {
             item.place(0, grid, all);
         }
         pickups
+    }
+
+    /// Marks those that only shooting brings out (from crates and enemies): not out from the start, and none of
+    /// `by_player`, those the player's actions count towards.
+    pub fn shot_only(&mut self, by_player: &[usize]) {
+        for (number, item) in self.items.iter_mut().enumerate() {
+            if let Some(item) = item {
+                item.shot_only = item.needs > 0 && !by_player.contains(&number);
+            }
+        }
     }
 
     /// Counts `delta` towards pickup `number` coming out; once it has all it needs, it does. Returns whether there
@@ -272,6 +285,18 @@ mod tests {
         // More counts keep it as it is.
         assert!(pickups.count(2, 5));
         assert!(pickups.items[2].as_ref().unwrap().lying());
+    }
+
+    #[test]
+    fn those_no_action_of_the_player_brings_out_wait_for_shooting() {
+        let (mut pickups, _, _) = setting();
+        pickups.shot_only(&[]);
+        let shot_only = |pickups: &Pickups, n: usize| pickups.items[n].as_ref().unwrap().shot_only;
+        // The battery lies there from the start.
+        assert!(!shot_only(&pickups, 0));
+        assert!(shot_only(&pickups, 2));
+        pickups.shot_only(&[2]);
+        assert!(!shot_only(&pickups, 2));
     }
 
     #[test]

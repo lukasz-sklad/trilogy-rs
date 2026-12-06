@@ -18,7 +18,7 @@ mod desktop {
     use trilogy_viewer::locate;
     use trilogy_viewer::overlay::Overlay;
     use trilogy_viewer::render::Renderer;
-    use trilogy_viewer::scene::{Said, Scene};
+    use trilogy_viewer::scene::Said;
 
     /// What pictures without a window are drawn as.
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -50,7 +50,8 @@ mod desktop {
         #[arg(long, default_value = "1280x720", value_parser = parse_size)]
         size: (u32, u32),
         /// Walk forward this many seconds before --screenshot, using switches and doors on the way and picking
-        /// things up (to try walls, doors, switches and pickups)
+        /// things up; at the level's exit the walk ends and what comes next is drawn from its start (to try walls,
+        /// doors, switches, pickups and going on to the next mission)
         #[arg(long)]
         walk: Option<f32>,
         /// Open full screen (F11 or Alt+Enter switches)
@@ -189,7 +190,17 @@ mod desktop {
     }
 
     /// Draws one frame of a level without a window and writes it as a PNG.
-    fn screenshot(args: &Args, scene: &mut Scene, hud: &mut Hud, out: &Path) -> Result<()> {
+    fn screenshot(
+        args: &Args,
+        game: &mut trilogy_vfs::GameData,
+        (levels, current): (&[String], usize),
+        out: &Path,
+    ) -> Result<()> {
+        let mut scene = app::load_scene(game, &levels[current])?;
+        let scene = &mut scene;
+        let mut hud = app::read_hud(game, &levels[current]);
+        let hud = &mut hud;
+        let entry = scene.inventory.clone();
         let offscreen = Offscreen::new(args.size)?;
         // --at, when given, says where the camera is, and the cell is not used.
         let mut camera = match args.cell.filter(|_| args.at.is_none()) {
@@ -223,20 +234,48 @@ mod desktop {
                 scene.update(tick);
                 hud.update(tick);
                 // What the player is told, once each time it changes.
+                let mut exited = false;
                 for said in [
                     camera.use_ahead(scene),
                     scene.walk_into([camera.position.x, camera.position.z]),
                 ] {
                     if !said.is_empty() && said != told {
                         told.clone_from(&said);
+                        exited |= said.contains(&Said::Exit);
                         tell(said, hud);
                     }
                 }
+                // As the window does: what lies in the exit's cell is picked up before the level ends.
                 tell(scene.pick_up(camera.feet()), hud);
+                // The walk ends at the level's exit: what comes next is drawn, from its start.
+                if exited {
+                    // The briefings are read only now, when a mission is judged.
+                    let campaign = app::read_campaign(game);
+                    let after = app::after_level(&campaign, scene, (levels, current), &entry);
+                    // As the window does: one that cannot be opened leaves the player where they are.
+                    match after.map(|(next, inventory)| {
+                        (next, inventory, app::load_scene(game, &levels[next]))
+                    }) {
+                        Some((next, inventory, Ok(loaded))) => {
+                            *scene = loaded;
+                            scene.inventory = inventory;
+                            *hud = app::read_hud(game, &levels[next]);
+                            camera = Camera::at_start(scene);
+                            note(&format!(
+                                "on level {} with {:?}",
+                                app::code(&levels[next]),
+                                scene.inventory
+                            ));
+                        }
+                        Some((_, _, Err(error))) => note(&format!("{error:#}")),
+                        None => {}
+                    }
+                    break;
+                }
                 camera.move_doors_and_lifts(scene, tick, |_, _| {});
                 camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
             }
-            // Where the last step ended too.
+            // Where the last step ended too (on the level the walk ended on).
             tell(scene.pick_up(camera.feet()), hud);
         }
         scene.sort_see_through(camera.position.to_array());
@@ -322,9 +361,7 @@ mod desktop {
         };
         if let Some(out) = &args.screenshot {
             let (mut game, levels, current) = open(&args, &data)?;
-            let mut scene = app::load_scene(&mut game, &levels[current])?;
-            let mut hud = app::read_hud(&mut game, &levels[current]);
-            return screenshot(&args, &mut scene, &mut hud, out);
+            return screenshot(&args, &mut game, (&levels, current), out);
         }
         let found = open(&args, &data);
         // The copy opened and has the level asked for (not its first): what fails from here is that level.
