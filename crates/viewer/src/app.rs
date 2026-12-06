@@ -996,14 +996,25 @@ impl App {
             note(&format!("{error:#}: at the first level"));
             0
         });
-        let mut viewer = Viewer::new(game, levels, current)?;
-        if let Some(cell) = self.wanted.cell {
-            viewer.go_to(cell);
-        }
-        viewer.copy = Some(path.to_owned());
-        if let Some(gpu) = &mut self.gpu {
-            gpu.renderer.load(&gpu.device, &gpu.queue, &viewer.scene)?;
-        }
+        let opened = Viewer::new(game, levels, current).and_then(|mut viewer| {
+            if let Some(cell) = self.wanted.cell {
+                viewer.go_to(cell);
+            }
+            viewer.copy = Some(path.to_owned());
+            if let Some(gpu) = &mut self.gpu {
+                gpu.renderer.load(&gpu.device, &gpu.queue, &viewer.scene)?;
+            }
+            Ok(viewer)
+        });
+        let viewer = match opened {
+            Ok(viewer) => viewer,
+            // The level asked for is what did not open: given up, so that the copy chosen again opens at its first.
+            Err(error) if current != 0 => {
+                self.wanted = Wanted::default();
+                bail!("{error:#} (choose the copy again to open it at its first level)");
+            }
+            Err(error) => return Err(error),
+        };
         self.wanted = Wanted::default();
         note(&format!("opened {}", path.display()));
         self.viewer = Some(viewer);
