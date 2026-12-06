@@ -94,6 +94,8 @@ pub struct Inventory {
     pub armour: u16,
     /// The weapons carried: pistol, shotgun, pulse rifle, flamethrower, smartgun.
     pub weapons: [bool; WEAPONS],
+    /// The weapon in hand.
+    pub weapon: usize,
     /// Rounds for each weapon (the flamethrower: fuel), and spare clips.
     pub rounds: [u16; WEAPONS],
     pub clips: [u16; WEAPONS],
@@ -114,6 +116,7 @@ impl Default for Inventory {
             health: FULL_HEALTH,
             armour: 0,
             weapons: [false; WEAPONS],
+            weapon: 0,
             rounds: [0; WEAPONS],
             clips: [0; WEAPONS],
             grenades: 0,
@@ -208,6 +211,34 @@ impl Inventory {
         true
     }
 
+    /// Takes weapon `weapon` in hand, if it is carried. Returns whether it was.
+    pub fn select(&mut self, weapon: usize) -> bool {
+        if !self.weapons.get(weapon).copied().unwrap_or(false) {
+            return false;
+        }
+        self.weapon = weapon;
+        true
+    }
+
+    /// Takes the next weapon carried in hand, after the last the first.
+    pub fn next_weapon(&mut self) {
+        for step in 1..=WEAPONS {
+            if self.select((self.weapon + step) % WEAPONS) {
+                return;
+            }
+        }
+    }
+
+    /// The rounds in the weapon in hand, and those with its spare clips too.
+    pub fn ammunition(&self) -> (u16, u32) {
+        let rounds = self.rounds[self.weapon];
+        let mut all = u32::from(rounds);
+        if takes_clips(self.weapon) {
+            all += u32::from(self.clips[self.weapon]) * u32::from(MOST_ROUNDS[self.weapon]);
+        }
+        (rounds, all)
+    }
+
     /// Adds `rounds` and `clips` to weapon `weapon`'s, as far as they go.
     fn refill(&mut self, weapon: usize, rounds: u16, clips: u16) {
         add(&mut self.rounds[weapon], rounds, MOST_ROUNDS[weapon]);
@@ -276,6 +307,27 @@ mod tests {
         assert!(inventory.take(kind::HEAVY_ARMOUR, 200, 1));
         assert!(!inventory.take(kind::LIGHT_ARMOUR, 100, 1));
         assert_eq!(inventory.armour, 200);
+    }
+
+    #[test]
+    fn only_a_weapon_carried_is_taken_in_hand() {
+        let mut inventory = Inventory::default();
+        assert_eq!(inventory.ammunition(), (15, 15 + 6 * 15));
+        assert!(!inventory.select(2));
+        inventory.next_weapon();
+        assert_eq!(inventory.weapon, 0);
+        inventory.take(kind::PULSE_RIFLE, 40, 2);
+        inventory.take(kind::FLAMETHROWER, 50, 1);
+        inventory.next_weapon();
+        assert_eq!(inventory.weapon, 2);
+        assert_eq!(inventory.ammunition(), (40, 240));
+        inventory.next_weapon();
+        assert_eq!(inventory.weapon, 3);
+        // Fuel comes in no clips.
+        assert_eq!(inventory.ammunition(), (50, 50));
+        inventory.next_weapon();
+        assert_eq!(inventory.weapon, 0);
+        assert!(!inventory.select(9));
     }
 
     #[test]

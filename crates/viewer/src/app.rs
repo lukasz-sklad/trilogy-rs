@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use glam::camera::rh::{proj, view};
 use glam::{Mat4, Vec3};
-use trilogy_formats::{bank, level, psxt};
+use trilogy_formats::{bank, level, psxt, text};
 use trilogy_vfs::{GameData, Source};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -25,6 +25,8 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::choose::{Choice, Chooser};
+use crate::hud::{self, Hud};
+use crate::logic::Said;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::overlay::Overlay;
 use crate::pad::{Action, PadInput, Pads};
@@ -216,6 +218,46 @@ fn read_switches(game: &mut GameData, alien: bool) -> Result<scene::Switches> {
     })
 }
 
+/// The panels and the game's messages for level `path` ([`crate::hud`]): the panel page of its section
+/// (`LANGUAGE/PNL0GFX?.BND`, `PNL1` in the third), and the string table in the same language. Without either, a
+/// HUD with no panels, or no messages.
+pub fn read_hud(game: &mut GameData, path: &str) -> Hud {
+    let set = if code(path).starts_with('3') {
+        '1'
+    } else {
+        '0'
+    };
+    let files = game.files();
+    let Some(letter) = [language_letter(), 'E']
+        .into_iter()
+        .find(|letter| files.contains(&format!("LANGUAGE/PNL{set}GFX{letter}.BND")))
+    else {
+        note(&format!("no LANGUAGE/PNL{set}GFX?.BND: no panels"));
+        return Hud::default();
+    };
+    let panels = format!("LANGUAGE/PNL{set}GFX{letter}.BND");
+    let art = game
+        .read(&panels)
+        .map_err(anyhow::Error::from)
+        .and_then(|data| psxt::parse(&data).with_context(|| format!("reading {panels}")))
+        .map(|file| hud::Art::new(&file))
+        .inspect_err(|error| note(&format!("no panels: {error:#}")))
+        .ok()
+        .flatten();
+    let strings = match letter {
+        'F' => "LANGUAGE/FREN.BIN",
+        'I' => "LANGUAGE/ITAL.BIN",
+        'S' => "LANGUAGE/SPAN.BIN",
+        _ => "LANGUAGE/ENGL.BIN",
+    };
+    let lines = game
+        .read(strings)
+        .map(|data| text::parse_string_table(&data))
+        .inspect_err(|error| note(&format!("no messages: {error:#}")))
+        .unwrap_or_default();
+    Hud::new(art, lines)
+}
+
 /// The letter the game's files in the system's language end with: French, Italian or Spanish, else English.
 fn language_letter() -> char {
     #[cfg(not(target_arch = "wasm32"))]
@@ -283,7 +325,7 @@ impl Camera {
     }
 
     /// Uses the switch or the door ahead. Returns what the player is told.
-    pub fn use_ahead(&self, scene: &mut Scene) -> Option<crate::logic::Said> {
+    pub fn use_ahead(&self, scene: &mut Scene) -> Vec<Said> {
         let ahead = self.ahead();
         scene.use_ahead(
             [self.position.x, self.position.z],
@@ -364,6 +406,8 @@ struct Gpu {
     /// and is drawn into through an sRGB view of them).
     view_format: wgpu::TextureFormat,
     renderer: Renderer,
+    /// What is shown over the level.
+    hud: hud::Layer,
 }
 
 /// The graphics device for `window`, its surface set up and a renderer with no level yet. In the browser WebGPU is
@@ -412,6 +456,7 @@ async fn connect(window: Arc<Window>) -> Result<Gpu> {
     }
     surface.configure(&device, &config);
     let renderer = Renderer::new(&device, view_format);
+    let hud = hud::Layer::new(&device, view_format);
     Ok(Gpu {
         instance,
         window,
@@ -421,6 +466,7 @@ async fn connect(window: Arc<Window>) -> Result<Gpu> {
         config,
         view_format,
         renderer,
+        hud,
     })
 }
 
@@ -441,13 +487,16 @@ struct Viewer {
     /// The cell the title names.
     cell: Option<(u16, u16)>,
     /// What walking into the cell the player is in told them: said once while they stay.
-    told: Option<crate::logic::Said>,
+    told: Vec<Said>,
+    /// What is shown over the level.
+    hud: Hud,
 }
 
 impl Viewer {
     /// `game` at level `current` of `levels`.
     fn new(mut game: GameData, levels: Vec<String>, current: usize) -> Result<Self> {
         let scene = load_scene(&mut game, &levels[current])?;
+        let hud = read_hud(&mut game, &levels[current]);
         let camera = Camera::at_start(&scene);
         Ok(Self {
             game,
@@ -459,32 +508,37 @@ impl Viewer {
             walking: true,
             took_off: camera.position,
             cell: None,
-            told: None,
+            told: Vec::new(),
+            hud,
         })
+    }
+
+    /// Tells the player `said`: on the screen what the game shows, the rest (and all of it) in the terminal.
+    fn tell(&mut self, said: &[Said]) {
+        for &said in said {
+            note(&said.to_string());
+            self.hud.say(said);
+        }
     }
 
     /// Uses the switch or the door ahead, and tells the player what came of it.
     fn use_ahead(&mut self) {
-        if let Some(said) = self.camera.use_ahead(&mut self.scene) {
-            note(&said.to_string());
-        }
+        let said = self.camera.use_ahead(&mut self.scene);
+        self.tell(&said);
     }
 
     /// Picks up what lies near the player and they want, telling them what.
     fn pick_up(&mut self) {
-        for said in self.scene.pick_up(self.camera.feet()) {
-            note(&said.to_string());
-        }
+        let said = self.scene.pick_up(self.camera.feet());
+        self.tell(&said);
     }
 
     /// Runs the action of the cell the player is in, telling them what came of it once while they stay.
     fn walk_into(&mut self) {
         let at = [self.camera.position.x, self.camera.position.z];
         let said = self.scene.walk_into(at);
-        if let Some(said) = said
-            && self.told != Some(said)
-        {
-            note(&said.to_string());
+        if said != self.told {
+            self.tell(&said);
         }
         self.told = said;
     }
@@ -567,6 +621,7 @@ impl Viewer {
         if let Some(gpu) = gpu {
             gpu.renderer.load(&gpu.device, &gpu.queue, &scene)?;
         }
+        self.hud = read_hud(&mut self.game, &self.levels[index]);
         self.scene = scene;
         self.current = index;
         self.reset();
@@ -624,6 +679,7 @@ impl Viewer {
             self.camera.position += motion * speed * seconds;
         }
         let changes = self.scene.update(elapsed);
+        self.hud.update(elapsed);
         if let Some(gpu) = gpu {
             if changes.lights {
                 gpu.renderer
@@ -895,6 +951,7 @@ impl App {
         };
         match action {
             Action::Use if viewer.walking => viewer.use_ahead(),
+            Action::NextWeapon => viewer.scene.inventory.next_weapon(),
             Action::ToggleFlying => viewer.toggle_walking(),
             Action::NextLevel => viewer.switch(1, self.gpu.as_mut()),
             Action::PreviousLevel => viewer.switch(-1, self.gpu.as_mut()),
@@ -1299,7 +1356,7 @@ impl App {
             ..Default::default()
         });
         let size = (gpu.config.width, gpu.config.height);
-        if let Some(viewer) = &self.viewer {
+        if let Some(viewer) = &mut self.viewer {
             gpu.renderer.draw(
                 &gpu.device,
                 &gpu.queue,
@@ -1308,6 +1365,11 @@ impl App {
                 viewer.camera.view_projection(size),
                 viewer.camera.position.to_array(),
             );
+            let status = hud::Status::of(&viewer.scene.inventory);
+            if let Some(picture) = viewer.hud.draw(Some(status), size) {
+                gpu.hud.write(&gpu.device, &gpu.queue, &picture);
+            }
+            gpu.hud.draw(&gpu.device, &gpu.queue, &view);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let (Some(chooser), Some(overlay)) = (&mut self.chooser, &mut self.overlay) {
@@ -1352,6 +1414,22 @@ impl App {
             KeyCode::KeyR => self.act(Action::Reset),
             KeyCode::KeyF => self.act(Action::ToggleFlying),
             KeyCode::Space => self.act(Action::Use),
+            KeyCode::Digit1
+            | KeyCode::Digit2
+            | KeyCode::Digit3
+            | KeyCode::Digit4
+            | KeyCode::Digit5 => {
+                let weapon = match key {
+                    KeyCode::Digit1 => 0,
+                    KeyCode::Digit2 => 1,
+                    KeyCode::Digit3 => 2,
+                    KeyCode::Digit4 => 3,
+                    _ => 4,
+                };
+                if let Some(viewer) = &mut self.viewer {
+                    viewer.scene.inventory.select(weapon);
+                }
+            }
             #[cfg(not(target_arch = "wasm32"))]
             KeyCode::KeyO => self.act(Action::Menu),
             _ => {}
