@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/formats", "crates/vfs", "crates/tools"]
+members = ["crates/formats", "crates/vfs", "crates/tools", "crates/viewer"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 trilogy-formats = { path = "crates/formats" }
@@ -14,6 +14,11 @@ trilogy-vfs = { path = "crates/vfs" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
+bytemuck = { version = "1", features = ["derive"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+pollster = "1"
+wgpu = "31"
+winit = "0.30"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,26 @@
+[package]
+name = "trilogy-viewer"
+description = "Walk through the levels of your own copy of the game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "trilogy-viewer"
+path = "src/main.rs"
+
+[dependencies]
+trilogy-formats.workspace = true
+trilogy-vfs.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+clap.workspace = true
+glam.workspace = true
+png.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

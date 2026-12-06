@@ -1,15 +1,41 @@
 //! Levels (`SECTnn/LnnnLEV.MAP`): a FORM of kind `0000` holding the map (`MAP0`) and further numbered chunks
-//! (`D000`..., `L000`...). Decoding the map itself is the next milestone (the level viewer); this checks the
-//! container and hands out the pieces.
+//! (`D000`..., `L000`...). The map's textures are in the same folder, in `nnnGFX.BIN`.
+//!
+//! The map (`MAP0`, little-endian) starts with a 36-byte header: the counts of vertices, faces, and the grid's
+//! width and depth in cells (16-bit each), then the player's start cell (x, z; 16-bit each) and the counts of the
+//! tables after the grid. Then come the vertices (x, y, z and a zero, 16-bit signed each; y points up), the faces
+//! (four 32-bit vertex numbers, the fourth -1 on a triangle, a 16-bit texture number, flags and light, 20 bytes
+//! in all; the last face is all -1), and the grid: 16 bytes a cell, row by row along x. Cell `(x, z)` spans
+//! `CELL_SIZE` world units centred on `x * 512 - width * 256 + 256` (z likewise). The tables after the grid
+//! (waypoints, monsters, pickups, doors, lifts, lights...) are kept as bytes until something reads them; the doors
+//! are read by [`Map::doors`]. A door's model is chunk `Dnnn` of the level file, read by [`parse_model`].
 
 use crate::iff::{self, Chunk};
-use crate::{Error, Result};
+use crate::{Error, Result, u16le, u32le};
+
+/// A cell's side in world units.
+pub const CELL_SIZE: i32 = 512;
+const HEADER: usize = 36;
+const VERTEX: usize = 8;
+const FACE: usize = 20;
+const CELL: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct LevelFile<'a> {
     pub map: &'a [u8],
     /// The other chunks, in file order.
     pub extra: Vec<Chunk<'a>>,
+}
+
+impl<'a> LevelFile<'a> {
+    /// The model of door number `model` ([`Door::model`]): chunk `Dnnn`, if the level has it.
+    pub fn door_model(&self, model: u8) -> Option<&'a [u8]> {
+        let id = format!("D{model:03}");
+        self.extra
+            .iter()
+            .find(|c| c.id == id.as_bytes())
+            .map(|c| c.data)
+    }
 }
 
 pub fn parse(data: &[u8]) -> Result<LevelFile<'_>> {
@@ -34,6 +60,494 @@ pub fn parse(data: &[u8]) -> Result<LevelFile<'_>> {
     Ok(LevelFile { map, extra })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vertex {
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Face {
+    /// Vertex numbers as stored: -1 for the missing fourth corner of a triangle.
+    pub vertices: [i32; 4],
+    /// The texture's number among the rectangles of the level's texture file, in page order.
+    pub texture: u16,
+    /// How the face is drawn: 2 mirrors the texture; animated and see-through faces have their own values.
+    pub flags: u8,
+    pub light: u8,
+}
+
+impl Face {
+    /// The face's corners as vertex numbers below `vertex_count`: three or four of them, or `None` for a face
+    /// that does not name a triangle or a quad of the vertices (the map's or a model's).
+    pub fn corners(&self, vertex_count: usize) -> Option<([usize; 4], usize)> {
+        let count = if self.vertices[3] == -1 { 3 } else { 4 };
+        let mut corners = [0usize; 4];
+        for (corner, &vertex) in corners.iter_mut().zip(&self.vertices[..count]) {
+            *corner = usize::try_from(vertex).ok().filter(|&v| v < vertex_count)?;
+        }
+        Some((corners, count))
+    }
+
+    pub fn see_through(&self) -> bool {
+        matches!(self.flags, 12 | 13 | 14 | 30 | 32 | 34)
+    }
+
+    /// The texture number picks an entry of an animation, not a rectangle.
+    pub fn animated(&self) -> bool {
+        matches!(self.flags, 8 | 10 | 26 | 28 | 30 | 32)
+    }
+}
+
+/// One cell of the grid, as its 16 bytes: those known are read by the methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cell(pub [u8; 16]);
+
+impl Cell {
+    /// The first of the faces that cover the cell from above and below (its floor and ceiling), if any.
+    pub fn face(&self) -> Option<u32> {
+        u32::try_from(i32::from_le_bytes([
+            self.0[0], self.0[1], self.0[2], self.0[3],
+        ]))
+        .ok()
+    }
+
+    /// The floor's height in world units.
+    pub fn floor(&self) -> i32 {
+        i32::from(self.0[11]) * 32
+    }
+
+    /// The ceiling's height in world units. A 0 in the file stands for 48 steps of 32 (1536) above the floor, as
+    /// the game fills it in when the level loads (in a byte, so that it wraps past 255 as there).
+    pub fn ceiling(&self) -> i32 {
+        let steps = match self.0[13] {
+            0 => self.0[11].wrapping_add(48),
+            steps => steps,
+        };
+        i32::from(steps) * 32
+    }
+
+    /// What the cell is (byte 10): 0 plain floor, 1 and 20 to 24 solid ([`Cell::solid`]), 6 a door, 25 to 28 a
+    /// wall cut diagonally (half the cell is solid), 45 to 48 half raised by a step, 49 to 56 ramps
+    /// ([`Grid::floor_at`]; 53 to 56 also carry the player along).
+    pub fn kind(&self) -> u8 {
+        self.0[10]
+    }
+
+    /// Whether the game counts the cell as solid when the level starts: kinds 1 and 20 to 24. Doors change their
+    /// cells' kind as they open and close.
+    pub fn solid(&self) -> bool {
+        matches!(self.kind(), 1 | 20..=24)
+    }
+}
+
+/// The grid of cells, which says where the floor and ceiling are: what walking goes by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grid {
+    pub width: u16,
+    pub depth: u16,
+    /// `width` × `depth` cells, row by row along x.
+    pub cells: Vec<Cell>,
+}
+
+impl Grid {
+    pub fn cell(&self, x: u16, z: u16) -> Option<&Cell> {
+        if x >= self.width || z >= self.depth {
+            return None;
+        }
+        self.cells
+            .get(usize::from(z) * usize::from(self.width) + usize::from(x))
+    }
+
+    /// The world position of a cell's centre on its floor, (x, y, z): on a half step or a ramp, the floor's height
+    /// there ([`Grid::floor_at`]).
+    pub fn cell_centre(&self, x: u16, z: u16) -> (i32, i32, i32) {
+        let half = CELL_SIZE / 2;
+        let (cx, cz) = (
+            i32::from(x) * CELL_SIZE - i32::from(self.width) * half + half,
+            i32::from(z) * CELL_SIZE - i32::from(self.depth) * half + half,
+        );
+        let floor = self
+            .floor_at(cx, cz)
+            .or_else(|| self.cell(x, z).map(Cell::floor))
+            .unwrap_or(0);
+        (cx, floor, cz)
+    }
+
+    /// A world position counted from the grid's corner, in 64 bits so that no position overflows.
+    fn corner_offset(&self, x: i32, z: i32) -> (i64, i64) {
+        let half = i64::from(CELL_SIZE / 2);
+        (
+            i64::from(x) + i64::from(self.width) * half,
+            i64::from(z) + i64::from(self.depth) * half,
+        )
+    }
+
+    /// Which cell, (x, z), is under a world position.
+    pub fn locate(&self, x: i32, z: i32) -> Option<(u16, u16)> {
+        let (gx, gz) = self.corner_offset(x, z);
+        let size = i64::from(CELL_SIZE);
+        let column = u16::try_from(gx.div_euclid(size)).ok()?;
+        let row = u16::try_from(gz.div_euclid(size)).ok()?;
+        (column < self.width && row < self.depth).then_some((column, row))
+    }
+
+    /// The cell under a world position, and the position inside it (0 to 511 along x and z).
+    pub fn cell_at(&self, x: i32, z: i32) -> Option<(&Cell, i32, i32)> {
+        let (column, row) = self.locate(x, z)?;
+        let (gx, gz) = self.corner_offset(x, z);
+        let size = i64::from(CELL_SIZE);
+        // Below CELL_SIZE, so it fits.
+        Some((
+            self.cell(column, row)?,
+            gx.rem_euclid(size) as i32,
+            gz.rem_euclid(size) as i32,
+        ))
+    }
+
+    /// A cell to change, as a door does when it opens and closes.
+    pub fn cell_mut(&mut self, x: u16, z: u16) -> Option<&mut Cell> {
+        if x >= self.width || z >= self.depth {
+            return None;
+        }
+        self.cells
+            .get_mut(usize::from(z) * usize::from(self.width) + usize::from(x))
+    }
+
+    /// The floor's height at a world position: the cell's floor, a step higher on the raised half of a half
+    /// step, along the slope on a ramp. `None` outside the grid.
+    pub fn floor_at(&self, x: i32, z: i32) -> Option<i32> {
+        let (cell, lx, lz) = self.cell_at(x, z)?;
+        let half = CELL_SIZE / 2;
+        let rise = match cell.kind() {
+            // Half steps: one half of the cell is 128 higher.
+            45 if lz > half => 128,
+            46 if lx <= half => 128,
+            47 if lx > half => 128,
+            48 if lz <= half => 128,
+            // Ramps, 128 across the cell: up along +z, down along +x, up along +x, down along +z.
+            49 | 53 => lz / 4,
+            50 | 54 => (CELL_SIZE - lx) / 4 - 128,
+            51 | 55 => lx / 4,
+            52 | 56 => (CELL_SIZE - lz) / 4 - 128,
+            _ => 0,
+        };
+        Some(cell.floor() + rise)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Map<'a> {
+    pub grid: Grid,
+    /// The player's start cell, (x, z).
+    pub start: (u16, u16),
+    pub vertices: Vec<Vertex>,
+    /// The faces, without the all -1 one that ends them.
+    pub faces: Vec<Face>,
+    /// The header's remaining bytes (12 to 36): counts of the tables after the grid.
+    pub counts: [u8; 24],
+    /// The tables after the grid, not decoded yet.
+    pub tables: &'a [u8],
+}
+
+/// One record of the doors table, 8 bytes. Byte 5 is filled in by the game with the floor of the door's cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Door {
+    /// The cell the door is placed from, (x, z). It closes that cell, the one before it and the two after it along
+    /// its line ([`Door::cells`]).
+    pub cell: (u8, u8),
+    /// 64: open when the level starts.
+    pub flags: u8,
+    /// How long the door stays open, in fours of the game's ticks (30 a second; 90 ticks at least); 0: it stays
+    /// open once opened.
+    pub hold: u8,
+    /// Switch presses the door needs before it opens; 0: none.
+    pub lock: u8,
+    /// Which way the door faces, in eighths of a turn: 0, 2, 4 or 6.
+    pub rotation: u8,
+    /// Its model: chunk `Dnnn` of the level file ([`LevelFile::door_model`]).
+    pub model: u8,
+}
+
+impl Door {
+    pub fn starts_open(&self) -> bool {
+        self.flags & 64 != 0
+    }
+
+    /// Whether the door's cells run along z (it is walked through along x).
+    pub fn along_z(&self) -> bool {
+        self.rotation & 2 != 0
+    }
+
+    /// The four cells the door closes, (x, z), those outside the grid left out.
+    pub fn cells(&self, grid: &Grid) -> Vec<(u16, u16)> {
+        let (x, z) = (i32::from(self.cell.0), i32::from(self.cell.1));
+        (-1..=2)
+            .map(|o| {
+                if self.along_z() {
+                    (x, z + o)
+                } else {
+                    (x + o, z)
+                }
+            })
+            .filter_map(|(x, z)| Some((u16::try_from(x).ok()?, u16::try_from(z).ok()?)))
+            .filter(|&(x, z)| x < grid.width && z < grid.depth)
+            .collect()
+    }
+
+    /// The door's middle in the world, (x, z): on the line between its cell and the next one along it.
+    pub fn centre(&self, grid: &Grid) -> (i32, i32) {
+        let (x, _, z) = grid.cell_centre(u16::from(self.cell.0), u16::from(self.cell.1));
+        let half = CELL_SIZE / 2;
+        if self.along_z() {
+            (x, z + half)
+        } else {
+            (x + half, z)
+        }
+    }
+}
+
+impl Map<'_> {
+    /// The doors table. It follows four other tables: the header counts say how long each is (8, 20, 8 and 16
+    /// bytes a record).
+    pub fn doors(&self) -> Result<Vec<Door>> {
+        let word =
+            |at: usize| usize::from(u16::from_le_bytes([self.counts[at], self.counts[at + 1]]));
+        // Header bytes 12, 14, 16, 18 and 20, as offsets into `counts`.
+        let at = usize::from(self.counts[0]) * 8 + word(2) * 20 + word(4) * 8 + word(6) * 16;
+        let count = word(8);
+        let end = at + count * 8;
+        let records = self.tables.get(at..end).ok_or_else(|| {
+            Error::new(format!(
+                "{count} doors from byte {at} of the tables after the grid need {end} bytes, there are {}",
+                self.tables.len()
+            ))
+        })?;
+        Ok(records
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|r| Door {
+                cell: (r[0], r[1]),
+                flags: r[2],
+                hold: r[3],
+                lock: r[4],
+                rotation: r[6],
+                model: r[7],
+            })
+            .collect())
+    }
+}
+
+/// A model (`OBJ1`), such as a door: faces as in the map, then vertices, in its own coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    pub vertices: Vec<Vertex>,
+    pub faces: Vec<Face>,
+}
+
+/// Reads a model: `OBJ1`, 8 bytes not read, the face count and the vertex count (32-bit each), the faces (20 bytes
+/// each, as in the map, with the top bit of flags and light left out), then the vertices (8 bytes each).
+pub fn parse_model(data: &[u8]) -> Result<Model> {
+    if data.get(..4) != Some(b"OBJ1") {
+        return Err(Error::new("not an OBJ1 model"));
+    }
+    let face_count = u32le(data, 12)? as usize;
+    let vertex_count = u32le(data, 16)? as usize;
+    let needed = 20 + face_count as u64 * FACE as u64 + vertex_count as u64 * VERTEX as u64;
+    if needed != data.len() as u64 {
+        return Err(Error::new(format!(
+            "{face_count} faces and {vertex_count} vertices need {needed} bytes, the model has {}",
+            data.len()
+        )));
+    }
+    let faces_at = 20;
+    let vertices_at = faces_at + face_count * FACE;
+    let faces = data[faces_at..vertices_at]
+        .as_chunks::<FACE>()
+        .0
+        .iter()
+        .map(|f| {
+            let corner =
+                |c: usize| i32::from_le_bytes([f[c * 4], f[c * 4 + 1], f[c * 4 + 2], f[c * 4 + 3]]);
+            Face {
+                vertices: [corner(0), corner(1), corner(2), corner(3)],
+                texture: u16::from_le_bytes([f[16], f[17]]),
+                flags: f[18] & 127,
+                light: f[19] & 127,
+            }
+        })
+        .collect();
+    let vertices = data[vertices_at..]
+        .as_chunks::<VERTEX>()
+        .0
+        .iter()
+        .map(|v| Vertex {
+            x: i16::from_le_bytes([v[0], v[1]]),
+            y: i16::from_le_bytes([v[2], v[3]]),
+            z: i16::from_le_bytes([v[4], v[5]]),
+        })
+        .collect();
+    Ok(Model { vertices, faces })
+}
+
+/// Reads a `MAP0` chunk. Faces are checked when used ([`Face::corners`]): one damaged face does not lose the level.
+pub fn parse_map(map: &[u8]) -> Result<Map<'_>> {
+    if map.len() < HEADER {
+        return Err(Error::new(format!(
+            "{} bytes, shorter than the {HEADER}-byte header",
+            map.len()
+        )));
+    }
+    let word = |at| u16le(map, at).map(usize::from);
+    let (vertex_count, face_count) = (word(0)?, word(2)?);
+    let (width, depth) = (u16le(map, 4)?, u16le(map, 6)?);
+    // In 64 bits: a 65535 × 65535 grid does not fit a 32-bit size.
+    let needed = HEADER as u64
+        + vertex_count as u64 * VERTEX as u64
+        + face_count as u64 * FACE as u64
+        + u64::from(width) * u64::from(depth) * CELL as u64;
+    if needed > map.len() as u64 {
+        return Err(Error::new(format!(
+            "{vertex_count} vertices, {face_count} faces and {width}×{depth} cells need {needed} bytes, the map has {}",
+            map.len()
+        )));
+    }
+    let vertices_at = HEADER;
+    let faces_at = vertices_at + vertex_count * VERTEX;
+    let cells_at = faces_at + face_count * FACE;
+    let tables_at = needed as usize; // no more than the map's length
+    let signed = |at: usize| u16le(map, at).map(|v| v as i16);
+    let vertices = (0..vertex_count)
+        .map(|i| {
+            let at = vertices_at + i * VERTEX;
+            Ok(Vertex {
+                x: signed(at)?,
+                y: signed(at + 2)?,
+                z: signed(at + 4)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut faces = (0..face_count)
+        .map(|i| {
+            let at = faces_at + i * FACE;
+            let corner = |c: usize| u32le(map, at + c * 4).map(|v| v as i32);
+            Ok(Face {
+                vertices: [corner(0)?, corner(1)?, corner(2)?, corner(3)?],
+                texture: u16le(map, at + 16)?,
+                flags: map[at + 18],
+                light: map[at + 19],
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    match faces.pop() {
+        None => {
+            return Err(Error::new(
+                "no faces: not even the all -1 face that ends them",
+            ));
+        }
+        Some(last) if last.vertices != [-1; 4] => {
+            return Err(Error::new(format!(
+                "face {} (byte {}) should be the all -1 face that ends the faces, it names vertices {:?}",
+                face_count - 1,
+                faces_at + (face_count - 1) * FACE,
+                last.vertices
+            )));
+        }
+        Some(_) => {}
+    }
+    let cells = map[cells_at..tables_at]
+        .as_chunks::<CELL>()
+        .0
+        .iter()
+        .map(|c| Cell(*c))
+        .collect();
+    let start = (u16le(map, 8)?, u16le(map, 10)?);
+    if start.0 >= width || start.1 >= depth {
+        return Err(Error::new(format!(
+            "the start cell {start:?} is outside the {width}×{depth} grid"
+        )));
+    }
+    Ok(Map {
+        grid: Grid {
+            width,
+            depth,
+            cells,
+        },
+        start,
+        vertices,
+        faces,
+        counts: map[12..HEADER].try_into().expect("24 bytes"),
+        tables: &map[tables_at..],
+    })
+}
+
+/// Builds small maps, for tests (here and in other crates).
+pub mod build {
+    /// Adds a doors table (8-byte records) to a map made by [`map`], which has no other tables.
+    pub fn doors(map: &mut Vec<u8>, records: &[[u8; 8]]) {
+        map[20..22].copy_from_slice(&(records.len() as u16).to_le_bytes());
+        map.extend(records.iter().flatten());
+    }
+
+    /// An `OBJ1` model.
+    pub fn model(vertices: &[[i16; 3]], faces: &[([i32; 4], u16, u8)]) -> Vec<u8> {
+        let mut out = b"OBJ1".to_vec();
+        out.extend([0; 8]);
+        out.extend((faces.len() as u32).to_le_bytes());
+        out.extend((vertices.len() as u32).to_le_bytes());
+        for (corners, texture, flags) in faces {
+            for c in corners {
+                out.extend(c.to_le_bytes());
+            }
+            out.extend(texture.to_le_bytes());
+            out.extend([*flags, 0]);
+        }
+        for v in vertices {
+            for c in v {
+                out.extend(c.to_le_bytes());
+            }
+            out.extend([0, 0]);
+        }
+        out
+    }
+
+    /// A `MAP0` with the given vertices and faces (corners, texture, flags; the all -1 face is added), a `width`
+    /// × `depth` grid of empty cells and the start cell (0, 0).
+    pub fn map(
+        vertices: &[[i16; 3]],
+        faces: &[([i32; 4], u16, u8)],
+        width: u16,
+        depth: u16,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        for v in [vertices.len() as u16, faces.len() as u16 + 1, width, depth] {
+            out.extend(v.to_le_bytes());
+        }
+        out.resize(36, 0);
+        for v in vertices {
+            for c in v {
+                out.extend(c.to_le_bytes());
+            }
+            out.extend([0, 0]);
+        }
+        for (corners, texture, flags) in faces.iter().chain([&([-1; 4], 0xffff, 0xff)]) {
+            for c in corners {
+                out.extend(c.to_le_bytes());
+            }
+            out.extend(texture.to_le_bytes());
+            out.extend([*flags, 0]);
+        }
+        let mut cell = [0u8; 16];
+        cell[..4].copy_from_slice(&(-1i32).to_le_bytes());
+        for _ in 0..usize::from(width) * usize::from(depth) {
+            out.extend(cell);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,5 +559,159 @@ mod tests {
         assert_eq!(level.map, &[1, 2, 3, 4]);
         assert_eq!(level.extra.len(), 1);
         assert!(parse(&iff::build(b"0000", &[(b"D000", &[5])])).is_err());
+    }
+
+    #[test]
+    fn reads_vertices_faces_and_cells() {
+        let vertices = [[0, 0, 0], [512, 0, 0], [512, 0, 512], [-512, 1024, 0]];
+        let faces = [
+            ([0, 1, 2, 3], 7, 2),
+            ([0, 1, 2, -1], 1, 0),
+            ([0, -1, 9, -1], 0, 0),
+        ];
+        let mut data = build::map(&vertices, &faces, 2, 3);
+        let cell = |x: usize, z: usize| 36 + 4 * 8 + 4 * 20 + (z * 2 + x) * 16;
+        data[cell(1, 2)..cell(1, 2) + 4].copy_from_slice(&1i32.to_le_bytes());
+        data[cell(1, 2) + 11] = 4;
+        data[cell(1, 2) + 13] = 40;
+        data[8] = 1;
+        data[10] = 2;
+        let map = parse_map(&data).unwrap();
+        assert_eq!(
+            map.vertices[3],
+            Vertex {
+                x: -512,
+                y: 1024,
+                z: 0
+            }
+        );
+        assert_eq!(map.faces.len(), 3);
+        assert_eq!(map.faces[0].texture, 7);
+        assert_eq!(map.faces[0].corners(4), Some(([0, 1, 2, 3], 4)));
+        assert_eq!(map.faces[1].corners(4), Some(([0, 1, 2, 0], 3)));
+        assert_eq!(map.faces[2].corners(4), None);
+        assert_eq!(map.faces[0].corners(3), None);
+        assert_eq!(map.start, (1, 2));
+        let start = map.grid.cell(1, 2).unwrap();
+        assert_eq!(
+            (start.face(), start.floor(), start.ceiling()),
+            (Some(1), 128, 1280)
+        );
+        assert_eq!(map.grid.cell(0, 0).unwrap().face(), None);
+        assert_eq!(map.grid.cell(2, 0), None);
+        assert_eq!(map.grid.cell_centre(1, 2), (256, 128, 512));
+        // The grid is centred on 0: x runs from -512 to 512, z from -768 to 768.
+        assert_eq!(
+            map.grid.cell_at(256, 512).map(|(c, x, z)| (*c, x, z)),
+            Some((*start, 256, 256))
+        );
+        assert!(map.grid.cell_at(512, 0).is_none());
+        assert!(map.grid.cell_at(0, -769).is_none());
+        assert!(map.grid.cell_at(i32::MAX, i32::MIN).is_none());
+        assert!(map.grid.floor_at(i32::MIN, i32::MAX).is_none());
+        assert_eq!(map.grid.floor_at(300, 600), Some(128));
+        // A ceiling left at 0 is 1536 above the floor.
+        let mut low = *start;
+        low.0[13] = 0;
+        assert_eq!(low.ceiling(), 128 + 1536);
+    }
+
+    #[test]
+    fn raises_half_steps_and_ramps() {
+        let mut data = build::map(&[[0, 0, 0]], &[], 1, 1);
+        let cell = 36 + 8 + 20;
+        data[cell + 11] = 2; // floor 64
+        let mut floor = |kind: u8, x: i32, z: i32| {
+            data[cell + 10] = kind;
+            let map = parse_map(&data).unwrap();
+            // Cell (0, 0) of a 1×1 grid spans -256 to 256: local 0 is world -256.
+            map.grid.floor_at(x - 256, z - 256).unwrap()
+        };
+        assert_eq!(floor(0, 100, 400), 64);
+        assert_eq!((floor(45, 0, 300), floor(45, 0, 200)), (192, 64));
+        assert_eq!((floor(46, 200, 0), floor(46, 300, 0)), (192, 64));
+        assert_eq!((floor(49, 0, 0), floor(49, 0, 400)), (64, 164));
+        assert_eq!((floor(51, 0, 0), floor(51, 400, 0)), (64, 164));
+        assert_eq!((floor(50, 0, 0), floor(50, 400, 0)), (64, -36));
+        assert_eq!((floor(52, 0, 0), floor(52, 0, 400)), (64, -36));
+        // The centre of a half step stands on its raised half.
+        data[cell + 10] = 46;
+        assert_eq!(
+            parse_map(&data).unwrap().grid.cell_centre(0, 0),
+            (0, 192, 0)
+        );
+    }
+
+    #[test]
+    fn reads_doors_and_their_models() {
+        let mut data = build::map(&[[0, 0, 0]], &[], 6, 6);
+        // Cell (2, 3), open at the start, along z, model 1; then one along x.
+        build::doors(
+            &mut data,
+            &[[2, 3, 64, 15, 1, 0, 2, 1], [1, 1, 0, 0, 0, 0, 4, 0]],
+        );
+        let floor = cells_at(&data) + (3 * 6 + 2) * 16 + 11;
+        data[floor] = 4;
+        let map = parse_map(&data).unwrap();
+        let doors = map.doors().unwrap();
+        assert_eq!(doors.len(), 2);
+        let door = doors[0];
+        assert!(door.starts_open() && door.along_z());
+        assert_eq!(
+            (door.cell, door.hold, door.lock, door.model),
+            ((2, 3), 15, 1, 1)
+        );
+        assert_eq!(door.cells(&map.grid), [(2, 2), (2, 3), (2, 4), (2, 5)]);
+        // Cell (2, 3) of a 6×6 grid is centred on (-256, 256); the door's middle is 256 further along z.
+        assert_eq!(door.centre(&map.grid), (-256, 512));
+        let other = doors[1];
+        assert!(!other.starts_open() && !other.along_z());
+        assert_eq!(other.cells(&map.grid), [(0, 1), (1, 1), (2, 1), (3, 1)]);
+        assert_eq!(other.centre(&map.grid), (-512, -768));
+
+        let model = build::model(
+            &[[1, 2, 3], [4, 5, 6], [7, 8, 9]],
+            &[([0, 1, 2, -1], 7, 130)],
+        );
+        let read = parse_model(&model).unwrap();
+        assert_eq!(read.vertices[2], Vertex { x: 7, y: 8, z: 9 });
+        assert_eq!(
+            (
+                read.faces[0].vertices,
+                read.faces[0].texture,
+                read.faces[0].flags
+            ),
+            ([0, 1, 2, -1], 7, 2)
+        );
+        assert!(parse_model(&model[..model.len() - 1]).is_err());
+        assert!(parse_model(b"OBJ2").is_err());
+
+        // A table that runs past the end.
+        let mut short = build::map(&[[0, 0, 0]], &[], 1, 1);
+        build::doors(&mut short, &[[0; 8]]);
+        short.truncate(short.len() - 1);
+        assert!(parse_map(&short).unwrap().doors().is_err());
+    }
+
+    fn cells_at(map: &[u8]) -> usize {
+        let word = |at: usize| usize::from(u16::from_le_bytes([map[at], map[at + 1]]));
+        36 + word(0) * 8 + word(2) * 20
+    }
+
+    #[test]
+    fn rejects_damaged_maps() {
+        let good = build::map(&[[0, 0, 0]], &[], 1, 1);
+        assert!(parse_map(&good).is_ok());
+        assert!(parse_map(&good[..good.len() - 1]).is_err());
+        assert!(parse_map(&good[..20]).is_err());
+        let mut no_end = good.clone();
+        no_end[36 + 8] = 0; // the terminator's first corner
+        assert!(parse_map(&no_end).is_err());
+        let mut outside = good.clone();
+        outside[8] = 1; // start x = width
+        assert!(parse_map(&outside).is_err());
+        let mut huge = good;
+        huge[0..8].copy_from_slice(&[0xff; 8]);
+        assert!(parse_map(&huge).is_err());
     }
 }

@@ -151,14 +151,22 @@ fn rects(data: &[u8]) -> Result<Vec<Rect>> {
         .collect()
 }
 
-/// A 15-bit colour (5 bits each of red, green and blue, from the low bits up) as RGBA. Colour 0 is transparent.
+/// The colour the PC release keys out: magenta (red and blue full, no green). Black is drawn as black.
+pub const TRANSPARENT: u16 = 0x7c1f;
+
+/// A 15-bit colour (5 bits each of red, green and blue, from the low bits up) as RGBA, [`TRANSPARENT`] with
+/// alpha 0.
 pub fn rgba(color: u16) -> [u8; 4] {
     let expand = |v: u16| ((v << 3) | (v >> 2)) as u8;
     [
         expand(color & 31),
         expand((color >> 5) & 31),
         expand((color >> 10) & 31),
-        if color == 0 { 0 } else { 255 },
+        if color & 0x7fff == TRANSPARENT {
+            0
+        } else {
+            255
+        },
     ]
 }
 
@@ -189,7 +197,12 @@ mod tests {
     fn reads_an_8_bit_page() {
         let mut page = vec![0u8; 65536];
         page[1] = 7;
-        let clut = palette(1, 256, |i| if i == 7 { 31 } else { 0 });
+        page[2] = 8;
+        let clut = palette(1, 256, |i| match i {
+            7 => 31,
+            8 => TRANSPARENT,
+            _ => 0,
+        });
         let bx = [1, 0, 10, 20, 15, 31, 0, 0, 0, 0];
         let data = iff::build(
             b"PSXT",
@@ -214,8 +227,9 @@ mod tests {
             }]
         );
         let pixels = page.to_rgba(0);
-        assert_eq!(&pixels[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&pixels[0..4], &[0, 0, 0, 255]);
         assert_eq!(&pixels[4..8], &[255, 0, 0, 255]);
+        assert_eq!(pixels[11], 0);
     }
 
     #[test]
@@ -252,7 +266,9 @@ mod tests {
     fn colours_expand_to_full_range() {
         assert_eq!(rgba(0x7fff), [255, 255, 255, 255]);
         assert_eq!(rgba(31 << 10), [0, 0, 255, 255]);
-        assert_eq!(rgba(0)[3], 0);
+        assert_eq!(rgba(0), [0, 0, 0, 255]);
+        assert_eq!(rgba(TRANSPARENT)[3], 0);
+        assert_eq!(rgba(TRANSPARENT | 0x8000)[3], 0);
     }
 
     #[test]
