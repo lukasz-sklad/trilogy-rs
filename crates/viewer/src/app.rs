@@ -990,20 +990,21 @@ impl App {
         if levels.is_empty() {
             bail!("no levels of the game are in it");
         }
-        // The level and cell the command line asked for, in the first copy chosen; one it does not have, the first.
-        let wanted = std::mem::take(&mut self.wanted);
-        let current = find_level(&levels, wanted.level.as_deref()).unwrap_or_else(|error| {
+        // The level and cell the command line asked for, in the first copy that opens; one it does not have, the
+        // first. A copy that does not open leaves them for the next.
+        let current = find_level(&levels, self.wanted.level.as_deref()).unwrap_or_else(|error| {
             note(&format!("{error:#}: at the first level"));
             0
         });
         let mut viewer = Viewer::new(game, levels, current)?;
-        if let Some(cell) = wanted.cell {
+        if let Some(cell) = self.wanted.cell {
             viewer.go_to(cell);
         }
         viewer.copy = Some(path.to_owned());
         if let Some(gpu) = &mut self.gpu {
             gpu.renderer.load(&gpu.device, &gpu.queue, &viewer.scene)?;
         }
+        self.wanted = Wanted::default();
         note(&format!("opened {}", path.display()));
         self.viewer = Some(viewer);
         self.last_frame = Instant::now();

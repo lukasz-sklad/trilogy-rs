@@ -190,7 +190,8 @@ mod desktop {
     /// Draws one frame of a level without a window and writes it as a PNG.
     fn screenshot(args: &Args, scene: &mut Scene, out: &Path) -> Result<()> {
         let offscreen = Offscreen::new(args.size)?;
-        let mut camera = match args.cell {
+        // --at, when given, says where the camera is, and the cell is not used.
+        let mut camera = match args.cell.filter(|_| args.at.is_none()) {
             Some(cell) => Camera::at_cell(scene, cell).unwrap_or_else(|| {
                 note(&format!(
                     "the level has no cell {},{} (it has {}×{}): drawn from the start",
