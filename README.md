@@ -110,6 +110,17 @@ które pobierają tylko zmienione części pliku.
 
 Budowanie u siebie: `packaging/appimage.sh` (potrzebny `curl`: skrypt raz pobiera `appimagetool`).
 
+### AppImage z Twoją grą
+
+Gdy gra działa z AppImage, menu (O albo ☰) ma wiersz *Stwórz AppImage z grą*. Zapisuje on obok plik
+`trilogy-rs-with-game-x86_64.AppImage`, w którym jest ten sam program i pliki Twojej kopii gry, więc do grania wystarczy
+już tylko on (dobry do Steama: jedna pozycja, bez szukania płyty). To samo bez okna:
+`./trilogy-rs-WERSJA-x86_64.AppImage --make-appimage [ścieżka/do/kopii]`.
+
+Ten plik jest tylko dla Ciebie: jest w nim Twoja kopia gry, więc nie udostępniaj go nikomu i nigdzie go nie wysyłaj.
+Narzędzia do aktualizacji AppImage go nie zmienią (usuwamy z niego informację o aktualizacjach, żeby nie podmieniły go na
+wersję bez gry). Nową wersję robi się tak samo: z nowego AppImage bez gry.
+
 ## W przeglądarce internetowej
 
 Ta sama przeglądarka poziomów działa na stronie **https://lukasz-sklad.github.io/trilogy-rs/**. Wybierasz tam obraz

@@ -1,11 +1,13 @@
 //! Where the game's files come from: a folder, a CD image (ISO 9660 with 2048-byte sectors, such as `.iso` or
-//! the `.dmg` of digital releases, or raw 2352-byte sectors), its cue sheet, or files held in memory (the
-//! browser). Paths are upper case with `/` separators, as on the CD: `CD/SECT11/L111LEV.MAP`.
+//! the `.dmg` of digital releases, or raw 2352-byte sectors), its cue sheet, the files packed at the end of a file
+//! (an AppImage with the game in it), or files held in memory (the browser). Paths are upper case with `/`
+//! separators, as on the CD: `CD/SECT11/L111LEV.MAP`.
 
 pub mod cue;
 pub mod dir;
 pub mod iso;
 pub mod memory;
+pub mod pack;
 
 use std::fs::File;
 use std::io::{self, BufReader, Read};
@@ -104,10 +106,15 @@ impl Source for GameData {
     }
 }
 
-/// Opens a folder, a CD image or a cue sheet (recognised by its contents, whatever its extension).
+/// Opens a folder, a CD image, a cue sheet or a file with the game packed at its end (recognised by their
+/// contents, whatever the extension).
 pub fn open(path: &Path) -> io::Result<Box<dyn Source>> {
     if path.is_dir() {
         return Ok(Box::new(dir::DirSource::open(path)?));
+    }
+    let file = BufReader::new(File::open(path)?);
+    if let Some(pack) = pack::PackSource::find(file, path.display().to_string())? {
+        return Ok(Box::new(pack));
     }
     let mut head = Vec::new();
     File::open(path)?.take(64 * 1024).read_to_end(&mut head)?;
