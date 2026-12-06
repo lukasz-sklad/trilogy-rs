@@ -44,7 +44,12 @@ cargo run --release -p trilogy-tools -- cat DANE SECT11/L111LEV.MAP > out/L111LE
 ```sh
 cargo run --release -p trilogy-viewer -- DANE                # od pierwszego poziomu
 cargo run --release -p trilogy-viewer -- DANE --level 311    # wybrany poziom
+cargo run --release -p trilogy-viewer                        # kopia znaleziona sama albo zapamiętana
 ```
+
+Bez podanej ścieżki program sam szuka Twojej kopii: najpierw tej użytej ostatnio, potem na Pulpicie, w Pobranych,
+Dokumentach i `~/Games`, w reszcie katalogu domowego, na karcie pamięci i pendrive'ach. Znalezioną albo podaną ścieżkę
+zapamiętuje w `~/.config/trilogy-rs/game`.
 
 Sterowanie: kliknięcie w okno włącza rozglądanie myszą (Esc je wyłącza, drugi Esc zamyka okno); W A S D albo
 strzałki: ruch (strzałki w lewo i w prawo obracają, gdy mysz nie jest przechwycona); Shift: szybciej; Spacja:
@@ -85,6 +90,17 @@ Tytuł okna podaje numer poziomu, tryb i komórkę, w której się stoi (przydaj
 Bez okna, do porównywania i testów: `--screenshot plik.png [--at x,y,z] [--look yaw,pitch] [--walk sekundy]
 [--size 1280x720]` (`--walk` idzie naprzód, otwiera drzwi i wysyła windy po drodze; w tym czasie biegną też
 światła i animacje).
+
+## AppImage (Linux, SteamOS)
+
+Cały program w jednym pliku `trilogy-rs-WERSJA-x86_64.AppImage`, do pobrania z
+[GitHub Releases](https://github.com/lukasz-sklad/trilogy-rs/releases). Nie zawiera gry. Po pobraniu nadaj mu prawo
+uruchamiania (`chmod +x` albo we właściwościach pliku) i uruchom: Twoją kopię znajdzie sam, tak jak wyżej, albo podaj
+jej ścieżkę po nazwie pliku. Do Steama (także w trybie gry) dodaje się go przez *Gry → Dodaj grę spoza Steam do
+biblioteki…*. Aktualizuje się z GitHub Releases narzędziami do AppImage (na przykład Gear Lever albo AppImageUpdate),
+które pobierają tylko zmienione części pliku.
+
+Budowanie u siebie: `packaging/appimage.sh` (potrzebny `curl`: skrypt raz pobiera `appimagetool`).
 
 ## W przeglądarce internetowej
 

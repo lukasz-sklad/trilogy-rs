@@ -1,0 +1,55 @@
+# AppImage dla Linuksa (także SteamOS). Przy tagu wersji (v0.1.0) publikuje go w GitHub Releases razem z plikiem
+# .zsync, z którego AppImage sam się aktualizuje. W pull requestach, które zmieniają pakowanie, tylko go buduje
+# (do pobrania z zakładki Actions jako artefakt). AppImage nie zawiera gry.
+name: AppImage
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  appimage:
+    name: AppImage (Linux x86_64)
+    # Starsza glibc niż na SteamOS i innych dystrybucjach: zbudowany tu program uruchomi się na nowszych.
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Pady (gilrs) potrzebują nagłówków libudev; rsvg-convert robi z ikony SVG PNG, którego chce AppImage.
+      - run: sudo apt-get update && sudo apt-get install -y libudev-dev librsvg2-bin
+      - uses: Swatinem/rust-cache@v2
+      - name: Wersja z tagu zgodna z Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          test "${GITHUB_REF_NAME#v}" = "$version" || {
+            echo "tag $GITHUB_REF_NAME, a w Cargo.toml wersja $version" >&2
+            exit 1
+          }
+      - run: packaging/appimage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trilogy-rs-appimage
+          path: |
+            target/appimage/*.AppImage
+            target/appimage/*.zsync
+      - name: Wydanie w GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" --title "trilogy-rs $GITHUB_REF_NAME" --generate-notes
+          target/appimage/*.AppImage target/appimage/*.zsync

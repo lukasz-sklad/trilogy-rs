@@ -5,6 +5,9 @@
 fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
+mod locate;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod desktop {
     use std::path::PathBuf;
 
@@ -20,7 +23,9 @@ mod desktop {
     #[derive(Parser)]
     #[command(name = "trilogy-viewer", version)]
     struct Args {
-        data: PathBuf,
+        /// Your copy of the game. Left out: the one used last, or one found in your home folder or on a memory
+        /// card or USB drive (and remembered).
+        data: Option<PathBuf>,
         /// The level to open, by its number (111 is the first)
         #[arg(long)]
         level: Option<String>,
@@ -177,10 +182,18 @@ mod desktop {
 
     pub fn main() -> Result<()> {
         let args = Args::parse();
-        let mut game = trilogy_vfs::open_game(&args.data)?;
+        let data = match &args.data {
+            Some(path) => path.clone(),
+            None => crate::locate::game()?,
+        };
+        let mut game = trilogy_vfs::open_game(&data)?;
         let levels = app::levels(&game);
         let current = app::find_level(&levels, args.level.as_deref())
             .with_context(|| format!("in {}", trilogy_vfs::Source::describe(&game)))?;
+        // A copy given by hand is the one to open next time without it.
+        if args.data.is_some() && !levels.is_empty() {
+            crate::locate::remember(&data);
+        }
         if let Some(out) = &args.screenshot {
             let mut scene = app::load_scene(&mut game, &levels[current])?;
             return screenshot(&args, &mut scene, out);

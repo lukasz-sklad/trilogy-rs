@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=trilogy-rs
+GenericName=Level viewer
+GenericName[pl]=Przeglądarka poziomów
+Comment=Walk through the levels of your own copy of Alien Trilogy (1996)
+Comment[pl]=Spacer po poziomach Twojej własnej kopii Alien Trilogy (1996)
+Exec=trilogy-viewer %f
+Icon=trilogy-rs
+Terminal=false
+Categories=Game;
