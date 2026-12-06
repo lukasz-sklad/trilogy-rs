@@ -323,16 +323,16 @@ mod desktop {
             .saves
             .then(|| app::read_saves(game, &levels[here], true))
             .flatten();
-        let picture = match briefing {
-            _ if let Some(mut screen) = saves => screen.draw(args.size),
+        let picture = match (saves, briefing) {
+            (Some(mut screen), _) => screen.draw(args.size),
             // Up, and the level loaded: a key awaited.
-            Some(mut briefing) => {
+            (None, Some(mut briefing)) => {
                 briefing.run(1.0);
                 briefing.draw(args.size);
                 briefing.loaded();
                 briefing.draw(args.size)
             }
-            None => hud.draw(Some(hud::Status::of(&scene.inventory)), args.size),
+            (None, None) => hud.draw(Some(hud::Status::of(&scene.inventory)), args.size),
         };
         if let Some(picture) = picture {
             layer.write(&offscreen.device, &offscreen.queue, &picture);

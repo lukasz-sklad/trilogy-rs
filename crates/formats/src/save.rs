@@ -77,8 +77,12 @@ impl Saved {
 
     /// What 20 bytes of a password hold, if their sum is right (0x3f120).
     pub fn from_packet(p: &[u8; PACKET]) -> Result<Self> {
-        if sum(p) != p[5] {
-            return Err(Error::new("the saved game's sum is wrong"));
+        let sum = sum(p);
+        if sum != p[5] {
+            return Err(Error::new(format!(
+                "the saved game's sum is {:#04x}, its bytes add up to {sum:#04x}",
+                p[5]
+            )));
         }
         let word = |at: usize| u16::from_le_bytes([p[at], p[at + 1]]);
         Ok(Self {
@@ -127,10 +131,11 @@ pub fn password(packet: &[u8; PACKET]) -> [u8; 32] {
 pub fn from_password(letters: &[u8; 32]) -> Result<[u8; PACKET]> {
     let mut packet = [0u8; PACKET];
     for (group, &letter) in letters.iter().enumerate() {
-        let value = ALPHABET
-            .iter()
-            .position(|&a| a == letter)
-            .ok_or_else(|| Error::new("the saved game has a letter that is no password's"))?;
+        let value = ALPHABET.iter().position(|&a| a == letter).ok_or_else(|| {
+            Error::new(format!(
+                "the saved game's letter {group} is {letter:#04x}, no password's"
+            ))
+        })?;
         for bit in 0..5 {
             let at = group * 5 + bit;
             packet[at / 8] |= (((value >> (4 - bit)) & 1) as u8) << (7 - at % 8);
@@ -162,7 +167,10 @@ pub fn read(file: &[u8]) -> Result<Slot> {
     }
     let mut skip = usize::from(file[NAME_SIZE]);
     if skip >= SKIPS.len() {
-        return Err(Error::new("the saved game's letters start nowhere"));
+        return Err(Error::new(format!(
+            "the saved game's letters start at place {skip} of {} (byte {NAME_SIZE})",
+            SKIPS.len()
+        )));
     }
     let mut at = NAME_SIZE + 1;
     let mut letters = [0u8; 32];

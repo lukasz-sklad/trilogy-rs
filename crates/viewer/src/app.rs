@@ -660,6 +660,14 @@ async fn connect(window: Arc<Window>) -> Result<Gpu> {
     })
 }
 
+/// A mission about to start: its level, what the player carries into it, and the game's settings a loaded game
+/// brings (taken once the level is open).
+struct Next {
+    index: usize,
+    inventory: Inventory,
+    settings: Option<u8>,
+}
+
 /// A copy of the game, and the level of it shown.
 struct Viewer {
     game: GameData,
@@ -694,8 +702,8 @@ struct Viewer {
     begun: bool,
     /// The briefing of the mission about to begin, while it is shown: the level waits for it.
     briefing: Option<Briefing>,
-    /// The level the briefing is before, and what the player has in it, while it is still to be loaded.
-    next: Option<(usize, Option<Inventory>)>,
+    /// The mission the briefing is before, while its level is still to be loaded.
+    next: Option<Next>,
     /// The screen where games are saved and loaded, while it is open: the level waits behind it.
     saves: Option<saves::Screen>,
     /// The game's settings, as a saved game brings them, for the games saved after it.
@@ -770,19 +778,34 @@ impl Viewer {
             &self.entry,
         );
         if let Some((index, inventory)) = after {
-            self.start_mission(index, inventory, gpu);
+            let next = Next {
+                index,
+                inventory,
+                settings: None,
+            };
+            self.start_mission(next, gpu);
         }
     }
 
-    /// Starts the mission of level `index` with `inventory`: the level loads under its briefing
-    /// ([`Viewer::run_briefing`]), or at once when it has none.
-    fn start_mission(&mut self, index: usize, inventory: Inventory, gpu: Option<&mut Gpu>) {
-        self.briefing = read_briefing(&mut self.game, &self.campaign, &self.levels[index]);
+    /// Starts mission `next`: its level loads under its briefing ([`Viewer::run_briefing`]), or at once when it has
+    /// none.
+    fn start_mission(&mut self, next: Next, gpu: Option<&mut Gpu>) {
+        self.briefing = read_briefing(&mut self.game, &self.campaign, &self.levels[next.index]);
         if self.briefing.is_some() {
-            self.next = Some((index, Some(inventory)));
-        } else if let Err(error) = self.open_level(index, gpu, Some(inventory)) {
+            self.next = Some(next);
+        } else if let Err(error) = self.enter(next, gpu) {
             note(&format!("{error:#}"));
         }
+    }
+
+    /// Opens the level of mission `next`, the player carrying what they carry into it, and takes the settings it
+    /// brings; if it cannot be opened, nothing changes.
+    fn enter(&mut self, next: Next, gpu: Option<&mut Gpu>) -> Result<()> {
+        self.open_level(next.index, gpu, Some(next.inventory))?;
+        if let Some(settings) = next.settings {
+            self.settings = settings;
+        }
+        Ok(())
     }
 
     /// Opens the screen where games are saved (else loaded), not over a briefing. Returns whether it opened.
@@ -812,9 +835,9 @@ impl Viewer {
                 }
             },
             Chosen::Load { slot } => match self.load(slot) {
-                Ok((index, inventory)) => {
+                Ok(next) => {
                     self.close_saves();
-                    return self.start_mission(index, inventory, gpu);
+                    return self.start_mission(next, gpu);
                 }
                 Err(error) => {
                     note(&format!(
@@ -846,9 +869,9 @@ impl Viewer {
         Ok(())
     }
 
-    /// The game saved in slot `slot`: the level of its mission and what the player carries into it. Its settings
-    /// are taken.
-    fn load(&mut self, slot: usize) -> Result<(usize, Inventory)> {
+    /// The game saved in slot `slot`: the level of its mission, what the player carries into it and the settings it
+    /// brings.
+    fn load(&self, slot: usize) -> Result<Next> {
         let file = saves::read(slot).with_context(|| format!("no {}", saves::file_name(slot)))?;
         let saved = trilogy_formats::save::read(&file)?.saved;
         let mission = usize::from(saved.mission);
@@ -862,8 +885,11 @@ impl Viewer {
             .position(|path| self::code(path) == code)
             .with_context(|| format!("the copy has no level {code}"))?;
         note(&format!("loading slot {slot}: mission {}", dotted(code)));
-        self.settings = saves::settings(saved.settings, self.settings);
-        Ok((index, saves::inventory(&saved)))
+        Ok(Next {
+            index,
+            inventory: saves::inventory(&saved),
+            settings: Some(saves::settings(saved.settings, self.settings)),
+        })
     }
 
     /// Runs the briefing on by `elapsed` seconds, a key or a button `pressed` or not: the level loads once the
@@ -878,11 +904,11 @@ impl Viewer {
         }
         let loading = briefing.loading();
         let mut loaded = false;
-        if loading && let Some((index, inventory)) = self.next.take() {
+        if loading && let Some(next) = self.next.take() {
             loaded = true;
             // One that cannot be opened leaves the player where they are, in the mission as it was (not begun
             // again): the briefing goes at once.
-            if let Err(error) = self.open_level(index, gpu, inventory) {
+            if let Err(error) = self.enter(next, gpu) {
                 note(&format!("{error:#}"));
                 self.briefing = None;
                 self.hud.forget();
