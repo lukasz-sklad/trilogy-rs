@@ -54,6 +54,10 @@ mod desktop {
         /// doors, switches, pickups and going on to the next mission)
         #[arg(long)]
         walk: Option<f32>,
+        /// With --screenshot, draw the briefing of the level's mission as it awaits a key (after --walk, of the
+        /// mission the walk ended on)
+        #[arg(long)]
+        briefing: bool,
         /// Open full screen (F11 or Alt+Enter switches)
         #[arg(long)]
         fullscreen: bool,
@@ -201,6 +205,8 @@ mod desktop {
         let mut hud = app::read_hud(game, &levels[current]);
         let hud = &mut hud;
         let entry = scene.inventory.clone();
+        // The level drawn: another when the walk goes on to the next mission.
+        let mut here = current;
         let offscreen = Offscreen::new(args.size)?;
         // --at, when given, says where the camera is, and the cell is not used.
         let mut camera = match args.cell.filter(|_| args.at.is_none()) {
@@ -261,6 +267,7 @@ mod desktop {
                             scene.inventory = inventory;
                             *hud = app::read_hud(game, &levels[next]);
                             camera = Camera::at_start(scene);
+                            here = next;
                             note(&format!(
                                 "on level {} with {:?}",
                                 app::code(&levels[next]),
@@ -296,7 +303,30 @@ mod desktop {
             camera.position.to_array(),
         );
         let mut layer = hud::Layer::new(&offscreen.device, FORMAT);
-        if let Some(picture) = hud.draw(Some(hud::Status::of(&scene.inventory)), args.size) {
+        let briefing = if args.briefing {
+            let campaign = app::read_campaign(game);
+            let briefing = app::read_briefing(game, &campaign, &levels[here]);
+            if briefing.is_none() {
+                note(&format!(
+                    "no briefing for level {}: its panels drawn",
+                    app::code(&levels[here])
+                ));
+            }
+            briefing
+        } else {
+            None
+        };
+        let picture = match briefing {
+            // Up, and the level loaded: a key awaited.
+            Some(mut briefing) => {
+                briefing.run(1.0);
+                briefing.draw(args.size);
+                briefing.loaded();
+                briefing.draw(args.size)
+            }
+            None => hud.draw(Some(hud::Status::of(&scene.inventory)), args.size),
+        };
+        if let Some(picture) = picture {
             layer.write(&offscreen.device, &offscreen.queue, &picture);
         }
         layer.draw(&offscreen.device, &offscreen.queue, &offscreen.view());

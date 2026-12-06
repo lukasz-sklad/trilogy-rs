@@ -93,7 +93,7 @@ pub fn line(said: Said) -> Option<usize> {
 #[derive(Debug, Clone)]
 pub struct Art {
     pixels: Vec<[u8; 4]>,
-    rects: Vec<psxt::Rect>,
+    pub(crate) rects: Vec<psxt::Rect>,
     /// The lights of the ammunition panel and of the health panel, left to right: the pixels each lights, from
     /// the panel's corner.
     ammunition_lights: Vec<Vec<[i32; 2]>>,
@@ -126,7 +126,7 @@ impl Art {
         Some(art)
     }
 
-    fn colour(&self, x: usize, y: usize) -> [u8; 4] {
+    pub(crate) fn colour(&self, x: usize, y: usize) -> [u8; 4] {
         self.pixels
             .get(y * psxt::PAGE_SIZE + x)
             .copied()
@@ -210,7 +210,7 @@ pub struct Picture {
 impl Picture {
     /// A clear picture for a window of `size`: as many times larger than the game's screen as its height takes,
     /// and as wide as the window.
-    fn new(size: (u32, u32)) -> Self {
+    pub(crate) fn new(size: (u32, u32)) -> Self {
         let scale = (size.1 / HEIGHT).max(1);
         let (width, height) = (size.0.div_ceil(scale).max(1), size.1.div_ceil(scale).max(1));
         Self {
@@ -237,7 +237,7 @@ impl Picture {
         ]
     }
 
-    fn put(&mut self, x: i32, y: i32, colour: [u8; 4]) {
+    pub(crate) fn put(&mut self, x: i32, y: i32, colour: [u8; 4]) {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
         }
@@ -349,6 +349,12 @@ impl Hud {
             lines,
             ..Self::default()
         }
+    }
+
+    /// Forgets what the last picture showed: the next is drawn whatever it shows (something else was drawn over
+    /// the HUD's layer since).
+    pub fn forget(&mut self) {
+        self.drawn = None;
     }
 
     /// The player is told `said`: if the game shows it, it is queued (while fewer than four are).

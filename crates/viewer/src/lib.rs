@@ -3,6 +3,7 @@
 
 mod animation;
 pub mod app;
+pub mod briefing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bundle;
 pub mod campaign;

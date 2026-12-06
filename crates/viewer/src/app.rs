@@ -23,6 +23,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+use crate::briefing::{self, Briefing};
 use crate::campaign::{self, After, Campaign};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::choose::{Choice, Chooser};
@@ -294,6 +295,18 @@ fn panel_file(files: &[String], set: char) -> Option<(String, char)> {
 /// (`LANGUAGE/PNL0GFX?.BND`, `PNL1` in the third), and the string table in the same language. Without either, a
 /// HUD with no panels, or no messages.
 pub fn read_hud(game: &mut GameData, path: &str) -> Hud {
+    let Some((art, letter)) = read_panels(game, path) else {
+        return Hud::default();
+    };
+    let lines = read_strings(game, letter)
+        .map(|data| text::parse_string_table(&data))
+        .unwrap_or_default();
+    Hud::new(art, lines)
+}
+
+/// The panel page of level `path`'s section ([`read_hud`]), if it can be read, and the letter of its language;
+/// `None` when the copy has no panel page.
+fn read_panels(game: &mut GameData, path: &str) -> Option<(Option<hud::Art>, char)> {
     let set = if code(path).starts_with('3') {
         '1'
     } else {
@@ -301,7 +314,7 @@ pub fn read_hud(game: &mut GameData, path: &str) -> Hud {
     };
     let Some((panels, letter)) = panel_file(&game.files(), set) else {
         note(&format!("no LANGUAGE/PNL{set}GFX?.BND: no panels"));
-        return Hud::default();
+        return None;
     };
     let art = game
         .read(&panels)
@@ -311,18 +324,69 @@ pub fn read_hud(game: &mut GameData, path: &str) -> Hud {
         .inspect_err(|error| note(&format!("no panels: {error:#}")))
         .ok()
         .flatten();
+    Some((art, letter))
+}
+
+/// The game's string table in the language of letter `letter`, as it is in the file.
+fn read_strings(game: &mut GameData, letter: char) -> Option<Vec<u8>> {
     let strings = match letter {
         'F' => "LANGUAGE/FREN.BIN",
         'I' => "LANGUAGE/ITAL.BIN",
         'S' => "LANGUAGE/SPAN.BIN",
         _ => "LANGUAGE/ENGL.BIN",
     };
-    let lines = game
-        .read(strings)
-        .map(|data| text::parse_string_table(&data))
+    game.read(strings)
         .inspect_err(|error| note(&format!("no messages: {error:#}")))
+        .ok()
+}
+
+/// The briefing before level `path`'s mission ([`crate::briefing`]): its text from the briefings in the language
+/// of the panels (else in English, else in another), the chapter's picture, the game's lines and the panels' small
+/// font. `None` when the level is no mission of the campaign, or the copy has no font to write it with.
+pub fn read_briefing(game: &mut GameData, campaign: &Campaign, path: &str) -> Option<Briefing> {
+    let mission = campaign.mission(code(path))?;
+    let Some((Some(art), letter)) = read_panels(game, path) else {
+        note("no font for the briefing: none shown");
+        return None;
+    };
+    let lines = read_strings(game, letter)
+        .map(|data| data.split(|&b| b == 0).map(<[u8]>::to_vec).collect())
         .unwrap_or_default();
-    Hud::new(art, lines)
+    let files = game.files();
+    let mut names: Vec<String> = [letter, 'E']
+        .into_iter()
+        .map(|letter| format!("LANGUAGE/MISSION{letter}.TXT"))
+        .collect();
+    names.extend(
+        files
+            .iter()
+            .filter(|name| name.starts_with("LANGUAGE/MISSION") && name.ends_with(".TXT"))
+            .cloned(),
+    );
+    let text = names
+        .iter()
+        .filter(|name| files.contains(name))
+        .find_map(|name| {
+            game.read(name)
+                .inspect_err(|error| note(&format!("{name}: {error}")))
+                .ok()
+                .and_then(|data| briefing::text(&data, mission))
+        })
+        .unwrap_or_else(|| {
+            note(&format!("no briefing for mission {}", mission + 1));
+            Vec::new()
+        });
+    let file = briefing::picture_file(mission);
+    let picture = game
+        .read(file)
+        .map_err(anyhow::Error::from)
+        .and_then(|data| psxt::parse(&data).with_context(|| format!("reading {file}")))
+        .map(|file| briefing::picture(&file))
+        .unwrap_or_else(|error| {
+            note(&format!("no picture for the briefing: {error:#}"));
+            Vec::new()
+        });
+    Some(Briefing::new(art, picture, text, lines))
 }
 
 /// The missions in order, from the headings of the copy's briefings (`LANGUAGE/MISSION?.TXT`): those in the
@@ -614,6 +678,10 @@ struct Viewer {
     finished: bool,
     /// The level has just begun: the time of the frame it began in was before it.
     begun: bool,
+    /// The briefing of the mission about to begin, while it is shown: the level waits for it.
+    briefing: Option<Briefing>,
+    /// The level the briefing is before, and what the player has in it, while it is still to be loaded.
+    next: Option<(usize, Option<Inventory>)>,
 }
 
 impl Viewer {
@@ -641,8 +709,16 @@ impl Viewer {
             clock: Clock::default(),
             finished: false,
             begun: false,
+            briefing: None,
+            next: None,
         };
         viewer.begin();
+        // A mission of the campaign starts with its briefing, the level already loaded.
+        viewer.briefing = read_briefing(
+            &mut viewer.game,
+            &viewer.campaign,
+            &viewer.levels[viewer.current],
+        );
         Ok(viewer)
     }
 
@@ -663,7 +739,8 @@ impl Viewer {
     }
 
     /// After the level is done: on to the next mission with what the player has (all but what belongs to the
-    /// level), or this one again as it began when too little of what it asks was done.
+    /// level), or this one again as it began when too little of what it asks was done. A mission's level loads
+    /// under its briefing ([`Viewer::run_briefing`]).
     fn finish(&mut self, gpu: Option<&mut Gpu>) {
         self.finished = false;
         let after = after_level(
@@ -675,9 +752,46 @@ impl Viewer {
         let Some((index, inventory)) = after else {
             return;
         };
-        if let Err(error) = self.open_level(index, gpu, Some(inventory)) {
+        self.briefing = read_briefing(&mut self.game, &self.campaign, &self.levels[index]);
+        if self.briefing.is_some() {
+            self.next = Some((index, Some(inventory)));
+        } else if let Err(error) = self.open_level(index, gpu, Some(inventory)) {
             note(&format!("{error:#}"));
         }
+    }
+
+    /// Runs the briefing on by `elapsed` seconds, a key or a button `pressed` or not: the level loads once the
+    /// briefing has been shown saying so, and begins when it is over. Returns whether a level was loaded.
+    fn run_briefing(&mut self, elapsed: f32, pressed: bool, gpu: Option<&mut Gpu>) -> bool {
+        let Some(briefing) = &mut self.briefing else {
+            return false;
+        };
+        briefing.run(elapsed);
+        if pressed {
+            briefing.press();
+        }
+        let loading = briefing.loading();
+        let mut loaded = false;
+        if loading && let Some((index, inventory)) = self.next.take() {
+            // One that cannot be opened leaves the player where they are.
+            if let Err(error) = self.open_level(index, gpu, inventory) {
+                note(&format!("{error:#}"));
+            }
+            loaded = true;
+        }
+        let Some(briefing) = &mut self.briefing else {
+            return loaded;
+        };
+        if loading {
+            briefing.loaded();
+        }
+        if briefing.over() {
+            self.briefing = None;
+            // What the panels show is drawn anew over what the briefing left.
+            self.hud.forget();
+            self.begin();
+        }
+        loaded
     }
 
     /// Tells the player `said`: on the screen what the game shows, the rest (and all of it) in the terminal. The
@@ -731,8 +845,10 @@ impl Viewer {
         self.took_off = self.camera.position;
     }
 
-    /// Puts the player in cell `cell` of the level: walking if there is room to stand there, else flying.
+    /// Puts the player in cell `cell` of the level: walking if there is room to stand there, else flying. Going
+    /// straight to a cell, they skip the briefing.
     fn go_to(&mut self, cell: (u16, u16)) {
+        self.briefing = None;
         let Some(camera) = Camera::at_cell(&self.scene, cell) else {
             note(&format!(
                 "level {} has no cell {},{} (it has {}×{}): at the start",
@@ -1142,6 +1258,10 @@ impl App {
         let Some(viewer) = &mut self.viewer else {
             return;
         };
+        // A briefing waits for a key, and nothing else.
+        if viewer.briefing.is_some() {
+            return;
+        }
         match action {
             Action::Use if viewer.walking => viewer.use_ahead(),
             Action::NextWeapon => viewer.scene.inventory.next_weapon(),
@@ -1518,11 +1638,24 @@ impl App {
             return;
         };
         let (cell, current) = (viewer.cell, viewer.current);
-        viewer.update(elapsed, &self.keys, &pad, self.gpu.as_ref());
-        if viewer.finished {
-            viewer.finish(self.gpu.as_mut());
-            // The time the next level took to load is not the player's.
-            self.last_frame = Instant::now();
+        if viewer.briefing.is_some() {
+            // Any button but those that open the menu or go full screen.
+            let pressed = !pad.buttons.is_empty()
+                && !pad
+                    .actions
+                    .iter()
+                    .any(|action| matches!(action, Action::Menu | Action::Fullscreen));
+            if viewer.run_briefing(elapsed, pressed, self.gpu.as_mut()) {
+                // The time the level took to load is not the briefing's.
+                self.last_frame = Instant::now();
+            }
+        } else {
+            viewer.update(elapsed, &self.keys, &pad, self.gpu.as_ref());
+            if viewer.finished {
+                viewer.finish(self.gpu.as_mut());
+                // The time the next level took to load is not the player's.
+                self.last_frame = Instant::now();
+            }
         }
         if viewer.cell != cell || viewer.current != current {
             self.show_title();
@@ -1567,8 +1700,14 @@ impl App {
                 viewer.camera.view_projection(size),
                 viewer.camera.position.to_array(),
             );
-            let status = hud::Status::of(&viewer.scene.inventory);
-            if let Some(picture) = viewer.hud.draw(Some(status), size) {
+            // A briefing covers the level and its panels.
+            let picture = match &mut viewer.briefing {
+                Some(briefing) => briefing.draw(size),
+                None => viewer
+                    .hud
+                    .draw(Some(hud::Status::of(&viewer.scene.inventory)), size),
+            };
+            if let Some(picture) = picture {
                 gpu.hud.write(&gpu.device, &gpu.queue, &picture);
             }
             gpu.hud.draw(&gpu.device, &gpu.queue, &view);
@@ -1611,6 +1750,21 @@ impl App {
             KeyCode::Escape if self.looking => self.set_looking(false),
             // A page is not closed from inside it.
             KeyCode::Escape if cfg!(not(target_arch = "wasm32")) => event_loop.exit(),
+            // Any other key goes on from a briefing (Alt alone may start Alt+Enter), and does nothing else.
+            KeyCode::AltLeft | KeyCode::AltRight => {}
+            _ if self
+                .viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.briefing.is_some()) =>
+            {
+                if let Some(briefing) = self
+                    .viewer
+                    .as_mut()
+                    .and_then(|viewer| viewer.briefing.as_mut())
+                {
+                    briefing.press();
+                }
+            }
             KeyCode::KeyN | KeyCode::PageDown => self.act(Action::NextLevel),
             KeyCode::KeyP | KeyCode::PageUp => self.act(Action::PreviousLevel),
             KeyCode::KeyR => self.act(Action::Reset),
@@ -1757,6 +1911,8 @@ impl ApplicationHandler for App {
         if let DeviceEvent::MouseMotion { delta } = event
             && self.looking
             && let Some(viewer) = &mut self.viewer
+            // The level waits behind a briefing as it begins.
+            && viewer.briefing.is_none()
         {
             viewer.camera.yaw += delta.0 as f32 * 0.003;
             viewer.camera.pitch = (viewer.camera.pitch - delta.1 as f32 * 0.003).clamp(-1.5, 1.5);

@@ -108,6 +108,11 @@ zostają na poprzednim. Dopóki nie ma strzelania, cele, które go wymagają (wr
 identyfikatory, które wypadają tylko ze skrzyń i z wrogów), liczą się jako wykonane. Poziomy spoza kampanii (np.
 `9xx`) nigdzie nie prowadzą.
 
+Przed każdą misją kampanii jest odprawa, jak w grze na PC: obraz rozdziału (`GFX/COLONY.BND`, `PRISHOLD.BND`,
+`BONESHIP.BND`), nagłówki z tabeli tekstów gry i tekst misji z `LANGUAGE/MISSION?.TXT` w języku paneli, pisany ich
+małą czcionką. Poziom wczytuje się pod odprawą; potem dowolny klawisz albo przycisk pada zaczyna misję. Odprawy nie
+ma przy przełączaniu poziomów (N/P) ani przy starcie od razu w wybranej komórce.
+
 Przedmioty (modele z `GFX/PICKMOD.BND`, tekstury z `GFX/PICKGFX.BND`) leżą na środku swoich komórek i powoli się
 obracają: broń, amunicja, baterie, apteczki, pancerze i reszta. Podnosi się je, przechodząc obok, ale tylko te, które
 się przydadzą: amunicji ponad zapas, apteczki przy pełnym zdrowiu czy słabszego pancerza gra nie zabiera. Część
