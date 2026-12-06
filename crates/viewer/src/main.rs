@@ -246,6 +246,8 @@ mod desktop {
                         tell(said, hud);
                     }
                 }
+                // As the window does: what lies in the exit's cell is picked up before the level ends.
+                tell(scene.pick_up(camera.feet()), hud);
                 // The walk ends at the level's exit: what comes next is drawn, from its start.
                 if exited {
                     if let Some((next, inventory)) =
@@ -263,11 +265,10 @@ mod desktop {
                     }
                     break;
                 }
-                tell(scene.pick_up(camera.feet()), hud);
                 camera.move_doors_and_lifts(scene, tick, |_, _| {});
                 camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
             }
-            // Where the last step ended too.
+            // Where the last step ended too (on the level the walk ended on).
             tell(scene.pick_up(camera.feet()), hud);
         }
         scene.sort_see_through(camera.position.to_array());

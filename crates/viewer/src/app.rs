@@ -26,6 +26,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use crate::campaign::{self, After, Campaign};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::choose::{Choice, Chooser};
+use crate::clock::{Clock, TICKS};
 use crate::hud::{self, Hud};
 use crate::inventory::Inventory;
 use crate::logic::Said;
@@ -62,8 +63,7 @@ pub fn code(path: &str) -> &str {
 }
 
 /// How the mission of level `code` ended, as the player is told: where it leads, from how much of what it asks
-/// was done (what cannot all be counted yet, with enemies and objects, is taken as done). `None` for a level that
-/// is not one of the game's missions.
+/// was done ([`Scene::objectives`]). `None` for a level that is not one of the game's missions.
 pub fn judge(campaign: &Campaign, scene: &Scene, code: &str) -> Option<After> {
     let Some(mission) = campaign.mission(code) else {
         note(&format!(
@@ -71,12 +71,15 @@ pub fn judge(campaign: &Campaign, scene: &Scene, code: &str) -> Option<After> {
         ));
         return None;
     };
-    let percent = scene.objectives(campaign::objectives(mission));
-    let after = campaign.after(mission, percent.unwrap_or(100));
-    let done = match percent {
-        Some(percent) => format!("{percent}% of what it asks done"),
-        None => "what it asks cannot all be counted yet (enemies, objects): taken as done".into(),
+    let kinds = campaign::objectives(mission);
+    let percent = scene.objectives(kinds);
+    let after = campaign.after(mission, percent);
+    let shooting = if kinds.iter().any(|&kind| campaign::needs_shooting(kind)) {
+        " (what needs shooting counted as done)"
+    } else {
+        ""
     };
+    let done = format!("{percent}% of what it asks done{shooting}");
     let next = match after {
         After::Next(next) => format!(
             "on to {}",
@@ -590,8 +593,10 @@ struct Viewer {
     campaign: Campaign,
     /// What the player had as the level began: they have it again when its mission starts again.
     entry: Inventory,
-    /// Seconds left in a bonus mission.
-    time_left: Option<f32>,
+    /// The game's ticks left in a bonus mission, and the clock that counts them (as the world's, no more than a
+    /// second at once).
+    time_left: Option<u32>,
+    clock: Clock,
     /// The level is done (its exit reached, its time up): what comes next is up to [`Viewer::finish`].
     finished: bool,
 }
@@ -618,6 +623,7 @@ impl Viewer {
             campaign,
             entry: Inventory::default(),
             time_left: None,
+            clock: Clock::default(),
             finished: false,
         };
         viewer.begin();
@@ -631,10 +637,12 @@ impl Viewer {
         self.told.clear();
         self.finished = false;
         let mission = self.campaign.mission(code(&self.levels[self.current]));
-        self.time_left = mission.and_then(campaign::time);
-        if let Some(seconds) = self.time_left {
+        let seconds = mission.and_then(campaign::time);
+        if let Some(seconds) = seconds {
             note(&format!("a bonus mission: {seconds:.0} seconds"));
         }
+        self.time_left = seconds.map(|seconds| (seconds * TICKS) as u32);
+        self.clock = Clock::default();
     }
 
     /// After the level is done: on to the next mission with what the player has (all but what belongs to the
@@ -835,8 +843,8 @@ impl Viewer {
         let changes = self.scene.update(elapsed);
         self.hud.update(elapsed);
         if let Some(left) = &mut self.time_left {
-            *left -= elapsed;
-            if *left <= 0.0 {
+            *left = left.saturating_sub(self.clock.run(elapsed));
+            if *left == 0 {
                 self.time_left = None;
                 note("the bonus mission's time is up");
                 self.finished = true;
@@ -1115,8 +1123,12 @@ impl App {
             Action::Use if viewer.walking => viewer.use_ahead(),
             Action::NextWeapon => viewer.scene.inventory.next_weapon(),
             Action::ToggleFlying => viewer.toggle_walking(),
-            Action::NextLevel => viewer.switch(1, self.gpu.as_mut()),
-            Action::PreviousLevel => viewer.switch(-1, self.gpu.as_mut()),
+            Action::NextLevel | Action::PreviousLevel => {
+                let step = if action == Action::NextLevel { 1 } else { -1 };
+                viewer.switch(step, self.gpu.as_mut());
+                // The time the level took to load is not the player's.
+                self.last_frame = Instant::now();
+            }
             Action::Reset => viewer.reset(),
             _ => {}
         }
@@ -1486,6 +1498,8 @@ impl App {
         viewer.update(elapsed, &self.keys, &pad, self.gpu.as_ref());
         if viewer.finished {
             viewer.finish(self.gpu.as_mut());
+            // The time the next level took to load is not the player's.
+            self.last_frame = Instant::now();
         }
         if viewer.cell != cell || viewer.current != current {
             self.show_title();

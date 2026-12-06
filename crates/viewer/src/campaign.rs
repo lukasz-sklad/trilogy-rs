@@ -58,6 +58,11 @@ pub const DOORS: u8 = 33;
 pub const LIFTS: u8 = 34;
 pub const TAGS: u8 = 35;
 
+/// Whether only shooting does what kind `kind` counts: enemies killed, vents shut, objects destroyed.
+pub fn needs_shooting(kind: u8) -> bool {
+    !(SWITCHES.contains(&kind) || [DOORS, LIFTS, TAGS].contains(&kind))
+}
+
 /// What mission `mission` asks the player to do.
 pub fn objectives(mission: usize) -> &'static [u8] {
     OBJECTIVES.get(mission).copied().unwrap_or_default()
@@ -162,10 +167,10 @@ pub fn percent(done: usize, total: usize) -> u8 {
 mod tests {
     use super::*;
 
-    /// Headings like the briefings' (the codes of the first missions), with other lines between.
+    /// Headings like the briefings' (made-up codes), with other lines between.
     fn campaign() -> Campaign {
         let mut text = String::new();
-        for code in ["111", "112", "113", "122", "131", "114", "141"] {
+        for code in ["101", "102", "103", "201", "202", "203", "301"] {
             let [a, b, c]: [char; 3] = code.chars().collect::<Vec<_>>().try_into().unwrap();
             text += &format!("{a}.{b}.{c} Title\r\n*\r\nText 1.2 of it\r\n2.2.2\r\n*\r\n");
         }
@@ -175,10 +180,10 @@ mod tests {
     #[test]
     fn missions_go_in_the_order_of_the_briefings() {
         let campaign = campaign();
-        assert_eq!(campaign.mission("111"), Some(0));
-        assert_eq!(campaign.mission("122"), Some(3));
+        assert_eq!(campaign.mission("101"), Some(0));
+        assert_eq!(campaign.mission("201"), Some(3));
         assert_eq!(campaign.mission("222"), None);
-        assert_eq!(campaign.code(4), Some("131"));
+        assert_eq!(campaign.code(4), Some("202"));
         // Briefings with no headings (as the French ones): no missions.
         assert!(Campaign::from_briefings("*\r\nText 1.1.1 here\r\n#\r\n*\r\n").is_empty());
     }
@@ -206,6 +211,9 @@ mod tests {
         assert_eq!(time(9), Some(30.0));
         assert_eq!(time(0), None);
         assert_eq!(objectives(4), [TAGS]);
+        assert!(
+            needs_shooting(5) && needs_shooting(20) && !needs_shooting(22) && !needs_shooting(TAGS)
+        );
         assert_eq!(objectives(99), []);
         assert_eq!(
             (percent(1, 3), percent(0, 0), percent(5, 3)),
