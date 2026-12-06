@@ -211,6 +211,16 @@ impl Inventory {
         true
     }
 
+    /// What the player takes on to the next level: all but what belongs to the level they leave (batteries,
+    /// goggles, lamps, identity tags, its map).
+    pub fn next_level(&mut self) {
+        self.batteries = 0;
+        self.goggles = 0;
+        self.lamps = 0;
+        self.tags = 0;
+        self.mapper = false;
+    }
+
     /// Takes weapon `weapon` in hand, if it is carried. Returns whether it was.
     pub fn select(&mut self, weapon: usize) -> bool {
         if !self.weapons.get(weapon).copied().unwrap_or(false) {
@@ -328,6 +338,45 @@ mod tests {
         inventory.next_weapon();
         assert_eq!(inventory.weapon, 0);
         assert!(!inventory.select(9));
+    }
+
+    #[test]
+    fn what_belongs_to_the_level_is_left_behind() {
+        let mut inventory = Inventory::default();
+        for (kind, amount) in [
+            (kind::PULSE_RIFLE, 40),
+            (kind::GRENADES, 5),
+            (kind::CHARGES, 2),
+            (kind::PATCH, 10),
+            (kind::HEAVY_ARMOUR, 200),
+            (kind::BATTERY, 1),
+            (kind::GOGGLES, 1),
+            (kind::LAMP, 1),
+            (kind::TAG, 1),
+            (kind::MAPPER, 1),
+        ] {
+            assert!(inventory.take(kind, amount, 1), "{kind}");
+        }
+        inventory.select(2);
+        let mut next = inventory.clone();
+        next.next_level();
+        assert_eq!(
+            (
+                next.batteries,
+                next.goggles,
+                next.lamps,
+                next.tags,
+                next.mapper
+            ),
+            (0, 0, 0, 0, false)
+        );
+        next.batteries = inventory.batteries;
+        next.goggles = inventory.goggles;
+        next.lamps = inventory.lamps;
+        next.tags = inventory.tags;
+        next.mapper = inventory.mapper;
+        assert_eq!(next, inventory);
+        assert_eq!((next.health, next.armour, next.weapon), (110, 200, 2));
     }
 
     #[test]

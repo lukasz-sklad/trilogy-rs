@@ -10,6 +10,7 @@ use glam::Vec3;
 use trilogy_formats::level::{self, Face, Grid, Map, Model};
 
 use crate::animation::Animations;
+use crate::campaign;
 use crate::doors::Door;
 use crate::inventory::{Inventory, kind};
 use crate::lifts::Lift;
@@ -147,6 +148,41 @@ impl Scene {
     pub fn use_ahead(&mut self, at: [f32; 2], feet: f32, ahead: [f32; 2]) -> Vec<Said> {
         let (logic, mut world) = self.world();
         logic.use_ahead(at, feet, ahead, &mut world)
+    }
+
+    /// How much of what a mission asks (`kinds`, [`campaign::objectives`]) the player has done here, in percent;
+    /// `None` when some of it cannot be counted yet (enemies killed, objects destroyed, vents shut). Identity tags
+    /// that only shooting brings out count as picked up until there is shooting.
+    pub fn objectives(&self, kinds: &[u8]) -> Option<u8> {
+        let (mut done, mut total) = (0, 0);
+        for &kind in kinds {
+            let (d, t) = match kind {
+                kind if campaign::SWITCHES.contains(&kind) => {
+                    let panels = self.panels.panels.iter().filter(|p| p.kind == kind);
+                    let counted = panels.clone().filter(|p| p.counted).count();
+                    (counted, panels.count())
+                }
+                campaign::DOORS => (
+                    self.doors.iter().filter(|door| door.counted()).count(),
+                    self.doors.len(),
+                ),
+                campaign::LIFTS => (
+                    self.lifts.iter().filter(|lift| lift.used).count(),
+                    self.lifts.len(),
+                ),
+                // Until there is shooting, those only it brings out count as picked up.
+                campaign::TAGS => {
+                    let tags = self.pickups.items.iter().flatten();
+                    let tags = tags.filter(|item| item.kind == kind::TAG);
+                    let shot_only = tags.clone().filter(|item| item.shot_only).count();
+                    (usize::from(self.inventory.tags) + shot_only, tags.count())
+                }
+                _ => return None,
+            };
+            done += d;
+            total += t;
+        }
+        Some(campaign::percent(done, total))
     }
 
     /// The player, their feet at `feet`, picks up what lies near them and they want. Returns what they are told.
@@ -759,6 +795,9 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
         .flatten()
         .any(|item| item.kind == kind::BATTERY);
     scene.logic = Logic::new(actions, commands, batteries);
+    scene
+        .pickups
+        .shot_only(&scene.logic.brought_out_by_the_player());
     let opaque = scene.indices.len() as u32;
     scene.indices.extend(see_through);
     scene.opaque = 0..opaque;
@@ -824,6 +863,45 @@ mod tests {
             ],
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_mission_counts_what_can_be_done_yet() {
+        // Three identity tags in a strip of three cells: one lying there, one an action of the player brings out
+        // and one only shooting does.
+        let mut data = build::map(&[], &[], 3, 1);
+        let tag = |x, needs| [x, 0, kind::TAG, 1, 1, 0, needs, 0];
+        build::all(
+            &mut data,
+            &build::Tables {
+                pickups: &[tag(0, 0), tag(1, 1), tag(2, 1)],
+                actions: &[[0; 4], [level::BY_PLAYER, 0, 1, 0]],
+                commands: &[[level::Command::PICKUP, 255, 1, 1]],
+                ..build::Tables::default()
+            },
+        );
+        let map = level::parse_map(&data).unwrap();
+        let mut scene = build(&map, &Models::default(), &texture_file());
+        let shot_only: Vec<bool> = scene
+            .pickups
+            .items
+            .iter()
+            .flatten()
+            .map(|i| i.shot_only)
+            .collect();
+        assert_eq!(shot_only, [false, false, true]);
+        // Until there is shooting, the third counts as picked up.
+        assert_eq!(scene.objectives(&[campaign::TAGS]), Some(33));
+        scene.inventory.tags = 2;
+        assert_eq!(scene.objectives(&[campaign::TAGS]), Some(100));
+        // Nothing asked: all done. Enemies or crates: not counted yet.
+        assert_eq!(scene.objectives(&[]), Some(100));
+        assert_eq!(scene.objectives(&[campaign::TAGS, 20]), None);
+        // No doors, lifts or switches here.
+        assert_eq!(
+            scene.objectives(&[campaign::DOORS, campaign::LIFTS, 22]),
+            Some(100)
+        );
     }
 
     #[test]

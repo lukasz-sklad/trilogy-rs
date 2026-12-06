@@ -79,7 +79,7 @@ impl fmt::Display for Said {
             Said::DoorPowered => "a door's lock has a press, and needs more",
             Said::DoorOpened => "a door's lock has all it needs: it opens",
             Said::PickedUp(what) => return write!(out, "picked up {}", kind::name(*what)),
-            Said::Exit => "the level's exit (going on to the next level comes later)",
+            Said::Exit => "the level's exit",
             Said::Unknown => "this does something the game's logic here does not do yet",
         })
     }
@@ -132,6 +132,29 @@ impl Logic {
             batteries,
             ..Self::default()
         }
+    }
+
+    /// The pickups that commands of actions the player may run count towards: the others that do not lie there
+    /// from the start come out only as the player shoots (from crates and enemies).
+    pub fn brought_out_by_the_player(&self) -> Vec<usize> {
+        let mut pickups = Vec::new();
+        for action in &self.actions {
+            if action.by & level::BY_PLAYER == 0 {
+                continue;
+            }
+            let mut at = action.first;
+            // A chain is no longer than the commands there are.
+            for _ in 0..self.commands.len() {
+                let Some(command) = self.commands.get(usize::from(at)) else {
+                    break;
+                };
+                if command.op == Command::PICKUP {
+                    pickups.push(usize::from(command.target));
+                }
+                at = command.next;
+            }
+        }
+        pickups
     }
 
     /// The player is in a cell whose action is `action` (0: none). It runs as they walk in; while they stay, what

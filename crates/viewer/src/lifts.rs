@@ -43,6 +43,8 @@ pub struct Lift {
     /// Switch presses it needs to move, and those it has.
     needs: u8,
     pressed: u8,
+    /// Whether it has set off once (it counts so for the mission, [`crate::campaign`]).
+    pub used: bool,
     /// The model's vertices in the scene, and their heights above the lift's floor.
     pub vertices: Range<usize>,
     heights: Vec<f32>,
@@ -96,6 +98,7 @@ impl Lift {
             speed: if record.fast() { SPEED * 2.0 } else { SPEED },
             needs: record.switches,
             pressed: record.pressed,
+            used: false,
             vertices,
             heights,
         })
@@ -122,6 +125,7 @@ impl Lift {
     fn set_off(&mut self) {
         self.up = !self.up;
         self.moving = true;
+        self.used = true;
     }
 
     /// Whether `at` (x, z) is on the lift.
@@ -309,9 +313,9 @@ mod tests {
         // The last press only when it needs just one more.
         assert!(!lift.switch(1, true));
         assert!(lift.switch(1, false));
-        assert!(!lift.moving);
+        assert!(!lift.moving && !lift.used);
         assert!(lift.switch(1, true));
-        assert!(lift.moving);
+        assert!(lift.moving && lift.used);
         // One that needs none goes by itself, and on and on.
         record.switches = 0;
         let mut lift = Lift::new(0, &record, &grid, 0..0, Vec::new()).unwrap();
