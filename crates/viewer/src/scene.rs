@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
 use trilogy_formats::level::{self, Face, Grid, Map, Model};
 
 use crate::animation::Animations;
@@ -56,6 +57,8 @@ pub struct Scene {
     pub skipped: usize,
     /// Tables of the level that could not be read: the scene does without them.
     pub problems: Vec<String>,
+    /// Room for sorting the see-through triangles, kept from frame to frame.
+    sorting: Vec<(f32, [u32; 3])>,
 }
 
 /// A face whose texture is an animation's frame. Until its slot shows a frame the texture file has, its corners
@@ -77,6 +80,36 @@ pub struct Changes {
 }
 
 impl Scene {
+    /// Puts the see-through triangles in the order they are drawn in, seen from `eye`: the farthest first, so that
+    /// each is blended over the ones behind it (by the middle of each triangle; ties keep their order). Returns
+    /// whether the order changed, for the GPU's copy to follow.
+    pub fn sort_see_through(&mut self, eye: [f32; 3]) -> bool {
+        let range = self.see_through.start as usize..self.see_through.end as usize;
+        let eye = Vec3::from(eye);
+        let vertices = &self.vertices;
+        let corner = |i: u32| {
+            vertices
+                .get(i as usize)
+                .map_or(eye, |v| Vec3::from(v.position))
+        };
+        self.sorting.clear();
+        let (triangles, _) = self.indices[range.clone()].as_chunks::<3>();
+        self.sorting.extend(triangles.iter().map(|&t| {
+            let middle = (corner(t[0]) + corner(t[1]) + corner(t[2])) / 3.0;
+            (middle.distance_squared(eye), t)
+        }));
+        self.sorting.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut changed = false;
+        let (slots, _) = self.indices[range].as_chunks_mut::<3>();
+        for (slot, (_, triangle)) in slots.iter_mut().zip(&self.sorting) {
+            if slot != triangle {
+                *slot = *triangle;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Eye position at the start cell, on its floor as it is now (a lift there may have moved it).
     pub fn start(&self) -> [f32; 3] {
         let (x, y, z) = self.grid.cell_centre(self.start_cell.0, self.start_cell.1);
@@ -524,6 +557,43 @@ mod tests {
             ],
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn see_through_faces_are_drawn_farthest_first() {
+        let vertices = [
+            [0, 0, 0],
+            [512, 0, 0],
+            [512, 512, 0],
+            [0, 512, 0],
+            [0, 0, 1024],
+            [512, 0, 1024],
+            [512, 512, 1024],
+            [0, 512, 1024],
+        ];
+        // Both see-through: the near one (vertices 0 to 3) first in the map.
+        let faces = [([0, 1, 2, 3], 0, 12), ([4, 5, 6, 7], 0, 12)];
+        let data = build::map(&vertices, &faces, 1, 1);
+        let map = level::parse_map(&data).unwrap();
+        let mut scene = build(&map, &Models::default(), &texture_file());
+        assert_eq!(scene.see_through, 0..12);
+        let order = |scene: &Scene| -> Vec<bool> {
+            // For each triangle: whether it is the first face's.
+            scene.indices.chunks(3).map(|t| t[0] < 4).collect()
+        };
+        assert_eq!(order(&scene), [true, true, false, false]);
+        // Standing by the first face, the second is farther: it goes first.
+        let by_first = scene.vertices[0].position;
+        assert!(scene.sort_see_through(by_first));
+        assert_eq!(order(&scene), [false, false, true, true]);
+        // Nothing moved: nothing changes.
+        assert!(!scene.sort_see_through(by_first));
+        // By the second face, the first goes first again.
+        let by_second = scene.vertices[4].position;
+        assert!(scene.sort_see_through(by_second));
+        assert_eq!(order(&scene), [true, true, false, false]);
+        // Opaque triangles stay where they are, whatever the order.
+        assert_eq!(scene.opaque, 0..0);
     }
 
     #[test]

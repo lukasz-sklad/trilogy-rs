@@ -281,7 +281,8 @@ impl Renderer {
             indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("indices"),
                 contents: bytemuck::cast_slice(indices),
-                usage: wgpu::BufferUsages::INDEX,
+                // The see-through triangles are sorted anew as the camera moves.
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             }),
             opaque: scene.opaque.clone(),
             see_through: scene.see_through.clone(),
@@ -303,6 +304,18 @@ impl Renderer {
         {
             let offset = (first * std::mem::size_of::<Vertex>()) as u64;
             queue.write_buffer(&level.vertices, offset, bytemuck::cast_slice(vertices));
+        }
+    }
+
+    /// Replaces the order of the see-through triangles (after [`Scene::sort_see_through`]).
+    pub fn write_see_through(&self, queue: &wgpu::Queue, scene: &Scene) {
+        let Some(level) = &self.level else { return };
+        let range = level.see_through.start as usize..level.see_through.end as usize;
+        if let Some(indices) = scene.indices.get(range)
+            && !indices.is_empty()
+        {
+            let offset = u64::from(level.see_through.start) * std::mem::size_of::<u32>() as u64;
+            queue.write_buffer(&level.indices, offset, bytemuck::cast_slice(indices));
         }
     }
 

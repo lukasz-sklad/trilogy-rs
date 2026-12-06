@@ -115,12 +115,12 @@ python3 -m http.server -d web/dist 8000  # i http://localhost:8000
 
 0. Szkielet repozytorium, CI (Linux, Windows, wasm32) ✅
 1. Odczyt danych z obrazu płyty, eksport do PNG/WAV ✅
-2. Przeglądarka poziomów (wgpu): chodzenie kamerą po poziomie na Decku i w przeglądarce (w toku: działa natywnie i w przeglądarce)
+2. Przeglądarka poziomów (wgpu): chodzenie kamerą po poziomie na Decku i w przeglądarce, światła, animowane tekstury, drzwi, windy, pad ✅
 3. Gracz i świat: ruch, kolizje, drzwi, windy, przełączniki, przedmioty, HUD, odprawy, hasła
 4. Wrogowie i walka: sprite'y, AI, bronie, pociski, Królowa
 5. Dźwięk i filmy (Duck TrueMotion 1)
 6. Menu, opcje, zapisy, sterowanie, paczki językowe (w tym polska)
-7. Przeglądarka (WebGPU, pliki z dysku gracza), dopracowanie pod Steam Decka
+7. Dopracowanie pod Steam Decka i przeglądarkę (cała gra, nie tylko poziomy)
 8. Dane z PS1, własne mapy i tryby
 
 ## Licencja
