@@ -142,8 +142,15 @@ impl Pickups {
         true
     }
 
-    /// The player, their feet at `feet`, picks up what lies near them and they want. Returns the kinds picked up.
-    pub fn pick_up(&mut self, feet: [f32; 3], grid: &Grid, inventory: &mut Inventory) -> Vec<u8> {
+    /// The player, their feet at `feet`, picks up what lies near them and they want: it is drawn no more from now.
+    /// Returns the kinds picked up.
+    pub fn pick_up(
+        &mut self,
+        feet: [f32; 3],
+        grid: &Grid,
+        inventory: &mut Inventory,
+        vertices: &mut [Vertex],
+    ) -> Vec<u8> {
         let mut taken = Vec::new();
         for item in self.items.iter_mut().flatten() {
             if !item.lying() {
@@ -155,6 +162,7 @@ impl Pickups {
                 && (y - feet[1]).abs() < NEAR_HEIGHT;
             if near && inventory.take(item.kind, item.amount, item.reserve) {
                 item.taken = true;
+                item.place(self.tick, grid, vertices);
                 taken.push(item.kind);
             }
         }
@@ -275,26 +283,39 @@ mod tests {
         // 767 from the battery, 769 from the medikit.
         let feet = [-1.0, floor, 0.0];
         assert_eq!(
-            pickups.pick_up(feet, &grid, &mut inventory),
+            pickups.pick_up(feet, &grid, &mut inventory, &mut vertices),
             [kind::BATTERY]
         );
         assert_eq!(inventory.batteries, 1);
-        assert!(pickups.pick_up(feet, &grid, &mut inventory).is_empty());
+        assert!(
+            pickups
+                .pick_up(feet, &grid, &mut inventory, &mut vertices)
+                .is_empty()
+        );
         // At the medikit, healthy: it stays.
         let feet = [768.0, floor, 0.0];
-        assert!(pickups.pick_up(feet, &grid, &mut inventory).is_empty());
+        assert!(
+            pickups
+                .pick_up(feet, &grid, &mut inventory, &mut vertices)
+                .is_empty()
+        );
         inventory.health = 50;
         assert_eq!(
-            pickups.pick_up(feet, &grid, &mut inventory),
+            pickups.pick_up(feet, &grid, &mut inventory, &mut vertices),
             [kind::MEDIKIT]
         );
         assert_eq!(inventory.health, 75);
-        // Picked up, it is drawn no more.
+        // Picked up, it is drawn no more, from then on.
+        assert_eq!(vertices[0].position, [-768.0, floor + 64.0, 0.0]);
         pickups.update(TICK, &grid, &mut vertices);
         assert_eq!(vertices[0].position, [-768.0, floor + 64.0, 0.0]);
         // Too high above it: no.
-        let (mut pickups, _, grid) = setting();
+        let (mut pickups, mut vertices, grid) = setting();
         let feet = [-768.0, floor + 64.0 + 1024.0, 0.0];
-        assert!(pickups.pick_up(feet, &grid, &mut inventory).is_empty());
+        assert!(
+            pickups
+                .pick_up(feet, &grid, &mut inventory, &mut vertices)
+                .is_empty()
+        );
     }
 }

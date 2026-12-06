@@ -195,16 +195,16 @@ impl Logic {
                 again: false,
                 on_again: true,
             };
-            self.chain(first, run, world);
+            self.switched.clear();
+            let done = self.chain(first, run, world);
+            self.settle(action, done, world);
             return self.said;
         }
         self.run_used(action, world);
         self.said
     }
 
-    /// Runs action `action` as the player uses something. The switches it turned on are pressed; one it turned on
-    /// goes back off if the chain could not be done to its end (to be used again, its battery given back), and so
-    /// does one of the kind whose action runs every time (it sends a lift back and forth).
+    /// Runs action `action` as the player uses something ([`Logic::settle`] after).
     fn run_used(&mut self, action: usize, world: &mut World) -> bool {
         let run = Run {
             used: true,
@@ -218,7 +218,15 @@ impl Logic {
         // this action is refused before its chain starts.
         self.switched.clear();
         let done = self.run(index, run, world);
-        let every_time = self.actions[action].runs == 255;
+        self.settle(action, done, world);
+        done
+    }
+
+    /// After action `action`'s chain ran as the player used something (`done`: to its end), the switches it turned
+    /// on are pressed; one goes back off if the chain could not be done (to be used again, its battery given back),
+    /// and so does one of the kind whose action runs every time (it sends a lift back and forth).
+    fn settle(&mut self, action: usize, done: bool, world: &mut World) {
+        let every_time = self.actions.get(action).is_some_and(|a| a.runs == 255);
         for object in std::mem::take(&mut self.switched) {
             if let Some(panel) = world.panels.object(object) {
                 if !done || (every_time && panel.kind == 24) {
@@ -232,7 +240,6 @@ impl Logic {
                 }
             }
         }
-        done
     }
 
     /// Runs action `action`, if the player may and it has runs left. Returns whether it was done.
@@ -508,7 +515,8 @@ mod tests {
     const EAST: [f32; 2] = [1.0, 0.0];
 
     /// A level: door 0 (lock 2) at cell (2, 8), door 1 (lock 1) at (9, 8), door 2 (lock 1) at (5, 8), lift 0 at (9, 2), switch object 3 (kind
-    /// 24) at cell (6, 2) and battery switch object 5 at (0, 2), light 0 that waits for 2 presses. Its actions:
+    /// 24) at cell (6, 2), battery switch object 5 at (0, 2) and battery switch object 6 (that no action turns on) at
+    /// (11, 11), light 0 that waits for 2 presses. Its actions:
     ///
     /// 1. switch 3: turns it on, a press for door 0, sends the lift; once.
     /// 2. opening door 0 with its last press, every time.
@@ -569,6 +577,14 @@ mod tests {
                     5,
                     26,
                     [-2816.0, 64.0, -1792.0],
+                    Some(SOUTH),
+                    looks(),
+                    &vertices,
+                ),
+                Panel::new(
+                    6,
+                    22,
+                    [2816.0, 64.0, 2816.0],
                     Some(SOUTH),
                     looks(),
                     &vertices,
@@ -752,6 +768,21 @@ mod tests {
     }
 
     #[test]
+    fn a_battery_switch_used_again_gives_back_the_batteries_of_a_chain_not_done() {
+        let mut level = Level::new();
+        let at = [-2816.0, -1192.0];
+        assert_eq!(level.use_from(at, NORTH), None);
+        level.wait(3.0);
+        // Its chain now turns battery switch 6 on before sending the lift, and the lift is on its way.
+        level.logic.commands[10] = command(Command::SWITCH, 1, 6, 2);
+        level.inventory.batteries = 1;
+        assert!(level.lifts[0].switch(1, false));
+        assert_eq!(level.use_from(at, NORTH), Some(Said::LiftNotReady));
+        assert!(level.switch_on(5) && !level.switch_on(6));
+        assert_eq!(level.inventory.batteries, 1);
+    }
+
+    #[test]
     fn a_level_without_batteries_has_battery_switches_take_none() {
         let mut level = Level::new();
         level.logic.batteries = false;
@@ -774,9 +805,12 @@ mod tests {
         level.walk_into(10);
         assert!(lying(&level));
         let floor = level.grid.floor_at(256, 256).unwrap() as f32;
-        let taken = level
-            .pickups
-            .pick_up([256.0, floor, 256.0], &level.grid, &mut level.inventory);
+        let taken = level.pickups.pick_up(
+            [256.0, floor, 256.0],
+            &level.grid,
+            &mut level.inventory,
+            &mut [],
+        );
         assert_eq!(taken, [kind::BATTERY]);
         assert_eq!(level.inventory.batteries, 2);
     }

@@ -151,7 +151,7 @@ impl Scene {
     /// The player, their feet at `feet`, picks up what lies near them and they want. Returns what they are told.
     pub fn pick_up(&mut self, feet: [f32; 3]) -> Vec<Said> {
         self.pickups
-            .pick_up(feet, &self.grid, &mut self.inventory)
+            .pick_up(feet, &self.grid, &mut self.inventory, &mut self.vertices)
             .into_iter()
             .map(Said::PickedUp)
             .collect()
@@ -410,14 +410,18 @@ pub struct PickupModels {
     pub textures: TextureFile,
 }
 
-/// How large each kind of pickup is drawn, of its model's size, as the game draws them; kinds past these, as most.
+/// How large each kind of pickup is drawn, of its model's size; kinds past these, as most. These are the game's own
+/// sizes, from the table its program keeps for them (`TRILOGY.EXE` of the PC version, at 0xBB268: fixed-point scales,
+/// 4096 for 1): numbers of how the game behaves, as the limits and distances elsewhere here are. The program is not
+/// on the disc, so they cannot be read from the player's copy as the models are.
 const PICKUP_SCALES: [f32; 26] = [
     1.0, 1.0, 1.0, 1.0, 1.25, 0.25, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75,
     1.75, 0.75, 2.75, 2.75, 2.5, 2.0, 1.75, 1.75, 1.75, 1.75,
 ];
 const PICKUP_SCALE: f32 = 1.75;
 
-/// How far above the floor a pickup turns: a medikit higher.
+/// How far above the floor a pickup turns: a medikit higher (the game's own heights, from the table after the
+/// scales).
 fn pickup_above(kind: u8) -> f32 {
     if kind == kind::MEDIKIT { 96.0 } else { 64.0 }
 }
@@ -746,7 +750,13 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
         &scene.grid,
         &mut scene.vertices,
     );
-    let batteries = pickups.iter().any(|p| p.kind == kind::BATTERY);
+    // Only one the level has room for counts: a battery off the grid cannot be picked up.
+    let batteries = scene
+        .pickups
+        .items
+        .iter()
+        .flatten()
+        .any(|item| item.kind == kind::BATTERY);
     scene.logic = Logic::new(actions, commands, batteries);
     let opaque = scene.indices.len() as u32;
     scene.indices.extend(see_through);

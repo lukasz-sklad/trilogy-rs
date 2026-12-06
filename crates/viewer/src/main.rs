@@ -230,6 +230,10 @@ mod desktop {
                 camera.move_doors_and_lifts(scene, tick, |_, _| {});
                 camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
             }
+            // Where the last step ended too.
+            for said in scene.pick_up(camera.feet()) {
+                note(&said.to_string());
+            }
         }
         scene.sort_see_through(camera.position.to_array());
         let mut renderer = Renderer::new(&offscreen.device, FORMAT);
