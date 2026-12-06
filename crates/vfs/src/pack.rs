@@ -168,14 +168,14 @@ impl<R: Read + Seek> Source for PackSource<R> {
     }
 }
 
-/// Writes every file of `source` into `out` as a pack, telling `progress` how many files are done of how many.
-/// Returns the pack's length.
+/// Writes the `files` of `source` (as [`Source::files`] names them) into `out` as a pack, telling `progress` how
+/// many files are done of how many. Returns the pack's length.
 pub fn write(
     source: &mut dyn Source,
+    files: &[String],
     out: &mut impl Write,
     mut progress: impl FnMut(usize, usize),
 ) -> io::Result<u64> {
-    let files = source.files();
     let count = u32::try_from(files.len())
         .ok()
         .filter(|&count| count <= MAX_FILES)
@@ -224,7 +224,11 @@ mod tests {
         source.insert("EMPTY.TXT", Vec::new());
         let mut file = b"\x7fELF and a file system".to_vec();
         let mut steps = Vec::new();
-        let length = write(&mut source, &mut file, |done, of| steps.push((done, of))).unwrap();
+        let files = source.files();
+        let length = write(&mut source, &files, &mut file, |done, of| {
+            steps.push((done, of))
+        })
+        .unwrap();
         assert_eq!(steps, [(1, 3), (2, 3), (3, 3)]);
         assert_eq!(length as usize, file.len() - 22);
         file
@@ -274,7 +278,8 @@ mod tests {
         for number in 0..16_500 {
             source.insert(&format!("{number:0>1000}"), Vec::new());
         }
-        assert!(write(&mut source, &mut Vec::new(), |_, _| {}).is_err());
+        let files = source.files();
+        assert!(write(&mut source, &files, &mut Vec::new(), |_, _| {}).is_err());
     }
 
     #[test]

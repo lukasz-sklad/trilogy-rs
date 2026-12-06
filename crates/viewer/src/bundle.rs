@@ -17,6 +17,9 @@ use anyhow::{Context, Result, bail};
 pub const FILE_NAME: &str = "trilogy-rs-with-game-x86_64.AppImage";
 /// The ELF section where an AppImage keeps where it updates from.
 const UPDATE_SECTION: &[u8] = b".upd_info";
+/// What no copy of the game has, but a folder with one may, beside it: AppImages (with the game in them, made
+/// before), the files they are written into first, and what updates them. Not packed.
+const NOT_THE_GAMES: [&str; 3] = [".APPIMAGE", ".PART", ".ZSYNC"];
 
 /// The AppImage this program runs from, if it does (its runtime says where, in `APPIMAGE`).
 pub fn running_appimage() -> Option<PathBuf> {
@@ -91,6 +94,14 @@ pub fn make(
     progress: impl FnMut(usize, usize),
 ) -> Result<()> {
     let mut game = trilogy_vfs::open_game(copy)?;
+    // An AppImage whose game would not open is not made (nor put in place of one that does).
+    if crate::app::levels(&game).is_empty() {
+        bail!("no levels of the game are in {}", copy.display());
+    }
+    let files: Vec<String> = trilogy_vfs::Source::files(&game)
+        .into_iter()
+        .filter(|path| !NOT_THE_GAMES.iter().any(|end| path.ends_with(end)))
+        .collect();
     let mut program = Vec::new();
     (|| {
         let mut file = File::open(appimage)?;
@@ -119,7 +130,7 @@ pub fn make(
     let written = (|| -> Result<()> {
         let mut file = BufWriter::new(file);
         file.write_all(&program)?;
-        trilogy_vfs::pack::write(&mut game, &mut file, progress)?;
+        trilogy_vfs::pack::write(&mut game, &files, &mut file, progress)?;
         let file = file.into_inner().map_err(|error| error.into_error())?;
         file.sync_all()?;
         fs::rename(&part, out).with_context(|| format!("naming it {}", out.display()))?;
@@ -137,7 +148,11 @@ fn private_file(path: &Path) -> std::io::Result<File> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o700);
-    options.open(path)
+    let file = options.open(path)?;
+    // As asked, whatever the umask took away when it was made.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(file)
 }
 
 /// Where in an ELF file (64-bit, little endian, as an x86-64 AppImage's runtime is) its update information is: the
@@ -229,6 +244,8 @@ mod tests {
         fs::create_dir_all(copy.join("SECT11")).unwrap();
         fs::write(copy.join("GFX/FONT1GFX.BND"), b"font").unwrap();
         fs::write(copy.join("SECT11/L111LEV.MAP"), b"map").unwrap();
+        // One made before, kept in the game's folder: not packed.
+        fs::write(copy.join("Old.AppImage"), b"old").unwrap();
         let appimage = folder.join("trilogy-rs-0.1.0-x86_64.AppImage");
         fs::write(&appimage, elf_with_update_information()).unwrap();
         let out = folder.join(FILE_NAME);
@@ -259,9 +276,18 @@ mod tests {
             trilogy_vfs::Source::read(&mut game, "SECT11/L111LEV.MAP").unwrap(),
             b"map"
         );
+        assert_eq!(
+            trilogy_vfs::Source::files(&game),
+            ["GFX/FONT1GFX.BND", "SECT11/L111LEV.MAP"]
+        );
         // Made again from the one with the game: the game is not packed twice.
         let again = folder.join("again.AppImage");
         make(&out, &copy, &again, |_, _| {}).unwrap();
+        assert_eq!(fs::read(&again).unwrap().len(), made.len());
+        // A copy with no levels in it is not made into one.
+        fs::remove_file(copy.join("SECT11/L111LEV.MAP")).unwrap();
+        let error = make(&appimage, &copy, &again, |_, _| {}).unwrap_err();
+        assert!(format!("{error}").contains("no levels"));
         assert_eq!(fs::read(&again).unwrap().len(), made.len());
         fs::remove_dir_all(&folder).unwrap();
     }
