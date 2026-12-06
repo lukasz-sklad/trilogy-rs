@@ -176,28 +176,14 @@ impl Briefing {
             return None;
         }
         self.drawn = Some(drawn);
-        let mut picture = Picture::new(size);
-        picture.pixels.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
-        let origin = [
-            (picture.width as i32 - hud::WIDTH as i32) / 2,
-            (picture.height as i32 - hud::HEIGHT as i32) / 2,
-        ];
+        let (mut picture, origin) = screen(size);
         let width = hud::WIDTH as usize;
         for (n, &colour) in self.picture.iter().enumerate() {
             let (x, y) = ((n % width) as i32, (n / width) as i32);
             picture.put(origin[0] + x, origin[1] + y, colour);
         }
         let line = |n: usize| self.lines.get(n).map_or(&[][..], Vec::as_slice);
-        let mut writer = Writer {
-            picture: &mut picture,
-            art: &self.art,
-            origin,
-            ink: Ink::Green,
-            green: DIM,
-            margin: 0,
-            x: 0,
-            y: 0,
-        };
+        let mut writer = Writer::new(&mut picture, &self.art, origin);
         // As the game: the headings alone while the screen comes up, then the text with what is happening below.
         writer.write(line(line::INCOMING), INCOMING_AT, Ink::Green);
         writer.write(line(line::BRIEF), BRIEF_AT, Ink::Green);
@@ -222,6 +208,17 @@ impl Briefing {
         }
         Some(picture)
     }
+}
+
+/// A black picture for a window of `size`, and where the game's 320×240 screen is in it: in the middle.
+pub(crate) fn screen(size: (u32, u32)) -> (Picture, [i32; 2]) {
+    let mut picture = Picture::new(size);
+    picture.pixels.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
+    let origin = [
+        (picture.width as i32 - hud::WIDTH as i32) / 2,
+        (picture.height as i32 - hud::HEIGHT as i32) / 2,
+    ];
+    (picture, origin)
 }
 
 /// Mission `mission`'s text in a briefings file: what lies between its pair of `*` (the first pair is the first
@@ -288,7 +285,7 @@ pub fn picture(file: &psxt::TextureFile) -> Vec<[u8; 4]> {
 
 /// What the letters are tinted with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ink {
+pub(crate) enum Ink {
     /// Green, dim or bright as the text says.
     Green,
     Untinted,
@@ -296,7 +293,7 @@ enum Ink {
 }
 
 /// Writes text as the game does, on the game's screen at `origin` of the picture.
-struct Writer<'a> {
+pub(crate) struct Writer<'a> {
     picture: &'a mut Picture,
     art: &'a Art,
     origin: [i32; 2],
@@ -309,10 +306,24 @@ struct Writer<'a> {
     y: i32,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
+    /// Writes on `picture` with `art`'s small font, the game's screen at `origin` of it.
+    pub(crate) fn new(picture: &'a mut Picture, art: &'a Art, origin: [i32; 2]) -> Self {
+        Self {
+            picture,
+            art,
+            origin,
+            ink: Ink::Green,
+            green: DIM,
+            margin: 0,
+            x: 0,
+            y: 0,
+        }
+    }
+
     /// Writes `text` from `at` (0x3c300): word by word, a word that would end past the right edge on the next line,
     /// nothing below the bottom.
-    fn write(&mut self, text: &[u8], [x, y]: [i32; 2], ink: Ink) {
+    pub(crate) fn write(&mut self, text: &[u8], [x, y]: [i32; 2], ink: Ink) {
         (self.margin, self.x, self.y) = (x, x, y);
         self.ink = ink;
         self.green = DIM;
@@ -456,13 +467,13 @@ impl Writer<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A panel page whose every rectangle is a letter 4 wide and 9 high: its first three columns white, the last
     /// clear. A letter is drawn 3 wide and the next starts 5 on (`i`, `I`, `l` and `.` 4 wide, 6 on), and is
     /// measured 4 (5).
-    fn art() -> Art {
+    pub(crate) fn art() -> Art {
         let mut indices = vec![0u8; psxt::PAGE_SIZE * psxt::PAGE_SIZE];
         for y in 0..9 {
             for x in 0..3 {
@@ -495,17 +506,7 @@ mod tests {
     fn written(text: &[u8], at: [i32; 2], ink: Ink) -> Picture {
         let mut picture = Picture::new((hud::WIDTH, hud::HEIGHT));
         let art = art();
-        let mut writer = Writer {
-            picture: &mut picture,
-            art: &art,
-            origin: [0, 0],
-            ink,
-            green: DIM,
-            margin: 0,
-            x: 0,
-            y: 0,
-        };
-        writer.write(text, at, ink);
+        Writer::new(&mut picture, &art, [0, 0]).write(text, at, ink);
         picture
     }
 

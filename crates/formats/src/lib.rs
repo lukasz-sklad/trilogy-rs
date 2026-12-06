@@ -10,6 +10,7 @@ pub mod iff;
 pub mod level;
 pub mod palette;
 pub mod psxt;
+pub mod save;
 pub mod sound;
 pub mod tables;
 pub mod text;

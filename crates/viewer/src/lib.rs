@@ -24,6 +24,7 @@ pub mod pad;
 mod panels;
 mod pickups;
 pub mod render;
+pub mod saves;
 pub mod scene;
 mod walk;
 #[cfg(target_arch = "wasm32")]

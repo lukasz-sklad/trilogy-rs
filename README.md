@@ -67,12 +67,13 @@ strzałki: ruch (strzałki w lewo i w prawo obracają, gdy mysz nie jest przechw
 użycie przełącznika albo drzwi przed sobą; F: latanie przez
 ściany i z powrotem do chodzenia (w locie Spacja / E: w górę, C / Q: w dół); N / Page Down: następny poziom,
 P / Page Up: poprzedni; R: powrót na start; 1–5: broń (pistolet, strzelba, karabin pulsacyjny, miotacz ognia,
-smartgun, jeśli ją masz); O: menu z wyborem kopii gry; F11 albo Alt+Enter: pełny ekran.
+smartgun, jeśli ją masz); F5: zapis gry, F9: wczytanie zapisanej; O: menu z wyborem kopii gry; F11 albo Alt+Enter:
+pełny ekran.
 
 Pad (także w przeglądarce): lewa gałka: ruch (jak mocno wychylona, tak szybko); prawa gałka: rozglądanie; A: przełączniki
 i drzwi (w locie: w górę); B: w locie w dół; X: następna broń; Y: latanie i chodzenie; LB / RB: poprzedni / następny
 poziom; lewy spust
-albo wciśnięta lewa gałka: szybciej; Back / Select: powrót na start; ☰ (Start): menu z wyborem kopii gry (w
+albo wciśnięta lewa gałka: szybciej; Back / Select: zapis i wczytanie gry; ☰ (Start): menu z wyborem kopii gry (w
 przeglądarce: pełny ekran); krzyżak jak strzałki (góra / dół: ruch, lewo / prawo: obrót).
 
 **Steam Controller** (i inne kontrolery Valve) bez Steama zaczyna jako klawiatura i mysz: krzyżak wysyła strzałki,
@@ -112,6 +113,14 @@ Przed każdą misją kampanii jest odprawa, jak w grze na PC: obraz rozdziału (
 `BONESHIP.BND`), nagłówki z tabeli tekstów gry i tekst misji z `LANGUAGE/MISSION?.TXT` w języku paneli, pisany ich
 małą czcionką. Poziom wczytuje się pod odprawą; potem dowolny klawisz albo przycisk pada zaczyna misję. Odprawy nie
 ma przy przełączaniu poziomów (N/P) ani przy starcie od razu w wybranej komórce.
+
+Grę zapisuje się jak na PC, w dziesięciu miejscach (F5 albo Back / Select na padzie; F9 od razu do wczytywania).
+Zapis zachowuje misję, w której jesteś, i to, co niesiesz (zdrowie, pancerz, broń z amunicją, granaty, ładunki); po
+wczytaniu misja zaczyna się od początku, z odprawą. Strzałki albo krzyżak wybierają miejsce, w lewo / w prawo
+przełącza między zapisem i wczytywaniem, Enter albo A nadaje miejscu nazwę (do 20 liter, cyfr i spacji; na start
+numer poziomu albo dotychczasowa nazwa), a drugi Enter zapisuje. Esc albo B wychodzi. Pliki mają format gry z PC
+(`TRIL.SG0`–`TRIL.SG9`), więc zapisy z wersji DOS-owej też się wczytają: na Linuksie leżą w
+`~/.local/share/trilogy-rs/`, na Windowsie w `%APPDATA%\trilogy-rs\`, a w przeglądarce w jej pamięci dla tej strony.
 
 Przedmioty (modele z `GFX/PICKMOD.BND`, tekstury z `GFX/PICKGFX.BND`) leżą na środku swoich komórek i powoli się
 obracają: broń, amunicja, baterie, apteczki, pancerze i reszta. Podnosi się je, przechodząc obok, ale tylko te, które
@@ -196,7 +205,7 @@ python3 -m http.server -d web/dist 8000  # i http://localhost:8000
 0. Szkielet repozytorium, CI (Linux, Windows, wasm32) ✅
 1. Odczyt danych z obrazu płyty, eksport do PNG/WAV ✅
 2. Przeglądarka poziomów (wgpu): chodzenie kamerą po poziomie na Decku i w przeglądarce, światła, animowane tekstury, drzwi, windy, pad ✅
-3. Gracz i świat: ruch, kolizje, drzwi, windy, przełączniki, przedmioty, HUD, odprawy, hasła
+3. Gracz i świat: ruch, kolizje, drzwi, windy, przełączniki, przedmioty, HUD, odprawy, zapis gry
 4. Wrogowie i walka: sprite'y, AI, bronie, pociski, Królowa
 5. Dźwięk i filmy (Duck TrueMotion 1)
 6. Menu, opcje, zapisy, sterowanie, paczki językowe (w tym polska)

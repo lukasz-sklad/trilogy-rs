@@ -58,6 +58,9 @@ mod desktop {
         /// mission the walk ended on)
         #[arg(long)]
         briefing: bool,
+        /// With --screenshot, draw the screen where games are saved, with the slots saved on this computer
+        #[arg(long)]
+        saves: bool,
         /// Open full screen (F11 or Alt+Enter switches)
         #[arg(long)]
         fullscreen: bool,
@@ -316,7 +319,12 @@ mod desktop {
         } else {
             None
         };
+        let saves = args
+            .saves
+            .then(|| app::read_saves(game, &levels[here], true))
+            .flatten();
         let picture = match briefing {
+            _ if let Some(mut screen) = saves => screen.draw(args.size),
             // Up, and the level loaded: a key awaited.
             Some(mut briefing) => {
                 briefing.run(1.0);
