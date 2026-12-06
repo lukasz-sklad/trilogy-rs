@@ -135,7 +135,14 @@ pub fn write(slot: usize, file: &[u8]) -> anyhow::Result<()> {
         // Written beside it first and then put in its place: a save that fails half-way leaves the slot's game.
         let path = folder.join(file_name(slot));
         let written = folder.join(format!("{}.new", file_name(slot)));
-        std::fs::write(&written, file).with_context(|| format!("writing {}", written.display()))?;
+        // Made anew, never opened where it is: one left by a failed save (or a link put there) goes first.
+        let _ = std::fs::remove_file(&written);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&written)
+            .and_then(|mut new| std::io::Write::write_all(&mut new, file))
+            .with_context(|| format!("writing {}", written.display()))?;
         std::fs::rename(&written, &path).with_context(|| format!("replacing {}", path.display()))
     }
     #[cfg(target_arch = "wasm32")]
