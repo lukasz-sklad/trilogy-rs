@@ -221,7 +221,7 @@ mod desktop {
     fn menu_screenshot(args: &Args, copy: Option<&Path>, out: &Path) -> Result<()> {
         let offscreen = Offscreen::new(args.size)?;
         let mut overlay = Overlay::new(&offscreen.device, FORMAT);
-        let mut chooser = Chooser::new(copy);
+        let mut chooser = Chooser::new(copy, copy.is_some());
         let view = offscreen.view();
         let scale = choose::scale(args.size.1, 1.0);
         // The first frame lays the text out; the second is drawn as the window shows it.
@@ -264,21 +264,38 @@ mod desktop {
             }
             return App::without_game(args.fullscreen).run();
         };
-        let mut game = trilogy_vfs::open_game(&data)?;
+        if let Some(out) = &args.screenshot {
+            let (mut game, levels, current) = open(&args, &data)?;
+            let mut scene = app::load_scene(&mut game, &levels[current])?;
+            return screenshot(&args, &mut scene, out);
+        }
+        let opened = open(&args, &data)
+            .and_then(|(game, levels, current)| App::new(game, levels, current, args.fullscreen));
+        let app = match opened {
+            Ok(app) => app.opened_from(&data),
+            // A copy given by hand that does not open is an error (as for a script); one found or remembered,
+            // or any with --choose, leaves the menu open to show another.
+            Err(error) if args.choose || args.data.is_none() => {
+                note(&format!("{}: {error:#}", data.display()));
+                App::failed_to_open(&data, &error, args.fullscreen)
+            }
+            Err(error) => return Err(error),
+        };
+        let app = if args.choose { app.choose() } else { app };
+        app.run()
+    }
+
+    /// Opens the copy at `data`, and finds the level to begin with in it.
+    fn open(args: &Args, data: &Path) -> Result<(trilogy_vfs::GameData, Vec<String>, usize)> {
+        let game = trilogy_vfs::open_game(data)?;
         let levels = app::levels(&game);
         let current = app::find_level(&levels, args.level.as_deref())
             .with_context(|| format!("in {}", trilogy_vfs::Source::describe(&game)))?;
         // A copy given by hand is the one to open next time without it.
-        if args.data.is_some() && !levels.is_empty() {
-            locate::remember(&data);
+        if args.data.is_some() {
+            locate::remember(data);
         }
-        if let Some(out) = &args.screenshot {
-            let mut scene = app::load_scene(&mut game, &levels[current])?;
-            return screenshot(&args, &mut scene, out);
-        }
-        let app = App::new(game, levels, current, args.fullscreen)?;
-        let app = if args.choose { app.choose() } else { app };
-        app.run()
+        Ok((game, levels, current))
     }
 }
 

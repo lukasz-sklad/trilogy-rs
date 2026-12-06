@@ -57,6 +57,8 @@ pub struct Texts {
     open_folder: &'static str,
     up: &'static str,
     nothing: &'static str,
+    show_hidden: &'static str,
+    hide_hidden: &'static str,
     cannot_read: &'static str,
     not_a_copy: &'static str,
     keys: &'static str,
@@ -77,6 +79,8 @@ const ENGLISH: Texts = Texts {
     open_folder: "Open this folder: the game is in it",
     up: "Up a folder",
     nothing: "No folders or CD images here.",
+    show_hidden: "Show the hidden ones",
+    hide_hidden: "Leave the hidden ones out",
     cannot_read: "This folder cannot be read: ",
     not_a_copy: "this does not open as a copy of the game: ",
     keys: "⏶⏷ choose · ⏴⏵ places / folder · Enter or A: open · Backspace, Esc or B: up a folder",
@@ -98,6 +102,8 @@ const POLISH: Texts = Texts {
     open_folder: "Otwórz ten folder: jest w nim gra",
     up: "Folder wyżej",
     nothing: "Nie ma tu folderów ani obrazów płyt.",
+    show_hidden: "Pokaż ukryte",
+    hide_hidden: "Nie pokazuj ukrytych",
     cannot_read: "Nie da się odczytać folderu: ",
     not_a_copy: "to nie otwiera się jako kopia gry: ",
     keys: "⏶⏷ wybór · ⏴⏵ miejsca / folder · Enter lub A: otwórz · Backspace, Esc lub B: folder wyżej",
@@ -146,6 +152,9 @@ enum Row {
     Up,
     Folder(PathBuf),
     File(PathBuf),
+    /// Shows the hidden folders and CD images (their names begin with a dot), how many there are, or leaves them
+    /// out again.
+    Hidden(usize),
 }
 
 impl Row {
@@ -194,6 +203,8 @@ pub struct Chooser {
     side: Side,
     /// The row chosen on each side.
     selected: [usize; 2],
+    /// Whether hidden folders and CD images are shown.
+    show_hidden: bool,
     /// Above the rows: why the menu is open, or why a copy did not open.
     message: String,
     problem: bool,
@@ -206,11 +217,11 @@ pub struct Chooser {
 }
 
 impl Chooser {
-    /// The menu, in the folder of `copy` (the copy shown, which it goes back to when `copy` is given), else in the
-    /// home folder.
-    pub fn new(copy: Option<&Path>) -> Self {
+    /// The menu, in the folder of `copy` (with it chosen) if there is one, else in the home folder. With
+    /// `over_a_game` it goes back to the game shown (`copy`).
+    pub fn new(copy: Option<&Path>, over_a_game: bool) -> Self {
         let mut places = Vec::new();
-        if copy.is_some() {
+        if over_a_game {
             places.push(Row::Back);
         }
         places.extend(locate::places().into_iter().map(Row::Place));
@@ -229,9 +240,10 @@ impl Chooser {
             .map(Path::to_owned)
             .or(home)
             .unwrap_or_else(|| PathBuf::from("/"));
+        let over_a_game = places.first() == Some(&Row::Back);
         let message = match copy {
-            Some(copy) => format!("{}{}", texts.in_use, copy.display()),
-            None => texts.none_found.to_owned(),
+            Some(copy) if over_a_game => format!("{}{}", texts.in_use, copy.display()),
+            _ => texts.none_found.to_owned(),
         };
         let mut chooser = Self {
             texts,
@@ -240,6 +252,7 @@ impl Chooser {
             entries: Vec::new(),
             side: Side::Folder,
             selected: [0; 2],
+            show_hidden: false,
             message,
             problem: false,
             moved: true,
@@ -279,17 +292,25 @@ impl Chooser {
         };
         let mut folders = Vec::new();
         let mut files = Vec::new();
+        let mut hidden = 0;
         for entry in listing.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with('.') {
-                continue;
-            }
             let path = entry.path();
             // A link to a folder is a folder.
-            if path.is_dir() {
+            let folder = path.is_dir();
+            if !folder && !locate::shown(&name, &entry) {
+                continue;
+            }
+            if name.starts_with('.') {
+                hidden += 1;
+                if !self.show_hidden {
+                    continue;
+                }
+            }
+            if folder {
                 folders.push(path);
-            } else if locate::shown(&name, &entry) {
+            } else {
                 files.push(path);
             }
         }
@@ -308,9 +329,16 @@ impl Chooser {
         }
         entries.extend(folders.into_iter().map(Row::Folder));
         entries.extend(files.into_iter().map(Row::File));
+        if hidden > 0 {
+            entries.push(Row::Hidden(hidden));
+        }
         self.selected[Side::Folder as usize] = select
             .and_then(|select| entries.iter().position(|row| row.path() == Some(select)))
-            .or_else(|| entries.iter().position(|row| row != &Row::Up))
+            .or_else(|| {
+                entries
+                    .iter()
+                    .position(|row| !matches!(row, Row::Up | Row::Hidden(_)))
+            })
             .unwrap_or(0);
         self.entries = entries;
         self.folder = folder;
@@ -363,6 +391,18 @@ impl Chooser {
             Row::Place(place) => self.enter(place.path().to_owned(), None),
             Row::Folder(path) => self.enter(path, None),
             Row::Up => self.up(),
+            Row::Hidden(_) => {
+                self.show_hidden = !self.show_hidden;
+                self.enter(self.folder.clone(), None);
+                // Where it was, to switch back at once.
+                if let Some(at) = self
+                    .entries
+                    .iter()
+                    .position(|row| matches!(row, Row::Hidden(_)))
+                {
+                    self.selected[Side::Folder as usize] = at;
+                }
+            }
         }
         None
     }
@@ -549,6 +589,8 @@ impl Chooser {
             Row::Up => format!("⏶ {}", texts.up),
             Row::Folder(path) => format!("📁 {}", name(path)),
             Row::File(path) => format!("💿 {}", name(path)),
+            Row::Hidden(_) if self.show_hidden => format!("👁 {}", texts.hide_hidden),
+            Row::Hidden(count) => format!("👁 {} ({count})", texts.show_hidden),
         };
         egui::RichText::new(text)
     }
@@ -598,6 +640,7 @@ mod tests {
                 Row::Folder(home.join("A")),
                 Row::Folder(home.join("b")),
                 Row::File(home.join("Disc.ISO")),
+                Row::Hidden(1),
             ]
         );
         // The first folder is chosen, not the way up. Down to `b` (held), into it, and back up: `b` is chosen again.
@@ -610,8 +653,15 @@ mod tests {
         assert_eq!(chooser.key(KeyCode::Escape, false), None);
         assert_eq!(chooser.folder, home);
         assert_eq!(chooser.selected[Side::Folder as usize], 2);
-        // A CD image is chosen to be opened, but not again and again while Enter is held.
+        // The hidden ones, shown and left out again; the row stays chosen.
         chooser.key(KeyCode::End, false);
+        chooser.key(KeyCode::Enter, false);
+        assert_eq!(chooser.entries[1], Row::Folder(home.join(".hidden")));
+        assert_eq!(chooser.entries[chooser.selected[1]], Row::Hidden(1));
+        chooser.key(KeyCode::Enter, false);
+        assert_eq!(chooser.entries.len(), 5);
+        // A CD image is chosen to be opened, but not again and again while Enter is held.
+        chooser.key(KeyCode::ArrowUp, false);
         assert_eq!(chooser.key(KeyCode::Enter, true), None);
         assert_eq!(
             chooser.key(KeyCode::Enter, false),

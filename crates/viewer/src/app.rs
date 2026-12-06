@@ -316,6 +316,9 @@ async fn connect(window: Arc<Window>) -> Result<Gpu> {
 /// A copy of the game, and the level of it shown.
 struct Viewer {
     game: GameData,
+    /// Where the copy was opened from (on the desktop): the menu opens there.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    copy: Option<std::path::PathBuf>,
     levels: Vec<String>,
     current: usize,
     scene: Scene,
@@ -335,6 +338,7 @@ impl Viewer {
         let camera = Camera::at_start(&scene);
         Ok(Self {
             game,
+            copy: None,
             levels,
             current,
             scene,
@@ -504,9 +508,9 @@ pub struct App {
     /// What draws the menu (made with the device).
     #[cfg(not(target_arch = "wasm32"))]
     overlay: Option<Overlay>,
-    /// Where the mouse is, in the menu's points.
+    /// Where the mouse is in the window, when it is in it.
     #[cfg(not(target_arch = "wasm32"))]
-    pointer: egui::Pos2,
+    cursor: Option<winit::dpi::PhysicalPosition<f64>>,
     /// What was chosen in the menu at the last frame, to be done.
     #[cfg(not(target_arch = "wasm32"))]
     choice: Option<Choice>,
@@ -552,6 +556,25 @@ impl App {
         Self::with(None, fullscreen).choose()
     }
 
+    /// The window with the menu, in the folder of the copy at `path`, which did not open: the menu says why.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn failed_to_open(path: &std::path::Path, error: &anyhow::Error, fullscreen: bool) -> Self {
+        let mut app = Self::with(None, fullscreen);
+        let mut chooser = Chooser::new(Some(path), false);
+        chooser.problem(path, error);
+        app.chooser = Some(chooser);
+        app
+    }
+
+    /// Says where the copy shown was opened from: the menu opens there.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn opened_from(mut self, path: &std::path::Path) -> Self {
+        if let Some(viewer) = &mut self.viewer {
+            viewer.copy = Some(path.to_owned());
+        }
+        self
+    }
+
     /// Opens the menu where a copy of the game is chosen, over the game shown.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn choose(mut self) -> Self {
@@ -567,7 +590,7 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             overlay: None,
             #[cfg(not(target_arch = "wasm32"))]
-            pointer: egui::Pos2::ZERO,
+            cursor: None,
             #[cfg(not(target_arch = "wasm32"))]
             choice: None,
             started: false,
@@ -658,10 +681,32 @@ impl App {
         let copy = self
             .viewer
             .as_ref()
-            .map(|viewer| std::path::PathBuf::from(viewer.game.describe()));
-        self.chooser = Some(Chooser::new(copy.as_deref()));
+            .and_then(|viewer| viewer.copy.as_deref());
+        self.chooser = Some(Chooser::new(copy, self.viewer.is_some()));
         self.set_looking(false);
+        // What the mouse did before belongs to the game; where it is now, to the menu.
+        let pointer = self.pointer();
+        if let Some(overlay) = &mut self.overlay {
+            overlay.forget_input();
+            overlay.push(pointer.map_or(egui::Event::PointerGone, egui::Event::PointerMoved));
+        }
         self.show_title();
+    }
+
+    /// Pixels to a point for the menu in the window as it is.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn menu_scale(&self) -> f32 {
+        self.gpu.as_ref().map_or(1.0, |gpu| {
+            crate::choose::scale(gpu.config.height, gpu.window.scale_factor() as f32)
+        })
+    }
+
+    /// Where the mouse is, in the menu's points.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pointer(&self) -> Option<egui::Pos2> {
+        let scale = self.menu_scale();
+        self.cursor
+            .map(|at| egui::pos2(at.x as f32, at.y as f32) / scale)
     }
 
     /// Closes the menu, when there is a game to go back to.
@@ -670,6 +715,9 @@ impl App {
         if self.viewer.is_some() {
             self.chooser = None;
             self.keys.clear();
+            if let Some(overlay) = &mut self.overlay {
+                overlay.forget_input();
+            }
             self.show_title();
         }
     }
@@ -703,7 +751,8 @@ impl App {
         if levels.is_empty() {
             bail!("no levels of the game are in it");
         }
-        let viewer = Viewer::new(game, levels, 0)?;
+        let mut viewer = Viewer::new(game, levels, 0)?;
+        viewer.copy = Some(path.to_owned());
         if let Some(gpu) = &mut self.gpu {
             gpu.renderer.load(&gpu.device, &gpu.queue, &viewer.scene)?;
         }
@@ -741,16 +790,16 @@ impl App {
         if self.chooser.is_none() {
             return false;
         }
-        let scale = self.gpu.as_ref().map_or(1.0, |gpu| {
-            crate::choose::scale(gpu.config.height, gpu.window.scale_factor() as f32)
-        });
+        let scale = self.menu_scale();
+        let pointer = self.pointer();
         let Some(overlay) = &mut self.overlay else {
             return false;
         };
         match event {
-            WindowEvent::CursorMoved { position, .. } => {
-                self.pointer = egui::pos2(position.x as f32, position.y as f32) / scale;
-                overlay.push(egui::Event::PointerMoved(self.pointer));
+            WindowEvent::CursorMoved { .. } => {
+                if let Some(pointer) = pointer {
+                    overlay.push(egui::Event::PointerMoved(pointer));
+                }
             }
             WindowEvent::CursorLeft { .. } => overlay.push(egui::Event::PointerGone),
             WindowEvent::MouseInput { state, button, .. } => {
@@ -760,8 +809,9 @@ impl App {
                     MouseButton::Middle => egui::PointerButton::Middle,
                     _ => return true,
                 };
+                let Some(pos) = pointer else { return true };
                 overlay.push(egui::Event::PointerButton {
-                    pos: self.pointer,
+                    pos,
                     button,
                     pressed: *state == ElementState::Pressed,
                     modifiers: Default::default(),
@@ -1009,8 +1059,16 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.mouse_in_menu(&event) {
-            return;
+        {
+            // Followed also while the game is shown, for when the menu opens.
+            match &event {
+                WindowEvent::CursorMoved { position, .. } => self.cursor = Some(*position),
+                WindowEvent::CursorLeft { .. } => self.cursor = None,
+                _ => {}
+            }
+            if self.mouse_in_menu(&event) {
+                return;
+            }
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),

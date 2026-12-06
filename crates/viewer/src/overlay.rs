@@ -169,6 +169,11 @@ impl Overlay {
         self.events.push(event);
     }
 
+    /// Drops what the mouse did that no frame has taken yet (the menu closed, or opens anew).
+    pub fn forget_input(&mut self) {
+        self.events.clear();
+    }
+
     /// Lays out one frame of `ui` and draws it into `view`, of `size` pixels, at `scale` pixels to a point: over
     /// what is there, or over `background` when given.
     #[allow(clippy::too_many_arguments)]
