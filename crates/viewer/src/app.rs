@@ -4,7 +4,7 @@
 //!
 //! Mouse: click to look around (Esc lets go). W A S D or the arrows: move; Shift faster; Space: open a door, send a
 //! lift. F: fly through walls and back (Space / E up, C / Q down when flying). N / Page Down: next level, P / Page Up:
-//! the one before; R: back to the start. F11 or Alt+Enter: full screen.
+//! the one before; R: back to the start. F11 or Alt+Enter: full screen. A gamepad works too (see [`crate::pad`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+use crate::pad::{Action, PadInput, Pads};
 use crate::render::Renderer;
 use crate::scene::{self, Scene};
 use crate::walk;
@@ -136,6 +137,9 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
 pub const WALK_SPEED: f32 = 1536.0;
 /// Flying speed; Shift makes it three times as fast.
 const FLY_SPEED: f32 = 2048.0;
+/// How fast a gamepad's stick turns the camera at full tilt, radians a second: around, and up or down.
+const PAD_TURN: f32 = 2.6;
+const PAD_PITCH: f32 = 1.8;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Camera {
@@ -328,6 +332,9 @@ pub struct App {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fullscreen: bool,
     keys: HashSet<KeyCode>,
+    pads: Pads,
+    /// Whether the window has the focus: one in the background hears neither keys nor gamepads.
+    focused: bool,
     looking: bool,
     last_frame: Instant,
     error: Option<anyhow::Error>,
@@ -360,6 +367,8 @@ impl App {
             lock_seen: false,
             fullscreen,
             keys: HashSet::new(),
+            pads: Pads::new(),
+            focused: true,
             looking: false,
             last_frame: Instant::now(),
             error: None,
@@ -406,6 +415,19 @@ impl App {
         }
         #[cfg(target_arch = "wasm32")]
         crate::web::set_title(&title);
+    }
+
+    /// Does what a key or a gamepad's button asks for.
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Use if self.walking => self.camera.use_within_reach(&mut self.scene),
+            Action::Use => {}
+            Action::ToggleFlying => self.toggle_walking(),
+            Action::NextLevel => self.switch(1),
+            Action::PreviousLevel => self.switch(-1),
+            Action::Reset => self.reset(),
+            Action::Fullscreen => self.toggle_fullscreen(),
+        }
     }
 
     fn reset(&mut self) {
@@ -529,8 +551,15 @@ impl App {
                 self.set_looking(false);
             }
         }
+        let pad = match self.pads.poll() {
+            pad if self.focused => pad,
+            _ => PadInput::default(),
+        };
+        for &action in &pad.actions {
+            self.act(action);
+        }
         let held = |codes: &[KeyCode]| codes.iter().any(|c| self.keys.contains(c));
-        let fast = held(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        let fast = held(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) || pad.fast;
         let speed = match (self.walking, fast) {
             (true, false) => WALK_SPEED,
             (true, true) => WALK_SPEED * 2.0,
@@ -543,30 +572,36 @@ impl App {
             self.camera.forward()
         };
         let right = forward.cross(Vec3::Y).normalize_or_zero();
-        let mut motion = Vec3::ZERO;
+        // Keys and buttons go at full speed; a stick as far as it leans.
+        let mut keyed = Vec3::ZERO;
         if held(&[KeyCode::KeyW, KeyCode::ArrowUp]) {
-            motion += forward;
+            keyed += forward;
         }
         if held(&[KeyCode::KeyS, KeyCode::ArrowDown]) {
-            motion -= forward;
+            keyed -= forward;
         }
         if held(&[KeyCode::KeyD]) {
-            motion += right;
+            keyed += right;
         }
         if held(&[KeyCode::KeyA]) {
-            motion -= right;
+            keyed -= right;
         }
+        if !self.walking {
+            if held(&[KeyCode::Space, KeyCode::KeyE]) || pad.up {
+                keyed += Vec3::Y;
+            }
+            if held(&[KeyCode::KeyC, KeyCode::KeyQ]) || pad.down {
+                keyed -= Vec3::Y;
+            }
+        }
+        let [across, ahead] = pad.moving;
+        let motion =
+            (keyed.normalize_or_zero() + forward * ahead + right * across).clamp_length_max(1.0);
         if self.walking {
-            let by = motion.normalize_or_zero() * speed * seconds;
-            self.camera.walk(&self.scene.grid, by, seconds);
+            self.camera
+                .walk(&self.scene.grid, motion * speed * seconds, seconds);
         } else {
-            if held(&[KeyCode::Space, KeyCode::KeyE]) {
-                motion += Vec3::Y;
-            }
-            if held(&[KeyCode::KeyC, KeyCode::KeyQ]) {
-                motion -= Vec3::Y;
-            }
-            self.camera.position += motion.normalize_or_zero() * speed * seconds;
+            self.camera.position += motion * speed * seconds;
         }
         let changes = self.scene.update(elapsed);
         if let Some(gpu) = &self.gpu {
@@ -602,6 +637,9 @@ impl App {
         if held(&[KeyCode::ArrowRight]) {
             self.camera.yaw += turn;
         }
+        let [x, y] = pad.looking;
+        self.camera.yaw += x * PAD_TURN * seconds;
+        self.camera.pitch = (self.camera.pitch + y * PAD_PITCH * seconds).clamp(-1.5, 1.5);
     }
 
     fn draw(&mut self) {
@@ -653,16 +691,16 @@ impl App {
             .iter()
             .any(|k| self.keys.contains(k));
         match key {
-            KeyCode::F11 => self.toggle_fullscreen(),
-            KeyCode::Enter | KeyCode::NumpadEnter if alt => self.toggle_fullscreen(),
+            KeyCode::F11 => self.act(Action::Fullscreen),
+            KeyCode::Enter | KeyCode::NumpadEnter if alt => self.act(Action::Fullscreen),
             KeyCode::Escape if self.looking => self.set_looking(false),
             // A page is not closed from inside it.
             KeyCode::Escape if cfg!(not(target_arch = "wasm32")) => event_loop.exit(),
-            KeyCode::KeyN | KeyCode::PageDown => self.switch(1),
-            KeyCode::KeyP | KeyCode::PageUp => self.switch(-1),
-            KeyCode::KeyR => self.reset(),
-            KeyCode::KeyF => self.toggle_walking(),
-            KeyCode::Space if self.walking => self.camera.use_within_reach(&mut self.scene),
+            KeyCode::KeyN | KeyCode::PageDown => self.act(Action::NextLevel),
+            KeyCode::KeyP | KeyCode::PageUp => self.act(Action::PreviousLevel),
+            KeyCode::KeyR => self.act(Action::Reset),
+            KeyCode::KeyF => self.act(Action::ToggleFlying),
+            KeyCode::Space => self.act(Action::Use),
             _ => {}
         }
     }
@@ -732,9 +770,12 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => self.set_looking(true),
-            WindowEvent::Focused(false) => {
-                self.keys.clear();
-                self.set_looking(false);
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if !focused {
+                    self.keys.clear();
+                    self.set_looking(false);
+                }
             }
             WindowEvent::RedrawRequested => {
                 #[cfg(target_arch = "wasm32")]

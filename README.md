@@ -52,6 +52,16 @@ otwarcie drzwi, przy których się stoi, i wysłanie windy, na której albo obok
 ściany i z powrotem do chodzenia (w locie Spacja / E: w górę, C / Q: w dół); N / Page Down: następny poziom,
 P / Page Up: poprzedni; R: powrót na start; F11 albo Alt+Enter: pełny ekran.
 
+Pad (także w przeglądarce): lewa gałka: ruch (jak mocno wychylona, tak szybko); prawa gałka: rozglądanie; A: drzwi
+i windy (w locie: w górę); B: w locie w dół; Y: latanie i chodzenie; LB / RB: poprzedni / następny poziom; lewy spust
+albo wciśnięta lewa gałka: szybciej; Back / Select: powrót na start; Start: pełny ekran.
+
+**Steam Controller** (i inne kontrolery Valve) jest padem tylko wtedy, gdy przeglądarkę poziomów uruchamia Steam:
+Steam Input udaje wtedy pada Xbox, a bez Steama kontroler działa jako klawiatura i mysz. Dodaj ją w Steamie przez
+*Gry → Dodaj grę spoza Steam do biblioteki…* (plik `target/release/trilogy-viewer`), we *Właściwościach → Opcjach
+uruchamiania* wpisz ścieżkę do swojej kopii gry, i uruchamiaj ze Steama: w trybie pulpitu albo w trybie gry. Prawy
+trackpad działa w szablonie „Gamepad” jak prawa gałka.
+
 Okno otwiera się zmaksymalizowane, z `--fullscreen` od razu na pełnym ekranie. Obraz rysuje się w rozdzielczości
 okna.
 

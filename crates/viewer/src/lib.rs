@@ -7,6 +7,7 @@ mod clock;
 mod doors;
 mod lifts;
 mod lighting;
+mod pad;
 pub mod render;
 pub mod scene;
 mod walk;
