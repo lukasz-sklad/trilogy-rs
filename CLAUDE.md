@@ -49,6 +49,15 @@ web/build.sh    # gdy zmienia się strona albo przeglądarka poziomów
   następny tydzień pokazywał tylko nowe zmiany.
 - **Claude**: cykliczny przegląd w chmurze, w poniedziałki. Raport trafia jako komentarz do PR-a `main → reviewed`.
 
+## Wydania
+
+- Wersja programu jest w `Cargo.toml` (`workspace.package.version`). Wydanie to tag `vX.Y.Z` zgodny z tą wersją:
+  workflow `AppImage` (`.github/workflows/release.yml`) buduje wtedy AppImage z plikiem `.zsync` i publikuje oba w
+  GitHub Releases. Tag i wydanie tylko za zgodą właściciela.
+- W pull requestach zmieniających `packaging/` ten sam workflow tylko buduje AppImage (artefakt do testów).
+- AppImage buduje CI: lokalne pobieranie i uruchamianie `appimagetool` blokuje tryb auto Claude Code.
+- AppImage z grą w środku (własny, właściciela) nigdy nie trafia na GitHub ani nigdzie indziej.
+
 ## Strona
 
 - Wersja przeglądarkowa (`web/`) publikuje się na GitHub Pages przez workflow `pages` przy każdym pushu do `main`.

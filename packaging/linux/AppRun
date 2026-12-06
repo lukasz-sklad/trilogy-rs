@@ -1,0 +1,4 @@
+#!/bin/sh
+# Starts the viewer inside the AppImage. The system's graphics drivers are used, not bundled ones.
+here=$(dirname "$(readlink -f "$0")")
+exec "$here/usr/bin/trilogy-viewer" "$@"
