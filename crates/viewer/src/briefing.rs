@@ -254,7 +254,15 @@ pub fn picture(file: &psxt::TextureFile) -> Vec<[u8; 4]> {
     let mut pixels = vec![[0, 0, 0, 255]; width * height];
     let mut left = 0;
     for page in &file.pages {
-        let (Some(rect), Some(colours)) = (page.rects.first(), page.banks.first()) else {
+        let Some(rect) = page.rects.first() else {
+            continue;
+        };
+        // As in a level: on a 4-bit page the rectangle picks a palette bank; an 8-bit page has one.
+        let bank = match page.depth {
+            psxt::Depth::Bits4 => usize::from(rect.palette).min(page.banks.len().saturating_sub(1)),
+            psxt::Depth::Bits8 => 0,
+        };
+        let Some(colours) = page.banks.get(bank) else {
             continue;
         };
         for y in 0..usize::from(rect.height).min(height) {
@@ -534,6 +542,57 @@ mod tests {
         assert_eq!(picture_file(21), "GFX/PRISHOLD.BND");
         assert_eq!(picture_file(22), "GFX/BONESHIP.BND");
         assert_eq!(picture_file(34), "GFX/BONESHIP.BND");
+    }
+
+    #[test]
+    fn a_chapters_pages_lie_side_by_side_in_their_own_colours() {
+        let page = |depth, banks: Vec<Vec<u16>>, palette| {
+            let mut indices = vec![0u8; psxt::PAGE_SIZE * psxt::PAGE_SIZE];
+            indices[..2].fill(1);
+            psxt::Page {
+                number: 0,
+                depth,
+                indices,
+                banks,
+                rects: vec![psxt::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                    palette,
+                }],
+            }
+        };
+        let colours = |colour: u16, count| {
+            let mut bank = vec![0u16; count];
+            bank[1] = colour;
+            bank
+        };
+        let file = psxt::TextureFile {
+            info: Vec::new(),
+            pages: vec![
+                // An 8-bit page: its rectangle's palette is the page's number.
+                page(psxt::Depth::Bits8, vec![colours(0x001f, 256)], 7),
+                // A 4-bit page: its rectangle picks the second bank.
+                page(
+                    psxt::Depth::Bits4,
+                    vec![colours(0x03e0, 16), colours(0x7c00, 16)],
+                    1,
+                ),
+            ],
+        };
+        let pixels = picture(&file);
+        assert_eq!(pixels.len(), (hud::WIDTH * hud::HEIGHT) as usize);
+        assert_eq!(
+            &pixels[..5],
+            [
+                [255, 0, 0, 255],
+                [255, 0, 0, 255],
+                [0, 0, 255, 255],
+                [0, 0, 255, 255],
+                [0, 0, 0, 255]
+            ]
+        );
     }
 
     #[test]

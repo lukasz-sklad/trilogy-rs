@@ -773,11 +773,15 @@ impl Viewer {
         let loading = briefing.loading();
         let mut loaded = false;
         if loading && let Some((index, inventory)) = self.next.take() {
-            // One that cannot be opened leaves the player where they are.
+            loaded = true;
+            // One that cannot be opened leaves the player where they are, in the mission as it was (not begun
+            // again): the briefing goes at once.
             if let Err(error) = self.open_level(index, gpu, inventory) {
                 note(&format!("{error:#}"));
+                self.briefing = None;
+                self.hud.forget();
+                return loaded;
             }
-            loaded = true;
         }
         let Some(briefing) = &mut self.briefing else {
             return loaded;
@@ -1640,11 +1644,12 @@ impl App {
         let (cell, current) = (viewer.cell, viewer.current);
         if viewer.briefing.is_some() {
             // Any button but those that open the menu or go full screen.
-            let pressed = !pad.buttons.is_empty()
-                && !pad
-                    .actions
-                    .iter()
-                    .any(|action| matches!(action, Action::Menu | Action::Fullscreen));
+            let pressed = pad.buttons.iter().any(|&button| {
+                !matches!(
+                    crate::pad::action(button),
+                    Some(Action::Menu | Action::Fullscreen)
+                )
+            });
             if viewer.run_briefing(elapsed, pressed, self.gpu.as_mut()) {
                 // The time the level took to load is not the briefing's.
                 self.last_frame = Instant::now();
