@@ -74,6 +74,23 @@ pub fn find_level(levels: &[String], wanted: Option<&str>) -> Result<usize> {
         })
 }
 
+/// A cell of a level as the title names it: two numbers, x and z, with anything that is not a digit between them
+/// (`39,100`, `39.100`, `39-100`).
+pub fn parse_cell(text: &str) -> Result<(u16, u16)> {
+    let numbers: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|number| !number.is_empty())
+        .collect();
+    let [x, z] = numbers[..] else {
+        bail!("a cell is two numbers, x and z, as in 39,100: not {text:?}");
+    };
+    let number = |n: &str| {
+        n.parse::<u16>()
+            .with_context(|| format!("no cell {text:?}: {n} is too large"))
+    };
+    Ok((number(x)?, number(z)?))
+}
+
 /// The models numbered `numbers`, each read once from the chunk `chunk` finds for it. One that cannot be read is
 /// reported and left out; one the level does not have is left out.
 fn read_models<'a>(
@@ -222,6 +239,18 @@ impl Camera {
             yaw: scene.start_yaw,
             pitch: 0.0,
         }
+    }
+
+    /// In the middle of cell `(x, z)` of the level, on its floor, looking as at the start. `None` when the level has
+    /// no such cell.
+    pub fn at_cell(scene: &Scene, (x, z): (u16, u16)) -> Option<Self> {
+        scene.grid.cell(x, z)?;
+        let (cx, floor, cz) = scene.grid.cell_centre(x, z);
+        Some(Self {
+            position: Vec3::new(cx as f32, floor as f32 + scene::EYE_HEIGHT, cz as f32),
+            yaw: scene.start_yaw,
+            pitch: 0.0,
+        })
     }
 
     /// Where the camera looks, level with the floor.
@@ -448,6 +477,30 @@ impl Viewer {
         self.took_off = self.camera.position;
     }
 
+    /// Puts the player in cell `cell` of the level: walking if there is room to stand there, else flying.
+    fn go_to(&mut self, cell: (u16, u16)) {
+        let Some(camera) = Camera::at_cell(&self.scene, cell) else {
+            note(&format!(
+                "level {} has no cell {},{} (it has {}×{}): at the start",
+                code(&self.levels[self.current]),
+                cell.0,
+                cell.1,
+                self.scene.grid.width,
+                self.scene.grid.depth
+            ));
+            return;
+        };
+        self.camera = camera;
+        self.took_off = camera.position;
+        self.walking = walk::stands(&self.scene.grid, [camera.position.x, camera.position.z]);
+        if !self.walking {
+            note(&format!(
+                "no room to stand in cell {},{}: flying (F lands)",
+                cell.0, cell.1
+            ));
+        }
+    }
+
     /// Walking to flying, or back: landing where the camera is if there is room to stand, else where flying began,
     /// else (a door has closed there since) flying on.
     fn toggle_walking(&mut self) {
@@ -657,6 +710,14 @@ impl App {
         chooser.problem(path, error);
         app.chooser = Some(chooser);
         app
+    }
+
+    /// Starts in cell `cell` of the level (as the title names it) rather than at the level's start.
+    pub fn in_cell(mut self, cell: (u16, u16)) -> Self {
+        if let Some(viewer) = &mut self.viewer {
+            viewer.go_to(cell);
+        }
+        self
     }
 
     /// Says where the copy shown was opened from: the menu opens there.
@@ -1311,6 +1372,21 @@ impl ApplicationHandler for App {
         {
             viewer.camera.yaw += delta.0 as f32 * 0.003;
             viewer.camera.pitch = (viewer.camera.pitch - delta.1 as f32 * 0.003).clamp(-1.5, 1.5);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cell_is_two_numbers_with_anything_between_them() {
+        for text in ["39,100", "39.100", "39-100", " 39 x 100 ", "(39, 100)"] {
+            assert_eq!(parse_cell(text).unwrap(), (39, 100), "{text}");
+        }
+        for text in ["", "39", "39,100,2", "x,z", "70000,1"] {
+            assert!(parse_cell(text).is_err(), "{text}");
         }
     }
 }

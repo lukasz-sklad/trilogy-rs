@@ -122,9 +122,29 @@
     // Files no level needs (films, music, whole disc images inside a folder) are left in the folder.
     const LARGEST = 64 * 1024 * 1024;
 
+    // What the address asks for: ?poziom=311&komorka=39,100 (or level= and cell=; ":" will do for "=", and "." or
+    // "-" for "," between the cell's numbers).
+    function asked(names) {
+      const decoded = (text) => {
+        try {
+          return decodeURIComponent(text.replace(/\+/g, " ")).trim();
+        } catch {
+          return text.trim();
+        }
+      };
+      for (const part of location.search.slice(1).split(/[&;?\/]/)) {
+        const [, key, value] = part.match(/^([^=:]*)[=:]?(.*)$/);
+        if (names.includes(decoded(key).toLowerCase())) return decoded(value);
+      }
+      return undefined;
+    }
+
     function level() {
-      const asked = new URLSearchParams(location.search).get("level") ?? $("level").value;
-      return asked.trim() || undefined;
+      return asked(["poziom", "level"]) || $("level").value.trim() || undefined;
+    }
+
+    function cell() {
+      return asked(["komorka", "komórka", "cell"]) || undefined;
     }
 
     function begin() {
@@ -152,7 +172,7 @@
     async function fromImage(file) {
       status(`Wczytywanie ${file.name}…`);
       const bytes = new Uint8Array(await file.arrayBuffer());
-      run(() => openImage(file.name, bytes, level()));
+      run(() => openImage(file.name, bytes, level(), cell()));
     }
 
     async function fromFolder(files) {
@@ -163,7 +183,7 @@
         folder.add(file.webkitRelativePath || file.name, new Uint8Array(await file.arrayBuffer()));
         status(`Wczytywanie plików: ${++read}`);
       }
-      run(() => folder.open(level()));
+      run(() => folder.open(level(), cell()));
     }
 
     await init();
@@ -176,7 +196,7 @@
       if (served.ok) {
         status("Wczytywanie gry…");
         const bytes = new Uint8Array(await (await fetch("data/game")).arrayBuffer());
-        run(() => openImage("game", bytes, level()));
+        run(() => openImage("game", bytes, level(), cell()));
       }
     } catch {
       // Nothing served: the player picks the files.

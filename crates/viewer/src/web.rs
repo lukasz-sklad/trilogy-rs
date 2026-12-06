@@ -57,11 +57,20 @@ fn init() {
     std::panic::set_hook(Box::new(|info| show_problem(&info.to_string())));
 }
 
-fn start(game: GameData, level: Option<String>) -> Result<()> {
+/// Starts the viewer at `level` (its number, `311`) or the first, and in `cell` of it (`39,100`) or at its start.
+fn start(game: GameData, level: Option<String>, cell: Option<String>) -> Result<()> {
     let levels = app::levels(&game);
     let current = app::find_level(&levels, level.as_deref())
         .with_context(|| format!("in {}", game_name(&game)))?;
-    App::new(game, levels, current, false)?.spawn()
+    let mut app = App::new(game, levels, current, false)?;
+    // A cell that cannot be read leaves the player at the start: the console says why.
+    if let Some(cell) = cell.filter(|cell| !cell.trim().is_empty()) {
+        match app::parse_cell(&cell) {
+            Ok(cell) => app = app.in_cell(cell),
+            Err(error) => app::note(&format!("{error:#}")),
+        }
+    }
+    app.spawn()
 }
 
 fn game_name(game: &GameData) -> String {
@@ -74,12 +83,17 @@ fn js_error(error: anyhow::Error) -> JsError {
 }
 
 /// Opens a CD image read whole (`bytes`, from the file `name`) and starts the viewer at `level` (its number,
-/// `311`), or the first.
+/// `311`), or the first, in `cell` of it (`39,100`) or at its start.
 #[wasm_bindgen(js_name = openImage)]
-pub fn open_image(name: String, bytes: Vec<u8>, level: Option<String>) -> Result<(), JsError> {
+pub fn open_image(
+    name: String,
+    bytes: Vec<u8>,
+    level: Option<String>,
+    cell: Option<String>,
+) -> Result<(), JsError> {
     let source = trilogy_vfs::open_bytes(bytes, &name).map_err(|e| js_error(e.into()))?;
     let game = GameData::new(source).map_err(|e| js_error(e.into()))?;
-    start(game, level).map_err(js_error)
+    start(game, level, cell).map_err(js_error)
 }
 
 /// The files of a folder, gathered one at a time, then opened together.
@@ -101,9 +115,9 @@ impl Folder {
         self.files.insert(path, bytes);
     }
 
-    /// Finds the game in the files and starts the viewer at `level`, or the first.
-    pub fn open(self, level: Option<String>) -> Result<(), JsError> {
+    /// Finds the game in the files and starts the viewer at `level`, or the first, in `cell` of it or at its start.
+    pub fn open(self, level: Option<String>, cell: Option<String>) -> Result<(), JsError> {
         let game = GameData::new(Box::new(self.files)).map_err(|e| js_error(e.into()))?;
-        start(game, level).map_err(js_error)
+        start(game, level, cell).map_err(js_error)
     }
 }

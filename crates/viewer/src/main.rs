@@ -33,6 +33,9 @@ mod desktop {
         /// The level to open, by its number (111 is the first)
         #[arg(long)]
         level: Option<String>,
+        /// Start in this cell of the level, x,z as the window's title names it (39,100), not at the level's start
+        #[arg(long, value_parser = parse_cell)]
+        cell: Option<(u16, u16)>,
         /// Draw one frame into this PNG file and quit, without a window
         #[arg(long)]
         screenshot: Option<PathBuf>,
@@ -74,6 +77,10 @@ mod desktop {
 
     fn parse_triple(text: &str) -> Result<[f32; 3], String> {
         parse_numbers(text, ',')
+    }
+
+    fn parse_cell(text: &str) -> Result<(u16, u16), String> {
+        app::parse_cell(text).map_err(|error| format!("{error:#}"))
     }
 
     fn parse_pair(text: &str) -> Result<[f32; 2], String> {
@@ -183,7 +190,10 @@ mod desktop {
     /// Draws one frame of a level without a window and writes it as a PNG.
     fn screenshot(args: &Args, scene: &mut Scene, out: &Path) -> Result<()> {
         let offscreen = Offscreen::new(args.size)?;
-        let mut camera = Camera::at_start(scene);
+        let mut camera = args
+            .cell
+            .and_then(|cell| Camera::at_cell(scene, cell))
+            .unwrap_or_else(|| Camera::at_start(scene));
         if let Some(at) = args.at {
             camera.position = Vec3::from(at);
         }
@@ -291,7 +301,11 @@ mod desktop {
             return screenshot(&args, &mut scene, out);
         }
         let opened = open(&args, &data)
-            .and_then(|(game, levels, current)| App::new(game, levels, current, args.fullscreen));
+            .and_then(|(game, levels, current)| App::new(game, levels, current, args.fullscreen))
+            .map(|app| match args.cell {
+                Some(cell) => app.in_cell(cell),
+                None => app,
+            });
         let app = match opened {
             Ok(app) => app.opened_from(&data),
             // A copy given by hand that does not open is an error (as for a script); one found or remembered,
