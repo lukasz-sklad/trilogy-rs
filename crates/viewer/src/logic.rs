@@ -199,6 +199,9 @@ impl Logic {
         let Ok(index) = u8::try_from(action) else {
             return false;
         };
+        // Only the switches this action turns on: not those an earlier battery switch's run turned on, even when
+        // this action is refused before its chain starts.
+        self.switched.clear();
         let done = self.run(index, run, world);
         let every_time = self.actions[action].runs == 255;
         for object in std::mem::take(&mut self.switched) {
