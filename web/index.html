@@ -1,38 +1,69 @@
 <!doctype html>
-<html lang="pl">
+<html lang="pl" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>trilogy-rs: przeglądarka poziomów</title>
+  <script>
+    // The theme chosen last (dark unless light was chosen), set before the page is drawn so that it does not flash.
+    try {
+      if (localStorage.getItem("trilogy-theme") === "light") document.documentElement.dataset.theme = "light";
+    } catch {
+      // No storage (a private window): dark.
+    }
+  </script>
   <style>
-    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
-    html, body { margin: 0; height: 100%; background: #0b0d0c; color: #d6dbd8; }
-    canvas#trilogy { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; outline: none; }
+    :root {
+      font-family: system-ui, sans-serif;
+      --bg: #0b0d0c; --text: #d6dbd8; --muted: #9aa39f; --link: #8fd3b0;
+      --accent: #2f6b4f; --accent-text: #fff; --second: #26302c; --second-text: #e4e9e6;
+      --field: #161b19; --border: #3a4440; --focus: #8fd3b0; --status: #8fd3b0;
+      --problem-bg: #3a1715; --problem-text: #ffd2cc;
+      color-scheme: dark;
+    }
+    :root[data-theme="light"] {
+      --bg: #f3f5f4; --text: #1b211e; --muted: #535d58; --link: #1f6b47;
+      --accent: #2f6b4f; --accent-text: #fff; --second: #dde4e0; --second-text: #1b211e;
+      --field: #fff; --border: #b7c2bc; --focus: #1f6b47; --status: #1f6b47;
+      --problem-bg: #fde3df; --problem-text: #6e1a10;
+      color-scheme: light;
+    }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); }
+    /* Hidden stays hidden whatever display a rule below gives (the canvas would cover the page). */
+    [hidden] { display: none !important; }
+    canvas#trilogy { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; outline: none;
+                     background: #000; }
     main { max-width: 42rem; margin: 0 auto; padding: 3rem 1.5rem; line-height: 1.5; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
     h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
-    .lead { color: #9aa39f; margin-top: 0; }
+    a { color: var(--link); }
+    .lead { color: var(--muted); margin-top: 0; }
     .pick { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1.5rem 0 1rem; }
     label.button { display: inline-block; padding: .7rem 1.1rem; border-radius: .5rem; cursor: pointer;
-                   background: #2f6b4f; color: #fff; font-weight: 600; }
-    label.button.second { background: #26302c; }
-    label.button:focus-within { outline: 2px solid #8fd3b0; }
+                   background: var(--accent); color: var(--accent-text); font-weight: 600; }
+    label.button.second { background: var(--second); color: var(--second-text); }
+    label.button:focus-within, button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
     input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px; }
+    button#theme { padding: .4rem .8rem; border-radius: .5rem; border: 1px solid var(--border); cursor: pointer;
+                   background: var(--second); color: var(--second-text); font: inherit; font-size: .9rem; }
     .level { margin: .5rem 0 1rem; }
-    .level input { width: 5rem; padding: .3rem; background: #161b19; color: inherit; border: 1px solid #3a4440;
-                   border-radius: .3rem; }
-    .note { font-size: .9rem; color: #9aa39f; }
-    #status { min-height: 1.5rem; color: #8fd3b0; }
-    #problem { margin: 1rem 0; padding: .8rem 1rem; border-radius: .5rem; background: #3a1715; color: #ffd2cc;
-               white-space: pre-wrap; }
+    .level input { width: 5rem; padding: .3rem; background: var(--field); color: inherit;
+                   border: 1px solid var(--border); border-radius: .3rem; }
+    .note { font-size: .9rem; color: var(--muted); }
+    #status { min-height: 1.5rem; color: var(--status); }
+    #problem { margin: 1rem 0; padding: .8rem 1rem; border-radius: .5rem; background: var(--problem-bg);
+               color: var(--problem-text); white-space: pre-wrap; }
     #problem.over { position: fixed; left: 1rem; right: 1rem; bottom: 1rem; margin: 0; }
-    kbd { padding: 0 .3rem; border: 1px solid #3a4440; border-radius: .25rem; font-size: .85em; }
-    ul { padding-left: 1.2rem; }
+    kbd { padding: 0 .3rem; border: 1px solid var(--border); border-radius: .25rem; font-size: .85em; }
   </style>
 </head>
 <body>
   <canvas id="trilogy" tabindex="0" hidden></canvas>
   <main id="start">
-    <h1>trilogy-rs</h1>
+    <header>
+      <h1>trilogy-rs</h1>
+      <button id="theme" type="button" aria-pressed="false">Jasny motyw</button>
+    </header>
     <p class="lead">Przeglądarka poziomów gry <i>Alien Trilogy</i> (PC, 1996) z Twojej własnej kopii.</p>
     <div class="pick">
       <label class="button">Wybierz obraz płyty (.iso, .dmg, .bin)
@@ -60,6 +91,25 @@
     import init, { openImage, Folder } from "./pkg/trilogy_viewer.js";
 
     const $ = (id) => document.getElementById(id);
+
+    // Dark or light, kept for the next visit. Set up first, so that it works even if the viewer cannot load.
+    function showTheme() {
+      const light = document.documentElement.dataset.theme === "light";
+      $("theme").textContent = light ? "Ciemny motyw" : "Jasny motyw";
+      $("theme").setAttribute("aria-pressed", String(light));
+    }
+    $("theme").addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+      document.documentElement.dataset.theme = next;
+      try {
+        localStorage.setItem("trilogy-theme", next);
+      } catch {
+        // Not kept: this visit only.
+      }
+      showTheme();
+    });
+    showTheme();
+
     const status = (text) => { $("status").textContent = text; };
     const problem = (text) => {
       const box = $("problem");
