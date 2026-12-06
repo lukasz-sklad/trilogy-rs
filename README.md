@@ -44,6 +44,7 @@ cargo run --release -p trilogy-tools -- cat DANE SECT11/L111LEV.MAP > out/L111LE
 ```sh
 cargo run --release -p trilogy-viewer -- DANE                # od pierwszego poziomu
 cargo run --release -p trilogy-viewer -- DANE --level 311    # wybrany poziom
+cargo run --release -p trilogy-viewer -- DANE --level 111 --cell 39,100   # i komórka, w której się zaczyna
 cargo run --release -p trilogy-viewer                        # kopia znaleziona sama albo zapamiętana
 ```
 
@@ -135,8 +136,10 @@ wersję bez gry). Nową wersję robi się tak samo: z nowego AppImage bez gry.
 
 Ta sama przeglądarka poziomów działa na stronie **https://lukasz-sklad.github.io/trilogy-rs/**. Wybierasz tam obraz
 płyty (`.iso`, `.dmg`, `.bin`) albo folder z grą. Pliki zostają w Twojej przeglądarce, nic nie jest wysyłane, a
-strona nie zawiera danych gry. Rysuje przez WebGPU, a gdzie go nie ma, przez WebGL 2. Poziom można podać w adresie:
-`?level=311`. Stronę publikuje workflow `pages` przy każdym pushu do `main`.
+strona nie zawiera danych gry. Rysuje przez WebGPU, a gdzie go nie ma, przez WebGL 2. Poziom i komórkę, w której się zaczyna,
+można podać w adresie: `?poziom=111&komorka=39,100` (albo `level` i `cell`; zamiast `=` może być `:`, a między
+liczbami komórki `.` albo `-`). Numer komórki, w której się stoi, pokazuje tytuł karty. W komórce, w której nie da się
+stanąć, zaczyna się w locie. Stronę publikuje workflow `pages` przy każdym pushu do `main`.
 
 Budowanie u siebie (potrzebny target `wasm32-unknown-unknown` i `wasm-bindgen-cli` w wersji z `Cargo.lock`, skrypt
 podpowiada polecenie):

@@ -20,7 +20,8 @@ dla graczy i osób z zewnątrz; to, co dotyczy tylko naszej pracy, jest tutaj.
 - Nie przepisujemy ani nie tłumaczymy do repozytorium tekstów z gry.
 - Prywatny kontener z grą zostaje na komputerze właściciela: nigdy nie trafia do rejestru ani do repozytorium.
   `web/container.sh /ścieżka/do/obrazu.iso` buduje go (Podman, `ENGINE=docker` dla Dockera) i uruchamia na
-  `127.0.0.1:7417` (`PORT=...` dla innego portu); strona otwiera grę od razu, bez wybierania plików. Sam
+  `127.0.0.1:7417` (`PORT=...` dla innego portu); strona otwiera grę od razu, bez wybierania plików
+  (`http://127.0.0.1:7417/?poziom=111&komorka=39,100` od razu na poziomie i w komórce). Sam
   `web/Containerfile` buduje wersję bez gry. Portu 8080 nie zajmujemy.
 
 ## Gałęzie i pull requesty

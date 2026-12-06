@@ -33,6 +33,9 @@ mod desktop {
         /// The level to open, by its number (111 is the first)
         #[arg(long)]
         level: Option<String>,
+        /// Start in this cell of the level, x,z as the window's title names it (39,100), not at the level's start
+        #[arg(long, value_parser = parse_cell)]
+        cell: Option<(u16, u16)>,
         /// Draw one frame into this PNG file and quit, without a window
         #[arg(long)]
         screenshot: Option<PathBuf>,
@@ -74,6 +77,10 @@ mod desktop {
 
     fn parse_triple(text: &str) -> Result<[f32; 3], String> {
         parse_numbers(text, ',')
+    }
+
+    fn parse_cell(text: &str) -> Result<(u16, u16), String> {
+        app::parse_cell(text).map_err(|error| format!("{error:#}"))
     }
 
     fn parse_pair(text: &str) -> Result<[f32; 2], String> {
@@ -183,7 +190,17 @@ mod desktop {
     /// Draws one frame of a level without a window and writes it as a PNG.
     fn screenshot(args: &Args, scene: &mut Scene, out: &Path) -> Result<()> {
         let offscreen = Offscreen::new(args.size)?;
-        let mut camera = Camera::at_start(scene);
+        // --at, when given, says where the camera is, and the cell is not used.
+        let mut camera = match args.cell.filter(|_| args.at.is_none()) {
+            Some(cell) => Camera::at_cell(scene, cell).unwrap_or_else(|| {
+                note(&format!(
+                    "the level has no cell {},{} (it has {}×{}): drawn from the start",
+                    cell.0, cell.1, scene.grid.width, scene.grid.depth
+                ));
+                Camera::at_start(scene)
+            }),
+            None => Camera::at_start(scene),
+        };
         if let Some(at) = args.at {
             camera.position = Vec3::from(at);
         }
@@ -283,22 +300,37 @@ mod desktop {
                      folder), as in: trilogy-viewer /path/to/copy.iso"
                 );
             }
-            return App::without_game(args.fullscreen).run();
+            return App::without_game(args.fullscreen)
+                .starting_at(args.level, args.cell)
+                .run();
         };
         if let Some(out) = &args.screenshot {
             let (mut game, levels, current) = open(&args, &data)?;
             let mut scene = app::load_scene(&mut game, &levels[current])?;
             return screenshot(&args, &mut scene, out);
         }
-        let opened = open(&args, &data)
-            .and_then(|(game, levels, current)| App::new(game, levels, current, args.fullscreen));
+        let found = open(&args, &data);
+        // The copy opened and has the level asked for (not its first): what fails from here is that level.
+        let level_failed = found.as_ref().is_ok_and(|&(_, _, current)| current != 0);
+        let opened = found
+            .and_then(|(game, levels, current)| App::new(game, levels, current, args.fullscreen))
+            .map(|app| match args.cell {
+                Some(cell) => app.in_cell(cell),
+                None => app,
+            });
         let app = match opened {
             Ok(app) => app.opened_from(&data),
             // A copy given by hand that does not open is an error (as for a script); one found or remembered,
             // or any with --choose, leaves the menu open to show another.
             Err(error) if args.choose || args.data.is_none() => {
                 note(&format!("{}: {error:#}", data.display()));
-                App::failed_to_open(&data, &error, args.fullscreen)
+                let app = App::failed_to_open(&data, &error, args.fullscreen)
+                    .starting_at(args.level.clone(), args.cell);
+                if level_failed {
+                    app.level_failed_in(&data)
+                } else {
+                    app
+                }
             }
             Err(error) => return Err(error),
         };

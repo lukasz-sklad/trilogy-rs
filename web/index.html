@@ -122,9 +122,24 @@
     // Files no level needs (films, music, whole disc images inside a folder) are left in the folder.
     const LARGEST = 64 * 1024 * 1024;
 
+    // What the address asks for: ?poziom=311&komorka=39,100 (or level= and cell=; "poziom:311" will do for
+    // "poziom=311", and "." or "-" for "," between the cell's numbers). Parameters are split as usual, at "&" only.
+    function asked(names) {
+      for (const [key, value] of new URLSearchParams(location.search)) {
+        const [name, text] = value === "" && key.includes(":")
+          ? [key.slice(0, key.indexOf(":")), key.slice(key.indexOf(":") + 1)]
+          : [key, value];
+        if (names.includes(name.trim().toLowerCase())) return text.trim();
+      }
+      return undefined;
+    }
+
     function level() {
-      const asked = new URLSearchParams(location.search).get("level") ?? $("level").value;
-      return asked.trim() || undefined;
+      return asked(["poziom", "level"]) || $("level").value.trim() || undefined;
+    }
+
+    function cell() {
+      return asked(["komorka", "komórka", "cell"]) || undefined;
     }
 
     function begin() {
@@ -152,7 +167,7 @@
     async function fromImage(file) {
       status(`Wczytywanie ${file.name}…`);
       const bytes = new Uint8Array(await file.arrayBuffer());
-      run(() => openImage(file.name, bytes, level()));
+      run(() => openImage(file.name, bytes, level(), cell()));
     }
 
     async function fromFolder(files) {
@@ -163,7 +178,7 @@
         folder.add(file.webkitRelativePath || file.name, new Uint8Array(await file.arrayBuffer()));
         status(`Wczytywanie plików: ${++read}`);
       }
-      run(() => folder.open(level()));
+      run(() => folder.open(level(), cell()));
     }
 
     await init();
@@ -176,7 +191,7 @@
       if (served.ok) {
         status("Wczytywanie gry…");
         const bytes = new Uint8Array(await (await fetch("data/game")).arrayBuffer());
-        run(() => openImage("game", bytes, level()));
+        run(() => openImage("game", bytes, level(), cell()));
       }
     } catch {
       // Nothing served: the player picks the files.
