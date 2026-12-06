@@ -1,6 +1,6 @@
-//! Lifts: a rectangle of cells whose floor goes between two heights, its model (if it has one) riding on it. In
-//! the game switches send a lift; here the player sends one from on it or beside it ([`Lift::try_send`]), as doors
-//! open for anyone until switches come with the game's logic.
+//! Lifts: a rectangle of cells whose floor goes between two heights, its model (if it has one) riding on it.
+//! Switches send a lift ([`Lift::switch`], from the level's actions): once it has all the presses it needs it goes
+//! to its other end, and it may come back by itself after a while. One that needs no presses goes by itself.
 
 use std::ops::Range;
 
@@ -12,8 +12,6 @@ use crate::walk::MODEL_FLOOR;
 
 /// How fast a lift goes, world units a second: 32 a tick, a fast one 64.
 const SPEED: f32 = 32.0 * TICKS;
-/// How far from its rectangle the player can send a lift.
-const REACH: f32 = 512.0;
 /// The floor and ceiling heights the cells keep are in steps of this.
 const STEP: f32 = 32.0;
 
@@ -40,6 +38,9 @@ pub struct Lift {
     /// Seconds left before it goes back.
     left: f32,
     speed: f32,
+    /// Switch presses it needs to move, and those it has.
+    needs: u8,
+    pressed: u8,
     /// The model's vertices in the scene, and their heights above the lift's floor.
     pub vertices: Range<usize>,
     heights: Vec<f32>,
@@ -89,26 +90,40 @@ impl Lift {
             hold: (record.hold != 0).then(|| f32::from(record.hold) / TICKS),
             left: 0.0,
             speed: if record.fast() { SPEED * 2.0 } else { SPEED },
+            needs: record.switches,
+            pressed: record.pressed,
             vertices,
             heights,
         })
     }
 
-    /// Whether `at` (x, z) is on the lift or less than `REACH` from it.
-    fn within(&self, at: [f32; 2]) -> bool {
-        let [x0, x1, z0, z1] = self.area;
-        (x0 - REACH..=x1 + REACH).contains(&at[0]) && (z0 - REACH..=z1 + REACH).contains(&at[1])
-    }
-
-    /// Sends the lift to its other end if the player, at `at` (x, z), can reach it and it is standing still.
-    /// Returns whether it set off.
-    pub fn try_send(&mut self, at: [f32; 2]) -> bool {
-        if self.moving || self.left > 0.0 || !self.within(at) {
+    /// Adds `presses` switch presses (with `last_only`, only when it needs just one more); once it has all it needs
+    /// it sets off for its other end. Returns whether it took them: not while it moves or waits to go back, nor when
+    /// it has all it needs.
+    pub fn switch(&mut self, presses: u8, last_only: bool) -> bool {
+        if self.moving
+            || self.left > 0.0
+            || self.pressed >= self.needs
+            || (last_only && i32::from(self.pressed) < i32::from(self.needs) - 1)
+        {
             return false;
         }
+        self.pressed = self.pressed.wrapping_add(presses);
+        if self.pressed >= self.needs {
+            self.set_off();
+        }
+        true
+    }
+
+    fn set_off(&mut self) {
         self.up = !self.up;
         self.moving = true;
-        true
+    }
+
+    /// Whether `at` (x, z) is on the lift.
+    pub fn under(&self, at: [f32; 2]) -> bool {
+        let [x0, x1, z0, z1] = self.area;
+        (x0..x1).contains(&at[0]) && (z0..z1).contains(&at[1])
     }
 
     /// Makes the cells' floors where the lift is, their ceilings where they were. Those with no floor face of
@@ -132,9 +147,13 @@ impl Lift {
             self.left -= seconds;
             if self.left <= 0.0 {
                 self.left = 0.0;
-                self.up = !self.up;
-                self.moving = true;
+                self.set_off();
             }
+        }
+        // One that needs no presses goes by itself.
+        if self.needs == 0 && !self.moving && self.left == 0.0 && self.pressed == 0 {
+            self.pressed = 1;
+            self.set_off();
         }
         if !self.moving {
             return false;
@@ -149,11 +168,11 @@ impl Lift {
         };
         if self.y == target {
             self.moving = false;
-            // At an end: it goes back after a while if it is away from its start, or if it always does.
-            if let Some(hold) = self.hold
-                && (self.returns || self.up != self.started_up)
-            {
-                self.left = hold;
+            // At an end: it goes back after a while if it is away from its start, or if it always does; else it
+            // waits for switches again.
+            match self.hold {
+                Some(hold) if self.returns || self.up != self.started_up => self.left = hold,
+                _ => self.pressed = 0,
             }
         }
         self.set_cells(grid);
@@ -194,6 +213,7 @@ mod tests {
             returns,
             hold,
             switches: 1,
+            pressed: 0,
             model: 0,
         };
         let lift = Lift::new(&record, &grid, 0..1, vec![16.0]).unwrap();
@@ -205,7 +225,6 @@ mod tests {
     /// The grid spans -1536 to 1536 both ways: the lift x -1024 to 0, z -512 to 1024.
     const ON: [f32; 2] = [-512.0, 0.0];
     const BESIDE: [f32; 2] = [-1300.0, 0.0];
-    const FAR: [f32; 2] = [1400.0, 0.0];
 
     fn run(lift: &mut Lift, grid: &mut Grid, seconds: f32) {
         for _ in 0..(seconds * 100.0).round() as usize {
@@ -214,12 +233,12 @@ mod tests {
     }
 
     #[test]
-    fn goes_up_when_sent_and_carries_its_cells() {
+    fn goes_up_when_switched_and_carries_its_cells() {
         let (mut grid, mut lift) = setting(0, 0, 0);
         assert_eq!(grid.cell(1, 2).unwrap().floor(), 64);
-        assert!(!lift.try_send(FAR));
-        assert!(lift.try_send(BESIDE));
-        assert!(!lift.try_send(ON));
+        assert!(lift.under(ON) && !lift.under(BESIDE));
+        assert!(lift.switch(1, false));
+        assert!(!lift.switch(1, false));
         // 1280 units at 960 a second.
         run(&mut lift, &mut grid, 0.5);
         assert!(lift.moving);
@@ -240,10 +259,10 @@ mod tests {
         }];
         lift.place(&mut model);
         assert_eq!(model[0].position[1], 1344.0 + 16.0);
-        // No hold: it stays up until sent down.
+        // No hold: it stays up until switched again.
         run(&mut lift, &mut grid, 5.0);
         assert_eq!(grid.cell(2, 4).unwrap().floor(), 1344);
-        assert!(lift.try_send(ON));
+        assert!(lift.switch(1, true));
         run(&mut lift, &mut grid, 2.0);
         assert_eq!(grid.cell(2, 4).unwrap().floor(), 64);
     }
@@ -253,24 +272,54 @@ mod tests {
         // Up at the start, fast (1920 a second), back after 60 ticks (2 s).
         let (mut grid, mut lift) = setting(17, 0, 60);
         assert_eq!(grid.cell(1, 2).unwrap().floor(), 1344);
-        assert!(lift.try_send(ON));
+        assert!(lift.switch(1, false));
         run(&mut lift, &mut grid, 1.0);
         assert_eq!(grid.cell(1, 2).unwrap().floor(), 64);
-        // It cannot be sent while it waits.
-        assert!(!lift.try_send(ON));
+        // It cannot be switched while it waits.
+        assert!(!lift.switch(1, false));
         run(&mut lift, &mut grid, 1.5);
         assert_eq!(grid.cell(1, 2).unwrap().floor(), 64);
         run(&mut lift, &mut grid, 1.0);
         assert_eq!(grid.cell(1, 2).unwrap().floor(), 1344);
-        // Back at its start, it stays.
+        // Back at its start, it stays, and waits for switches again.
         run(&mut lift, &mut grid, 5.0);
         assert_eq!(grid.cell(1, 2).unwrap().floor(), 1344);
+        assert!(lift.switch(1, false));
+    }
+
+    #[test]
+    fn moves_once_it_has_all_the_presses_it_needs() {
+        let (mut grid, _) = setting(0, 0, 0);
+        let mut record = level::Lift {
+            cell: (1, 2),
+            size: (2, 3),
+            rise: 40,
+            flags: 0,
+            returns: 0,
+            hold: 0,
+            switches: 2,
+            pressed: 0,
+            model: 0,
+        };
+        let mut lift = Lift::new(&record, &grid, 0..0, Vec::new()).unwrap();
+        // The last press only when it needs just one more.
+        assert!(!lift.switch(1, true));
+        assert!(lift.switch(1, false));
+        assert!(!lift.moving);
+        assert!(lift.switch(1, true));
+        assert!(lift.moving);
+        // One that needs none goes by itself, and on and on.
+        record.switches = 0;
+        let mut lift = Lift::new(&record, &grid, 0..0, Vec::new()).unwrap();
+        run(&mut lift, &mut grid, 0.05);
+        assert!(lift.moving);
+        assert!(!lift.switch(1, false));
     }
 
     #[test]
     fn one_that_returns_goes_back_and_forth() {
         let (mut grid, mut lift) = setting(0, 60, 60);
-        assert!(lift.try_send(ON));
+        assert!(lift.switch(1, false));
         let mut ends = Vec::new();
         for _ in 0..1000 {
             lift.update(0.01, &mut grid);
@@ -297,6 +346,7 @@ mod tests {
             returns: 0,
             hold: 0,
             switches: 1,
+            pressed: 0,
             model: 0,
         };
         Lift::new(&record, &grid, 0..0, Vec::new())
@@ -318,6 +368,7 @@ mod tests {
             returns: 0,
             hold: 0,
             switches: 0,
+            pressed: 0,
             model: 0,
         };
         assert!(Lift::new(&record, &grid, 0..0, Vec::new()).is_none());

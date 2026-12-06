@@ -13,6 +13,8 @@ use crate::animation::Animations;
 use crate::doors::Door;
 use crate::lifts::Lift;
 use crate::lighting::Lights;
+use crate::logic::{Logic, Said, World};
+use crate::panels::{self, Panel, Panels};
 use trilogy_formats::psxt::{self, Depth, PAGE_SIZE, TextureFile};
 
 /// Eye height above the floor, in world units (a cell is 512).
@@ -46,6 +48,10 @@ pub struct Scene {
     /// The doors and lifts, their models among `vertices`.
     pub doors: Vec<Door>,
     pub lifts: Vec<Lift>,
+    /// The switches on walls, their looks among `vertices`.
+    pub panels: Panels,
+    /// What the level's actions do.
+    pub logic: Logic,
     pub lights: Lights,
     pub animations: Animations,
     /// The faces with animated textures, their vertices together in `animated_vertices`.
@@ -72,11 +78,13 @@ struct AnimatedFace {
     positions: Vec<[f32; 3]>,
 }
 
-/// What changed as the scene ran on: the lights, and the vertices of faces that show a new frame.
+/// What changed as the scene ran on: the lights, the vertices of faces that show a new frame, and those of
+/// switches that changed their look.
 #[derive(Debug, Default)]
 pub struct Changes {
     pub lights: bool,
     pub vertices: Option<Range<usize>>,
+    pub panels: Vec<Range<usize>>,
 }
 
 impl Scene {
@@ -116,14 +124,58 @@ impl Scene {
         [x as f32, y as f32 + EYE_HEIGHT, z as f32]
     }
 
-    /// Runs the lights and animated textures on by `seconds`.
+    /// The player, at `at` (x, z), is in the cell they are in: its action runs as they walk in. Returns what they
+    /// are told.
+    pub fn walk_into(&mut self, at: [f32; 2]) -> Option<Said> {
+        let action = self
+            .grid
+            .cell_at(at[0] as i32, at[1] as i32)
+            .map_or(0, |(cell, _, _)| cell.action());
+        let (logic, mut world) = self.world();
+        logic.walk_into(action, &mut world)
+    }
+
+    /// The player, at `at` (x, z) with their feet at `feet` looking along `ahead` (x, z), uses the switch or the
+    /// door in front of them. Returns what they are told.
+    pub fn use_ahead(&mut self, at: [f32; 2], feet: f32, ahead: [f32; 2]) -> Option<Said> {
+        let (logic, mut world) = self.world();
+        logic.use_ahead(at, feet, ahead, &mut world)
+    }
+
+    fn world(&mut self) -> (&mut Logic, World<'_>) {
+        let Scene {
+            logic,
+            grid,
+            doors,
+            lifts,
+            lights,
+            animations,
+            panels,
+            ..
+        } = self;
+        (
+            logic,
+            World {
+                grid,
+                doors,
+                lifts,
+                lights,
+                animations,
+                panels,
+            },
+        )
+    }
+
+    /// Runs the lights, animated textures and switches on by `seconds`.
     pub fn update(&mut self, seconds: f32) -> Changes {
         let lights = self.lights.update(seconds);
+        let panels = self.panels.update(seconds, &mut self.vertices);
         let slots = self.animations.update(seconds);
         if slots.is_empty() {
             return Changes {
                 lights,
                 vertices: None,
+                panels,
             };
         }
         let mut moved = vec![false; slots.iter().max().map_or(0, |&s| s + 1)];
@@ -157,6 +209,7 @@ impl Scene {
         Changes {
             lights,
             vertices: any.then(|| self.animated_vertices.clone()),
+            panels,
         }
     }
 }
@@ -171,43 +224,58 @@ struct Placed {
     bottom: f32,
 }
 
-/// Turns texture numbers into layers, making each layer the first time a page and bank are used.
+/// Turns texture numbers into layers, making each layer the first time a page and bank are used. The level's
+/// texture file is the first; others (the switches') may follow.
 struct Textures<'a> {
-    file: &'a TextureFile,
-    /// Every rectangle, in page order: (page, rectangle). A face's texture number indexes this.
-    rects: Vec<(usize, psxt::Rect)>,
-    layers: HashMap<(usize, usize), u32>,
+    files: Vec<&'a TextureFile>,
+    /// Every rectangle of each file, in page order: (page, rectangle). A face's texture number indexes this.
+    rects: Vec<Vec<(usize, psxt::Rect)>>,
+    /// (file, page, bank) to layer.
+    layers: HashMap<(usize, usize, usize), u32>,
     pixels: Vec<Vec<u8>>,
 }
 
 impl<'a> Textures<'a> {
-    fn new(file: &'a TextureFile) -> Self {
-        let rects = file
-            .pages
+    fn new(files: Vec<&'a TextureFile>) -> Self {
+        let rects = files
             .iter()
-            .enumerate()
-            .flat_map(|(i, page)| page.rects.iter().map(move |r| (i, *r)))
+            .map(|file| {
+                file.pages
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, page)| page.rects.iter().map(move |r| (i, *r)))
+                    .collect()
+            })
             .collect();
         Self {
-            file,
+            files,
             rects,
             layers: HashMap::new(),
             pixels: Vec::new(),
         }
     }
 
+    /// Where texture `texture` of the level's file is.
     fn place(&mut self, texture: u16) -> Option<Placed> {
-        let &(page_number, rect) = self.rects.get(usize::from(texture))?;
-        let page = &self.file.pages[page_number];
+        self.place_in(0, texture)
+    }
+
+    /// Where texture `texture` of file `file` is.
+    fn place_in(&mut self, file: usize, texture: u16) -> Option<Placed> {
+        let &(page_number, rect) = self.rects.get(file)?.get(usize::from(texture))?;
+        let page = &self.files[file].pages[page_number];
         // On a 4-bit page the rectangle picks a palette bank; 8-bit pages have one.
         let bank = match page.depth {
             Depth::Bits4 => usize::from(rect.palette).min(page.banks.len() - 1),
             Depth::Bits8 => 0,
         };
-        let layer = *self.layers.entry((page_number, bank)).or_insert_with(|| {
-            self.pixels.push(page.to_rgba(bank));
-            self.pixels.len() as u32 - 1
-        });
+        let layer = *self
+            .layers
+            .entry((file, page_number, bank))
+            .or_insert_with(|| {
+                self.pixels.push(page.to_rgba(bank));
+                self.pixels.len() as u32 - 1
+            });
         // Texel centres, so that nearest sampling stays inside the rectangle.
         let size = PAGE_SIZE as f32;
         let (x, y) = (f32::from(rect.x), f32::from(rect.y));
@@ -303,19 +371,47 @@ const HIDDEN: Placed = Placed {
 /// How far above the floor a door's or a lift's model stands.
 const MODEL_RAISED: f32 = 16.0;
 
-/// The models of a level's doors and lifts, by number ([`level::Door::model`], [`level::Lift::model`]).
+/// The models of a level's doors and lifts, by number ([`level::Door::model`], [`level::Lift::model`]), and those
+/// of the switches on its walls with their textures.
 #[derive(Debug, Default)]
 pub struct Models {
     pub doors: HashMap<u8, Model>,
     pub lifts: HashMap<u8, Model>,
+    pub switches: Option<Switches>,
 }
 
-/// Adds a model's faces, its vertices where `point` puts them. Returns the vertices added.
+/// The switches' models (`GFX/OBJ3D.BND`, by number) and textures (`LANGUAGE/PNL0GFX?.BND`, or `PNL1` for the
+/// alien ones).
+#[derive(Debug)]
+pub struct Switches {
+    pub models: HashMap<u8, Model>,
+    pub textures: TextureFile,
+    /// The alien ones: their models come 16 after the others'.
+    pub alien: bool,
+}
+
+/// How large a switch is drawn, of its model's size.
+const SWITCH_SCALE: f32 = 0.875;
+
+/// The first of the four models of a switch of kind `kind` (see [`panels::LOOKS`]), if it is drawn so.
+fn switch_model(kind: u8, alien: bool) -> Option<u8> {
+    let model = match kind {
+        22 => 11,
+        24 => 3,
+        26 => 15,
+        27 => 7,
+        _ => return None,
+    };
+    Some(if alien { model + 16 } else { model })
+}
+
+/// Adds a model's faces, its vertices where `point` puts them, its textures from file `file`. Returns the vertices
+/// added.
 fn add_model(
     scene: &mut Scene,
     see_through: &mut Vec<u32>,
     placed: &mut Textures,
-    model: Option<&Model>,
+    (model, file): (Option<&Model>, usize),
     point: impl Fn(level::Vertex) -> [f32; 3],
 ) -> Range<usize> {
     let first = scene.vertices.len();
@@ -323,7 +419,7 @@ fn add_model(
         return first..first;
     };
     for face in &model.faces {
-        let texture = || placed.place(face.texture);
+        let texture = || placed.place_in(file, face.texture);
         match add_face(scene, texture, face, &model.vertices, &point, true) {
             Some(added) => add_triangles(scene, see_through, face, added),
             None => scene.skipped += 1,
@@ -347,8 +443,13 @@ fn table<T: Default>(
 /// The scene of a level: its map (faces, doors, lifts, lights, animated textures), the models of its doors and
 /// lifts (a door without one still closes its cells, a lift without one still carries them) and its textures.
 pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
-    let mut placed = Textures::new(textures);
+    let mut files = vec![textures];
+    files.extend(models.switches.as_ref().map(|switches| &switches.textures));
+    let mut placed = Textures::new(files);
     let mut problems = Vec::new();
+    let objects = table(&mut problems, "objects", map.objects());
+    let actions = table(&mut problems, "actions", map.actions());
+    let commands = table(&mut problems, "commands", map.commands());
     let doors = table(&mut problems, "doors", map.doors());
     let lifts = table(&mut problems, "lifts", map.lifts());
     let lights = table(&mut problems, "lights", map.lights());
@@ -454,7 +555,7 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
             ]
         };
         let model = models.doors.get(&record.model);
-        let range = add_model(&mut scene, &mut see_through, &mut placed, model, point);
+        let range = add_model(&mut scene, &mut see_through, &mut placed, (model, 0), point);
         let shut = scene.vertices[range.clone()]
             .iter()
             .map(|v| v.position[1])
@@ -481,7 +582,7 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
             ]
         };
         let model = models.lifts.get(&record.model);
-        let range = add_model(&mut scene, &mut see_through, &mut placed, model, point);
+        let range = add_model(&mut scene, &mut see_through, &mut placed, (model, 0), point);
         let heights = scene.vertices[range.clone()]
             .iter()
             .map(|v| v.position[1])
@@ -492,6 +593,50 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
             scene.lifts.push(lift);
         }
     }
+    let mut switches = Vec::new();
+    for (object, record) in objects.iter().enumerate().filter(|(_, o)| o.switch()) {
+        let (x, z) = (u16::from(record.cell.0), u16::from(record.cell.1));
+        let Some(floor) = scene.grid.cell(x, z).map(|cell| cell.floor()) else {
+            continue;
+        };
+        let (x, _, z) = scene.grid.cell_centre(x, z);
+        let (x, floor, z) = (x as f32, floor as f32, z as f32);
+        // As a door turns; its front faces the other way.
+        let turn = f32::from(record.rotation) * std::f32::consts::FRAC_PI_4;
+        let (sin, cos) = (std::f32::consts::PI - turn).sin_cos();
+        let point = |v: level::Vertex| {
+            let (vx, vz) = (f32::from(v.x) * SWITCH_SCALE, f32::from(v.z) * SWITCH_SCALE);
+            [
+                x + vx * cos + vz * sin,
+                floor + f32::from(v.y) * SWITCH_SCALE,
+                z - vx * sin + vz * cos,
+            ]
+        };
+        let first = switch_model(
+            record.kind,
+            models.switches.as_ref().is_some_and(|s| s.alien),
+        );
+        let looks: [Range<usize>; panels::LOOKS] = std::array::from_fn(|look| {
+            let model = models
+                .switches
+                .as_ref()
+                .zip(first)
+                .and_then(|(switches, first)| switches.models.get(&(first + look as u8)));
+            add_model(&mut scene, &mut see_through, &mut placed, (model, 1), point)
+        });
+        // A pod is used from any side.
+        let front = (record.kind != 32).then(|| [turn.sin(), -turn.cos()]);
+        switches.push(Panel::new(
+            object,
+            record.kind,
+            [x, floor, z],
+            front,
+            looks,
+            &scene.vertices,
+        ));
+    }
+    scene.panels = Panels::new(switches, &mut scene.vertices);
+    scene.logic = Logic::new(actions, commands);
     let opaque = scene.indices.len() as u32;
     scene.indices.extend(see_through);
     scene.opaque = 0..opaque;

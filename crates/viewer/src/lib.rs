@@ -13,9 +13,11 @@ mod lifts;
 mod lighting;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod locate;
+mod logic;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod overlay;
 pub mod pad;
+mod panels;
 pub mod render;
 pub mod scene;
 mod walk;

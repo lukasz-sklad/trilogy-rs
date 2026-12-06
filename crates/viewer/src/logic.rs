@@ -1,0 +1,706 @@
+//! What happens in a level, as its actions say ([`trilogy_formats::level::Action`]): walking into a cell runs the
+//! action it names, and using a switch or a door runs the action that turns it on or opens it. An action runs its
+//! chain of commands: switch presses for doors, lifts, lights and animated textures, switches turned on, the level's
+//! exit. A command that cannot be done (a door that needs another switch first, a lift on its way) ends the chain
+//! there.
+
+use std::fmt;
+
+use trilogy_formats::level::{self, Command, Grid};
+
+use crate::animation::Animations;
+use crate::doors::{Door, Unlock};
+use crate::lifts::Lift;
+use crate::lighting::Lights;
+use crate::panels::Panels;
+
+/// Commands run at most in one go: a chain that goes round in a circle must end.
+const MOST_COMMANDS: usize = 512;
+/// How far from a switch the player can use it: from anywhere this near, or from ahead of it `REACH_AHEAD` near;
+/// within `REACH_HEIGHT` of its floor.
+const REACH_NEAR: f32 = 350.0;
+const REACH_AHEAD: f32 = 1100.0;
+const REACH_HEIGHT: f32 = 1024.0;
+/// How nearly ahead of the player a switch has to be: the cosine of the angle.
+const AHEAD: f32 = 0.55;
+/// Steps along a line of sight, in world units.
+const SIGHT_STEP: f32 = 96.0;
+
+/// What the player is told (in the game's own words when there is a HUD to show them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Said {
+    /// A door that needs a switch pressed first.
+    Locked,
+    /// A door that only a switch opens.
+    UseItsSwitch,
+    /// A lift on its way, waiting to go back, or that needs another switch first.
+    LiftNotReady,
+    /// A switch that is on already.
+    AlreadyOn,
+    /// A switch that nothing is linked to.
+    NothingLinked,
+    /// The level's exit.
+    Exit,
+    /// A damaged chain of commands, or one the game's logic here does not know yet.
+    Unknown,
+}
+
+impl fmt::Display for Said {
+    fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
+        out.write_str(match self {
+            Said::Locked => "locked: another switch first",
+            Said::UseItsSwitch => "this door opens from a switch",
+            Said::LiftNotReady => {
+                "the lift is not ready: it is moving, or needs another switch first"
+            }
+            Said::AlreadyOn => "this switch is on already",
+            Said::NothingLinked => "this switch is linked to nothing",
+            Said::Exit => "the level's exit (going on to the next level comes later)",
+            Said::Unknown => "this does something the game's logic here does not do yet",
+        })
+    }
+}
+
+/// What the commands change.
+pub struct World<'a> {
+    pub grid: &'a Grid,
+    pub doors: &'a mut [Door],
+    pub lifts: &'a mut [Lift],
+    pub lights: &'a mut Lights,
+    pub animations: &'a mut Animations,
+    pub panels: &'a mut Panels,
+}
+
+/// How a chain of commands is run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Run {
+    /// The player used something (else they walked into a cell).
+    used: bool,
+    /// They are still in the cell whose action ran last: what it does is not done again.
+    again: bool,
+    /// A battery switch on already is used again: turning it on counts as done.
+    on_again: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Logic {
+    actions: Vec<level::Action>,
+    commands: Vec<Command>,
+    /// The action of the cell the player walked into last, if it ran.
+    walked: u8,
+    /// The switches the last chain turned on.
+    switched: Vec<usize>,
+    /// What the last chain said.
+    said: Option<Said>,
+}
+
+impl Logic {
+    pub fn new(actions: Vec<level::Action>, commands: Vec<Command>) -> Self {
+        Self {
+            actions,
+            commands,
+            ..Self::default()
+        }
+    }
+
+    /// The player is in a cell whose action is `action` (0: none). It runs as they walk in; while they stay, what
+    /// it does is not done again. Returns what they are told.
+    pub fn walk_into(&mut self, action: u8, world: &mut World) -> Option<Said> {
+        if action == 0 {
+            self.walked = 0;
+            return None;
+        }
+        let run = Run {
+            used: false,
+            again: action == self.walked,
+            on_again: false,
+        };
+        self.said = None;
+        if self.run(action, run, world) {
+            self.walked = action;
+        }
+        self.said
+    }
+
+    /// The player, at `at` (x, z) with their feet at `feet`, looking along `ahead` (a unit vector, x and z), uses
+    /// what is in front of them: a switch, else a door. Returns what they are told.
+    pub fn use_ahead(
+        &mut self,
+        at: [f32; 2],
+        feet: f32,
+        ahead: [f32; 2],
+        world: &mut World,
+    ) -> Option<Said> {
+        self.said = None;
+        if let Some(object) = switch_ahead(at, feet, ahead, world) {
+            return self.use_switch(object, world);
+        }
+        let door = world
+            .doors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, door)| Some((i, door.reach(at, ahead)?)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)?;
+        if world.doors[door].powered() {
+            world.doors[door].open();
+            return None;
+        }
+        // The action that opens it, not one a switch turns on with it.
+        let Some(action) = (1..self.actions.len()).find(|&action| {
+            self.has(action, Command::OPEN_DOOR, Some(door))
+                && !self.has(action, Command::SWITCH, None)
+        }) else {
+            return Some(Said::UseItsSwitch);
+        };
+        if self.run_used(action, world) {
+            None
+        } else {
+            Some(self.said.unwrap_or(Said::Locked))
+        }
+    }
+
+    fn use_switch(&mut self, object: usize, world: &mut World) -> Option<Said> {
+        let panel = world.panels.object(object)?;
+        let (on, battery) = (panel.on(), panel.takes_a_battery());
+        let Some(action) = self.switch_action(object) else {
+            return Some(Said::NothingLinked);
+        };
+        if on {
+            // One on already does nothing more; but a battery switch runs its action again (in the game it does
+            // not, and then a lift that comes back by itself can leave the player with no way on).
+            if !battery {
+                return None;
+            }
+            let first = self.actions.get(action)?.first;
+            let run = Run {
+                used: true,
+                again: false,
+                on_again: true,
+            };
+            self.chain(first, run, world);
+            return self.said;
+        }
+        // Until there are pickups, a battery switch turns on without a battery.
+        self.run_used(action, world);
+        self.said
+    }
+
+    /// Runs action `action` as the player uses something. The switches it turned on are pressed; one it turned on
+    /// goes back off if the chain could not be done to its end (to be used again), and so does one of the kind
+    /// whose action runs every time (it sends a lift back and forth).
+    fn run_used(&mut self, action: usize, world: &mut World) -> bool {
+        let run = Run {
+            used: true,
+            again: false,
+            on_again: false,
+        };
+        let Ok(index) = u8::try_from(action) else {
+            return false;
+        };
+        let done = self.run(index, run, world);
+        let every_time = self.actions[action].runs == 255;
+        for object in std::mem::take(&mut self.switched) {
+            if let Some(panel) = world.panels.object(object) {
+                if !done || (every_time && panel.kind == 24) {
+                    panel.set(false);
+                }
+                if done {
+                    world.panels.pressed(object);
+                }
+            }
+        }
+        done
+    }
+
+    /// Runs action `action`, if the player may and it has runs left. Returns whether it was done.
+    fn run(&mut self, action: u8, run: Run, world: &mut World) -> bool {
+        let index = usize::from(action);
+        let Some(record) = self.actions.get(index).copied() else {
+            return false;
+        };
+        if index == 0 || record.runs == 0 || record.by & level::BY_PLAYER == 0 {
+            return false;
+        }
+        let done = self.chain(record.first, run, world);
+        if done && record.runs != 255 {
+            self.actions[index].runs -= 1;
+        }
+        done
+    }
+
+    /// Runs the chain of commands from `first`. Returns whether something was done and nothing refused.
+    fn chain(&mut self, first: u8, run: Run, world: &mut World) -> bool {
+        self.switched.clear();
+        let mut at = first;
+        let mut done = false;
+        for _ in 0..MOST_COMMANDS {
+            if at == 255 {
+                return done;
+            }
+            let Some(&command) = self.commands.get(usize::from(at)) else {
+                self.said = Some(Said::Unknown);
+                return false;
+            };
+            if !self.command(command, run, world) {
+                return false;
+            }
+            done |= command.op != Command::NOTHING;
+            at = command.next;
+        }
+        self.said = Some(Said::Unknown);
+        false
+    }
+
+    /// Does one command. Returns whether it was done.
+    fn command(&mut self, command: Command, run: Run, world: &mut World) -> bool {
+        let target = usize::from(command.target);
+        match command.op {
+            Command::LIGHT => {
+                if run.again {
+                    return false;
+                }
+                world.lights.switch(target, command.delta);
+            }
+            Command::UNLOCK_DOOR | Command::OPEN_DOOR => {
+                let open = command.op == Command::OPEN_DOOR;
+                let Some(door) = world.doors.get_mut(target) else {
+                    return false;
+                };
+                if (open && !run.used) || (!open && run.again) {
+                    return false;
+                }
+                // Unlocked already (by another switch, or from its other side): done, the chain goes on.
+                if door.unlocked() {
+                    if open {
+                        door.open();
+                    }
+                    return true;
+                }
+                if door.unlock(command.delta, open) == Unlock::Refused {
+                    self.said = Some(Said::Locked);
+                    return false;
+                }
+            }
+            // Pickups and enemies come in later steps: what brings them out does nothing yet.
+            Command::PICKUP | Command::ENEMY => {
+                if run.again {
+                    return false;
+                }
+            }
+            Command::SWITCH => {
+                if !run.used {
+                    return false;
+                }
+                let Some(panel) = world.panels.object(target) else {
+                    // A switch not drawn (a kind not known): turning it on is done.
+                    return true;
+                };
+                if panel.on() {
+                    if run.on_again {
+                        return true;
+                    }
+                    self.said = Some(Said::AlreadyOn);
+                    return false;
+                }
+                panel.set(true);
+                self.switched.push(target);
+            }
+            Command::LAST_LIFT_PRESS | Command::LIFT => {
+                let Some(lift) = world.lifts.get_mut(target) else {
+                    return false;
+                };
+                if run.again {
+                    return false;
+                }
+                if !lift.switch(command.delta, command.op == Command::LAST_LIFT_PRESS) {
+                    self.said = Some(Said::LiftNotReady);
+                    return false;
+                }
+            }
+            Command::EXIT => self.said = Some(Said::Exit),
+            Command::ANIMATION => {
+                if run.again {
+                    return false;
+                }
+                world.animations.switch(target, command.delta);
+            }
+            Command::NOTHING => {}
+            _ => {
+                self.said = Some(Said::Unknown);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether action `action`'s chain has a command `op` (for `target`, or any).
+    fn has(&self, action: usize, op: u8, target: Option<usize>) -> bool {
+        let Some(record) = self.actions.get(action) else {
+            return false;
+        };
+        let mut seen = [false; 256];
+        let mut at = record.first;
+        while at != 255 && !seen[usize::from(at)] {
+            seen[usize::from(at)] = true;
+            let Some(command) = self.commands.get(usize::from(at)) else {
+                return false;
+            };
+            if command.op == op && target.is_none_or(|t| usize::from(command.target) == t) {
+                return true;
+            }
+            at = command.next;
+        }
+        false
+    }
+
+    /// The action that turns switch `object` on: first one the player runs that begins by it, then one the player
+    /// runs that turns it on later in its chain, then any that begins by it, then any that turns it on.
+    fn switch_action(&self, object: usize) -> Option<usize> {
+        let begins = |action: usize| {
+            self.commands
+                .get(usize::from(self.actions[action].first))
+                .is_some_and(|c| c.op == Command::SWITCH && usize::from(c.target) == object)
+        };
+        let player = |action: usize| self.actions[action].by & level::BY_PLAYER != 0;
+        let actions = 1..self.actions.len();
+        let has = |action: usize| self.has(action, Command::SWITCH, Some(object));
+        actions
+            .clone()
+            .find(|&a| player(a) && begins(a))
+            .or_else(|| actions.clone().find(|&a| player(a) && has(a)))
+            .or_else(|| actions.clone().find(|&a| begins(a)))
+            .or_else(|| actions.clone().find(|&a| has(a)))
+    }
+}
+
+/// The switch the player, at `at` (x, z) with their feet at `feet` looking along `ahead`, can use: the nearest one
+/// in reach whose front they are in front of, with nothing solid in between.
+fn switch_ahead(at: [f32; 2], feet: f32, ahead: [f32; 2], world: &World) -> Option<usize> {
+    world
+        .panels
+        .panels
+        .iter()
+        .filter_map(|panel| {
+            let (dx, dz) = (panel.at[0] - at[0], panel.at[2] - at[1]);
+            let distance = dx.hypot(dz);
+            // Behind it: no.
+            if let Some([fx, fz]) = panel.front
+                && dx * fx + dz * fz > 0.0
+            {
+                return None;
+            }
+            let facing = (dx * ahead[0] + dz * ahead[1]) / distance.max(1.0);
+            let reached = distance < REACH_AHEAD
+                && (feet - panel.at[1]).abs() < REACH_HEIGHT
+                && (distance < REACH_NEAR || facing > AHEAD)
+                && in_sight(world.grid, at, [panel.at[0], panel.at[2]]);
+            reached.then_some((panel.object, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(object, _)| object)
+}
+
+/// Whether nothing solid is between `from` and `to` (x, z): the cells on the way, all but the last, are inside the
+/// level, not walls, and have room between floor and ceiling.
+fn in_sight(grid: &Grid, from: [f32; 2], to: [f32; 2]) -> bool {
+    let (dx, dz) = (to[0] - from[0], to[1] - from[1]);
+    let steps = (dx.hypot(dz) / SIGHT_STEP) as usize + 1;
+    let last = grid.locate(to[0] as i32, to[1] as i32);
+    (1..steps).all(|i| {
+        let t = i as f32 / steps as f32;
+        let (x, z) = ((from[0] + dx * t) as i32, (from[1] + dz * t) as i32);
+        let Some(cell) = grid.locate(x, z) else {
+            return false;
+        };
+        if Some(cell) == last {
+            return true;
+        }
+        grid.cell(cell.0, cell.1).is_some_and(|cell| {
+            cell.face().is_some() && !cell.solid() && cell.ceiling() > cell.floor()
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::{LOOKS, Panel};
+    use trilogy_formats::level::{Cell, Light};
+
+    /// A 12×12 grid of open cells, floor 64: the world spans -3072 to 3072 both ways.
+    fn grid() -> Grid {
+        let mut open = [0u8; 16];
+        open[11] = 2;
+        Grid {
+            width: 12,
+            depth: 12,
+            cells: vec![Cell(open); 144],
+        }
+    }
+
+    fn door(cell: (u8, u8), lock: u8) -> level::Door {
+        level::Door {
+            cell,
+            flags: 0,
+            hold: 0,
+            lock,
+            rotation: 2,
+            model: 0,
+        }
+    }
+
+    fn action(by: u8, first: u8, runs: u8) -> level::Action {
+        level::Action { by, first, runs }
+    }
+
+    fn command(op: u8, delta: u8, target: u8, next: u8) -> Command {
+        Command {
+            op,
+            next,
+            delta,
+            target,
+        }
+    }
+
+    /// Where a switch stands, its front to +z: from (256, -1792) at cell (6, 2), one on the other side of the grid
+    /// at (-2816, -1792), cell (0, 2).
+    const SWITCH: [f32; 2] = [256.0, -1792.0];
+    const IN_FRONT: [f32; 2] = [256.0, -1192.0];
+    const BEHIND: [f32; 2] = [256.0, -2392.0];
+    const NORTH: [f32; 2] = [0.0, -1.0];
+    const SOUTH: [f32; 2] = [0.0, 1.0];
+    const EAST: [f32; 2] = [1.0, 0.0];
+
+    /// A level: door 0 (lock 2) at cell (2, 8), door 1 (lock 1) at (9, 8), lift 0 at (9, 2), switch object 3 (kind
+    /// 24) at cell (6, 2) and battery switch object 5 at (0, 2), light 0 that waits for 2 presses. Its actions:
+    ///
+    /// 1. switch 3: turns it on, a press for door 0, sends the lift; once.
+    /// 2. opening door 0 with its last press, every time.
+    /// 3. a press for the light, every time (walked into).
+    /// 4. a press for door 1, when shot.
+    /// 5. the exit, twice.
+    /// 6. a command not known.
+    /// 7. a chain that goes round in a circle.
+    /// 8. battery switch 5: turns it on and sends the lift.
+    struct Level {
+        grid: Grid,
+        doors: Vec<Door>,
+        lifts: Vec<Lift>,
+        lights: Lights,
+        animations: Animations,
+        panels: Panels,
+        logic: Logic,
+    }
+
+    impl Level {
+        fn new() -> Self {
+            let grid = grid();
+            let doors = [door((2, 8), 2), door((9, 8), 1)]
+                .iter()
+                .map(|record| Door::new(record, &grid, 0..0, Vec::new()).unwrap())
+                .collect();
+            let lift = level::Lift {
+                cell: (9, 2),
+                size: (1, 1),
+                rise: 40,
+                flags: 0,
+                returns: 0,
+                hold: 0,
+                switches: 1,
+                pressed: 0,
+                model: 0,
+            };
+            let lifts = vec![Lift::new(&lift, &grid, 0..0, Vec::new()).unwrap()];
+            let mut light = Light([0; 28]);
+            light.0[27] = 2;
+            let mut vertices = Vec::new();
+            let looks = || std::array::from_fn::<_, LOOKS, _>(|_| 0..0);
+            let switches = vec![
+                Panel::new(
+                    3,
+                    24,
+                    [SWITCH[0], 64.0, SWITCH[1]],
+                    Some(SOUTH),
+                    looks(),
+                    &vertices,
+                ),
+                Panel::new(
+                    5,
+                    26,
+                    [-2816.0, 64.0, -1792.0],
+                    Some(SOUTH),
+                    looks(),
+                    &vertices,
+                ),
+            ];
+            let actions = vec![
+                action(0, 255, 0),
+                action(1, 0, 1),
+                action(1, 3, 255),
+                action(1, 4, 255),
+                action(2, 5, 255),
+                action(1, 6, 2),
+                action(1, 7, 255),
+                action(1, 8, 255),
+                action(1, 9, 1),
+            ];
+            let commands = vec![
+                command(Command::SWITCH, 1, 3, 1),
+                command(Command::UNLOCK_DOOR, 1, 0, 2),
+                command(Command::LIFT, 1, 0, 255),
+                command(Command::OPEN_DOOR, 1, 0, 255),
+                command(Command::LIGHT, 1, 0, 255),
+                command(Command::UNLOCK_DOOR, 1, 1, 255),
+                command(Command::EXIT, 0, 0, 255),
+                command(99, 0, 0, 255),
+                command(Command::NOTHING, 0, 0, 8),
+                command(Command::SWITCH, 1, 5, 10),
+                command(Command::LIFT, 1, 0, 255),
+            ];
+            Self {
+                panels: Panels::new(switches, &mut vertices),
+                grid,
+                doors,
+                lifts,
+                lights: Lights::new(&[light]),
+                animations: Animations::default(),
+                logic: Logic::new(actions, commands),
+            }
+        }
+
+        fn world(&mut self) -> (&mut Logic, World<'_>) {
+            (
+                &mut self.logic,
+                World {
+                    grid: &self.grid,
+                    doors: &mut self.doors,
+                    lifts: &mut self.lifts,
+                    lights: &mut self.lights,
+                    animations: &mut self.animations,
+                    panels: &mut self.panels,
+                },
+            )
+        }
+
+        fn use_from(&mut self, at: [f32; 2], ahead: [f32; 2]) -> Option<Said> {
+            let (logic, mut world) = self.world();
+            logic.use_ahead(at, 64.0, ahead, &mut world)
+        }
+
+        fn walk_into(&mut self, action: u8) -> Option<Said> {
+            let (logic, mut world) = self.world();
+            logic.walk_into(action, &mut world)
+        }
+
+        fn switch_on(&mut self, object: usize) -> bool {
+            self.panels.object(object).unwrap().on()
+        }
+
+        /// Lets the lifts run for `seconds`.
+        fn wait(&mut self, seconds: f32) {
+            for _ in 0..(seconds * 100.0) as usize {
+                for lift in &mut self.lifts {
+                    lift.update(0.01, &mut self.grid);
+                }
+            }
+        }
+    }
+
+    /// Where the player stands to use door 0 (its middle at (-1792, 1536)) and door 1 ((1792, 1536)).
+    const AT_DOOR_0: [f32; 2] = [-2492.0, 1536.0];
+    const AT_DOOR_1: [f32; 2] = [1092.0, 1536.0];
+
+    #[test]
+    fn a_door_says_it_is_locked_until_its_switch_and_then_opens() {
+        let mut level = Level::new();
+        assert_eq!(level.use_from(AT_DOOR_0, EAST), Some(Said::Locked));
+        assert!(!level.doors[0].unlocked());
+        // The switch: on, a press for the door, the lift sent.
+        assert_eq!(level.use_from(IN_FRONT, NORTH), None);
+        assert!(level.switch_on(3));
+        assert!(!level.doors[0].unlocked());
+        assert!(!level.lifts[0].switch(1, false));
+        // On already, it does nothing more.
+        assert_eq!(level.use_from(IN_FRONT, NORTH), None);
+        // The door has its last press from being used.
+        assert_eq!(level.use_from(AT_DOOR_0, EAST), None);
+        assert!(level.doors[0].unlocked() && !level.doors[0].powered());
+        // One that no action opens says so.
+        assert_eq!(level.use_from(AT_DOOR_1, EAST), Some(Said::UseItsSwitch));
+    }
+
+    #[test]
+    fn a_switch_is_used_from_its_front_in_reach_and_in_sight() {
+        let mut level = Level::new();
+        assert_eq!(level.use_from(BEHIND, SOUTH), None);
+        assert_eq!(level.use_from([256.0, 0.0], NORTH), None);
+        assert_eq!(level.use_from(IN_FRONT, SOUTH), None);
+        assert!(!level.switch_on(3));
+        // A wall between: not in sight.
+        level.grid.cell_mut(6, 3).unwrap().0[10] = 1;
+        assert_eq!(level.use_from([256.0, -892.0], NORTH), None);
+        assert!(!level.switch_on(3));
+        level.grid.cell_mut(6, 3).unwrap().0[10] = 0;
+        assert_eq!(level.use_from([256.0, -892.0], NORTH), None);
+        assert!(level.switch_on(3));
+    }
+
+    #[test]
+    fn a_switch_whose_chain_cannot_be_done_goes_back_off() {
+        let mut level = Level::new();
+        assert!(level.lifts[0].switch(1, false));
+        assert_eq!(level.use_from(IN_FRONT, NORTH), Some(Said::LiftNotReady));
+        assert!(!level.switch_on(3));
+        // Once the lift has arrived, it can be used again.
+        level.wait(3.0);
+        assert_eq!(level.use_from(IN_FRONT, NORTH), None);
+        assert!(level.switch_on(3));
+    }
+
+    #[test]
+    fn a_battery_switch_on_already_runs_its_action_again() {
+        let mut level = Level::new();
+        let at = [-2816.0, -1192.0];
+        assert_eq!(level.use_from(at, NORTH), None);
+        assert!(level.switch_on(5));
+        assert!(!level.lifts[0].switch(1, false));
+        level.wait(3.0);
+        assert_eq!(level.use_from(at, NORTH), None);
+        assert!(level.switch_on(5));
+        assert!(!level.lifts[0].switch(1, false));
+    }
+
+    #[test]
+    fn walking_in_runs_a_cells_action_once_while_the_player_stays() {
+        let mut level = Level::new();
+        assert_eq!(level.walk_into(3), None);
+        assert_eq!(level.lights.presses(0), Some(1));
+        level.walk_into(3);
+        assert_eq!(level.lights.presses(0), Some(1));
+        level.walk_into(0);
+        level.walk_into(3);
+        assert_eq!(level.lights.presses(0), Some(2));
+        // Shot only: walking in does nothing.
+        level.walk_into(4);
+        assert!(!level.doors[1].unlocked());
+        // As many runs as it has.
+        level.walk_into(0);
+        assert_eq!(level.walk_into(5), Some(Said::Exit));
+        level.walk_into(0);
+        assert_eq!(level.walk_into(5), Some(Said::Exit));
+        level.walk_into(0);
+        assert_eq!(level.walk_into(5), None);
+        // A switch is not turned on by walking in.
+        level.walk_into(1);
+        assert!(!level.switch_on(3));
+    }
+
+    #[test]
+    fn a_damaged_chain_ends() {
+        let mut level = Level::new();
+        assert_eq!(level.walk_into(6), Some(Said::Unknown));
+        assert_eq!(level.walk_into(7), Some(Said::Unknown));
+        assert_eq!(level.walk_into(200), None);
+    }
+}

@@ -45,7 +45,8 @@ mod desktop {
         /// Picture size for --screenshot
         #[arg(long, default_value = "1280x720", value_parser = parse_size)]
         size: (u32, u32),
-        /// Walk forward this many seconds before --screenshot, opening doors on the way (to try walls and doors)
+        /// Walk forward this many seconds before --screenshot, using switches and doors on the way (to try walls,
+        /// doors and switches)
         #[arg(long)]
         walk: Option<f32>,
         /// Open full screen (F11 or Alt+Enter switches)
@@ -192,10 +193,20 @@ mod desktop {
         }
         if let Some(seconds) = args.walk {
             let tick = 1.0 / 60.0;
+            let mut told = None;
             // Steps of a 60th: a part step at the end is left out.
             for _ in 0..(seconds.clamp(0.0, 600.0) * 60.0) as usize {
                 scene.update(tick);
-                camera.use_within_reach(scene);
+                // What the player is told, once each time it changes.
+                for said in [
+                    camera.use_ahead(scene),
+                    scene.walk_into([camera.position.x, camera.position.z]),
+                ] {
+                    if said.is_some() && said != told {
+                        note(&said.map(|s| s.to_string()).unwrap_or_default());
+                        told = said;
+                    }
+                }
                 camera.move_doors_and_lifts(scene, tick, |_, _| {});
                 camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
             }
