@@ -1,0 +1,23 @@
+# The browser version, served by a small web server. Built from the repository's top folder:
+#
+#   podman build -f web/Containerfile -t trilogy-web .
+#   podman run --rm -p 127.0.0.1:7417:80 trilogy-web      # then open http://localhost:7417
+#
+# This image holds no game: the page asks for your copy. web/container.sh builds on it a private image with your
+# copy inside, which opens straight away.
+
+FROM docker.io/library/rust:1-slim-bookworm AS build
+RUN rustup target add wasm32-unknown-unknown
+WORKDIR /src
+# wasm-bindgen-cli of the version Cargo.lock names (installed before the sources come, so that it is kept between
+# builds).
+COPY Cargo.lock ./
+RUN version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock) \
+    && cargo install --locked wasm-bindgen-cli --version "$version"
+COPY Cargo.toml ./
+COPY crates crates
+COPY web web
+RUN web/build.sh
+
+FROM docker.io/library/nginx:alpine
+COPY --from=build /src/web/dist /usr/share/nginx/html

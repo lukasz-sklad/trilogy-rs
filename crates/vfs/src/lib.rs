@@ -126,6 +126,21 @@ pub fn open_game(path: &Path) -> io::Result<GameData> {
     GameData::new(open(path)?)
 }
 
+/// A CD image held whole in memory (the browser reads the file the player picks), named `name` in messages. A cue
+/// sheet only names its image, so it cannot be opened this way: the image itself has to be given.
+pub fn open_bytes(bytes: Vec<u8>, name: &str) -> io::Result<Box<dyn Source>> {
+    if cue::looks_like_cue(&bytes[..bytes.len().min(64 * 1024)]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name} is a cue sheet: open the image it names (.bin) instead"),
+        ));
+    }
+    Ok(Box::new(iso::IsoSource::new(
+        io::Cursor::new(bytes),
+        name.to_owned(),
+    )?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,5 +183,29 @@ mod tests {
         assert_eq!(game.files(), vec!["GFX/FONT1GFX.BND", "SECT11/L111LEV.MAP"]);
         assert_eq!(game.read("sect11/l111lev.map").unwrap(), b"map");
         assert!(GameData::new(Box::new(MemorySource::default())).is_err());
+    }
+
+    #[test]
+    fn opens_an_image_held_in_memory() {
+        use iso::build::{Entry, directory, image};
+        let mut sectors = vec![Vec::new(); 20];
+        sectors[18] = directory(
+            18,
+            18,
+            &[Entry {
+                name: "A.TXT;1",
+                lba: 19,
+                size: 2,
+                folder: false,
+            }],
+        );
+        sectors[19] = b"hi".to_vec();
+        let mut source = open_bytes(image(sectors, 18), "test.iso").unwrap();
+        assert_eq!(source.files(), ["A.TXT"]);
+        assert_eq!(source.read("a.txt").unwrap(), b"hi");
+        let cue = b"FILE \"GAME.BIN\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+        let error = open_bytes(cue.to_vec(), "game.cue").err().unwrap();
+        assert!(error.to_string().contains("cue sheet"));
+        assert!(open_bytes(b"not an image".to_vec(), "x").is_err());
     }
 }

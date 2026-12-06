@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>trilogy-rs: przeglądarka poziomów</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+    html, body { margin: 0; height: 100%; background: #0b0d0c; color: #d6dbd8; }
+    canvas#trilogy { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; outline: none; }
+    main { max-width: 42rem; margin: 0 auto; padding: 3rem 1.5rem; line-height: 1.5; }
+    h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
+    .lead { color: #9aa39f; margin-top: 0; }
+    .pick { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1.5rem 0 1rem; }
+    label.button { display: inline-block; padding: .7rem 1.1rem; border-radius: .5rem; cursor: pointer;
+                   background: #2f6b4f; color: #fff; font-weight: 600; }
+    label.button.second { background: #26302c; }
+    label.button:focus-within { outline: 2px solid #8fd3b0; }
+    input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px; }
+    .level { margin: .5rem 0 1rem; }
+    .level input { width: 5rem; padding: .3rem; background: #161b19; color: inherit; border: 1px solid #3a4440;
+                   border-radius: .3rem; }
+    .note { font-size: .9rem; color: #9aa39f; }
+    #status { min-height: 1.5rem; color: #8fd3b0; }
+    #problem { margin: 1rem 0; padding: .8rem 1rem; border-radius: .5rem; background: #3a1715; color: #ffd2cc;
+               white-space: pre-wrap; }
+    #problem.over { position: fixed; left: 1rem; right: 1rem; bottom: 1rem; margin: 0; }
+    kbd { padding: 0 .3rem; border: 1px solid #3a4440; border-radius: .25rem; font-size: .85em; }
+    ul { padding-left: 1.2rem; }
+  </style>
+</head>
+<body>
+  <canvas id="trilogy" tabindex="0" hidden></canvas>
+  <main id="start">
+    <h1>trilogy-rs</h1>
+    <p class="lead">Przeglądarka poziomów gry <i>Alien Trilogy</i> (PC, 1996) z Twojej własnej kopii.</p>
+    <div class="pick">
+      <label class="button">Wybierz obraz płyty (.iso, .dmg, .bin)
+        <input id="image" type="file" accept=".iso,.dmg,.bin,.img">
+      </label>
+      <label class="button second">albo folder z grą
+        <input id="folder" type="file" webkitdirectory multiple>
+      </label>
+    </div>
+    <div class="level">
+      <label>Poziom (np. 311, puste: pierwszy) <input id="level" inputmode="numeric" maxlength="3"></label>
+    </div>
+    <p id="status" role="status"></p>
+    <p id="problem" role="alert" hidden></p>
+    <p class="note">Pliki gry zostają w Twojej przeglądarce: nic nie jest nigdzie wysyłane. Ta strona nie zawiera
+      żadnych danych gry.</p>
+    <p class="note">Sterowanie: kliknięcie w obraz włącza rozglądanie myszą (<kbd>Esc</kbd> je wyłącza);
+      <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> albo strzałki: ruch; <kbd>Shift</kbd>: szybciej;
+      <kbd>Spacja</kbd>: drzwi i windy; <kbd>F</kbd>: latanie; <kbd>N</kbd> / <kbd>P</kbd>: następny / poprzedni
+      poziom; <kbd>R</kbd>: powrót na start; <kbd>F11</kbd>: pełny ekran.</p>
+    <p class="note">Działa przez WebGPU, a gdzie go nie ma, przez WebGL 2.
+      <a href="https://github.com/lukasz-sklad/trilogy-rs">Kod źródłowy</a> (MIT).</p>
+  </main>
+  <script type="module">
+    import init, { openImage, Folder } from "./pkg/trilogy_viewer.js";
+
+    const $ = (id) => document.getElementById(id);
+    const status = (text) => { $("status").textContent = text; };
+    const problem = (text) => {
+      const box = $("problem");
+      box.textContent = text;
+      box.hidden = false;
+      status("");
+    };
+    // Files no level needs (films, music, whole disc images inside a folder) are left in the folder.
+    const LARGEST = 64 * 1024 * 1024;
+
+    function level() {
+      const asked = new URLSearchParams(location.search).get("level") ?? $("level").value;
+      return asked.trim() || undefined;
+    }
+
+    function begin() {
+      $("start").hidden = true;
+      const canvas = $("trilogy");
+      canvas.hidden = false;
+      canvas.focus();
+      $("problem").classList.add("over");
+      document.body.append($("problem"));
+    }
+
+    function run(open) {
+      try {
+        begin();
+        open();
+      } catch (error) {
+        $("start").hidden = false;
+        $("trilogy").hidden = true;
+        $("problem").classList.remove("over");
+        $("start").insertBefore($("problem"), $("status").nextSibling);
+        problem(String(error.message ?? error));
+      }
+    }
+
+    async function fromImage(file) {
+      status(`Wczytywanie ${file.name}…`);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      run(() => openImage(file.name, bytes, level()));
+    }
+
+    async function fromFolder(files) {
+      const folder = new Folder();
+      let read = 0;
+      for (const file of files) {
+        if (file.size > LARGEST) continue;
+        folder.add(file.webkitRelativePath || file.name, new Uint8Array(await file.arrayBuffer()));
+        status(`Wczytywanie plików: ${++read}`);
+      }
+      run(() => folder.open(level()));
+    }
+
+    await init();
+    $("image").addEventListener("change", (e) => e.target.files[0] && fromImage(e.target.files[0]));
+    $("folder").addEventListener("change", (e) => e.target.files.length && fromFolder([...e.target.files]));
+
+    // A copy served next to the page (the private container) opens straight away.
+    try {
+      const served = await fetch("data/game", { method: "HEAD" });
+      if (served.ok) {
+        status("Wczytywanie gry…");
+        const bytes = new Uint8Array(await (await fetch("data/game")).arrayBuffer());
+        run(() => openImage("game", bytes, level()));
+      }
+    } catch {
+      // Nothing served: the player picks the files.
+    }
+  </script>
+</body>
+</html>

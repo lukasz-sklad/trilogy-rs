@@ -13,3 +13,4 @@
 *.avi
 *.png
 *.wav
+/web/dist/
