@@ -481,6 +481,23 @@ pub struct Animations {
     pub scripts: Vec<Vec<Step>>,
 }
 
+impl Animations {
+    /// Every frame slot `slot` can show: the frames of its script, in order. None for a slot that is not there or
+    /// names no script there is.
+    pub fn frames(&self, slot: usize) -> impl Iterator<Item = u16> + '_ {
+        self.slots
+            .get(slot)
+            .and_then(|slot| slot.script)
+            .and_then(|script| self.scripts.get(usize::from(script)))
+            .into_iter()
+            .flatten()
+            .filter_map(|step| match step {
+                Step::Frame(frame) => Some(*frame),
+                _ => None,
+            })
+    }
+}
+
 /// Where the tables after the grid that are read are, as byte ranges of [`Map::tables`].
 struct Layout {
     doors: Range<usize>,
@@ -1094,6 +1111,9 @@ mod tests {
                 vec![Step::RandomTicks(4), Step::Frame(3), Step::Stop],
             ]
         );
+        assert_eq!(animations.frames(1).collect::<Vec<_>>(), [7]);
+        assert_eq!(animations.frames(2).count(), 0);
+        assert_eq!(animations.frames(99).count(), 0);
         assert_eq!(Step::from_value(0x8000 | 12), Step::Unknown(12));
         // The steps cut short.
         data.truncate(data.len() - 1);

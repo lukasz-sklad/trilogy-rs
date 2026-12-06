@@ -5,6 +5,7 @@
 //! the start. F11 or Alt+Enter: full screen.
 
 mod animation;
+mod clock;
 mod doors;
 mod lifts;
 mod lighting;
@@ -302,7 +303,8 @@ fn screenshot(args: &Args, scene: &mut Scene, out: &std::path::Path) -> Result<(
     }
     if let Some(seconds) = args.walk {
         let tick = 1.0 / 60.0;
-        for _ in 0..(seconds.clamp(0.0, 600.0) / tick) as usize {
+        // Steps of a 60th: a part step at the end is left out.
+        for _ in 0..(seconds.clamp(0.0, 600.0) * 60.0) as usize {
             scene.update(tick);
             camera.use_within_reach(scene);
             camera.move_doors_and_lifts(scene, tick, |_, _| {});
@@ -530,7 +532,11 @@ impl App {
         Ok(())
     }
 
-    fn update(&mut self, seconds: f32) {
+    /// Runs the viewer on by the `elapsed` seconds since the last frame. Moving (the camera, doors and lifts) takes
+    /// no more than a tenth of a second at once, so that a slow frame does not carry through walls; lights and
+    /// animated textures take the time as it is.
+    fn update(&mut self, elapsed: f32) {
+        let seconds = elapsed.min(0.1);
         let held = |codes: &[KeyCode]| codes.iter().any(|c| self.keys.contains(c));
         let fast = held(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]);
         let speed = match (self.walking, fast) {
@@ -570,7 +576,7 @@ impl App {
             }
             self.camera.position += motion.normalize_or_zero() * speed * seconds;
         }
-        let changes = self.scene.update(seconds);
+        let changes = self.scene.update(elapsed);
         if let Some(gpu) = &self.gpu {
             if changes.lights {
                 gpu.renderer
@@ -722,9 +728,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
-                let seconds = (now - self.last_frame).as_secs_f32().min(0.1);
+                let elapsed = (now - self.last_frame).as_secs_f32();
                 self.last_frame = now;
-                self.update(seconds);
+                self.update(elapsed);
                 self.draw();
                 if let Some(gpu) = &self.gpu {
                     gpu.window.request_redraw();

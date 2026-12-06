@@ -6,11 +6,10 @@ use std::ops::Range;
 
 use trilogy_formats::level::{self, Grid};
 
+use crate::clock::TICKS;
 use crate::scene::Vertex;
 use crate::walk::MODEL_FLOOR;
 
-/// The game's ticks a second.
-const TICKS: f32 = 30.0;
 /// How fast a lift goes, world units a second: 32 a tick, a fast one 64.
 const SPEED: f32 = 32.0 * TICKS;
 /// How far from its rectangle the player can send a lift.
