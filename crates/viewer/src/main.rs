@@ -190,10 +190,16 @@ mod desktop {
     /// Draws one frame of a level without a window and writes it as a PNG.
     fn screenshot(args: &Args, scene: &mut Scene, out: &Path) -> Result<()> {
         let offscreen = Offscreen::new(args.size)?;
-        let mut camera = args
-            .cell
-            .and_then(|cell| Camera::at_cell(scene, cell))
-            .unwrap_or_else(|| Camera::at_start(scene));
+        let mut camera = match args.cell {
+            Some(cell) => Camera::at_cell(scene, cell).unwrap_or_else(|| {
+                note(&format!(
+                    "the level has no cell {},{} (it has {}×{}): drawn from the start",
+                    cell.0, cell.1, scene.grid.width, scene.grid.depth
+                ));
+                Camera::at_start(scene)
+            }),
+            None => Camera::at_start(scene),
+        };
         if let Some(at) = args.at {
             camera.position = Vec3::from(at);
         }
@@ -293,7 +299,9 @@ mod desktop {
                      folder), as in: trilogy-viewer /path/to/copy.iso"
                 );
             }
-            return App::without_game(args.fullscreen).run();
+            return App::without_game(args.fullscreen)
+                .starting_at(args.level, args.cell)
+                .run();
         };
         if let Some(out) = &args.screenshot {
             let (mut game, levels, current) = open(&args, &data)?;
@@ -313,6 +321,7 @@ mod desktop {
             Err(error) if args.choose || args.data.is_none() => {
                 note(&format!("{}: {error:#}", data.display()));
                 App::failed_to_open(&data, &error, args.fullscreen)
+                    .starting_at(args.level.clone(), args.cell)
             }
             Err(error) => return Err(error),
         };

@@ -639,6 +639,14 @@ impl Viewer {
     }
 }
 
+/// Where to start in a copy of the game: a level (its number) and a cell of it, when asked for.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Default)]
+struct Wanted {
+    level: Option<String>,
+    cell: Option<(u16, u16)>,
+}
+
 pub struct App {
     /// The copy of the game shown: none yet when it is to be chosen in the menu.
     viewer: Option<Viewer>,
@@ -660,6 +668,9 @@ pub struct App {
     /// How the making of the last one went, for the menu.
     #[cfg(not(target_arch = "wasm32"))]
     made: Option<crate::bundle::Progress>,
+    /// Where to start in the first copy chosen in the menu, as the command line asked.
+    #[cfg(not(target_arch = "wasm32"))]
+    wanted: Wanted,
     /// Whether the window has been made (the device may still be on its way).
     started: bool,
     gpu: Option<Gpu>,
@@ -720,6 +731,14 @@ impl App {
         self
     }
 
+    /// Starts the first copy chosen in the menu at `level` (its number) and in `cell` of it, as the command line
+    /// asked: when no copy was found, or the one found did not open.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn starting_at(mut self, level: Option<String>, cell: Option<(u16, u16)>) -> Self {
+        self.wanted = Wanted { level, cell };
+        self
+    }
+
     /// Says where the copy shown was opened from: the menu opens there.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn opened_from(mut self, path: &std::path::Path) -> Self {
@@ -751,6 +770,8 @@ impl App {
             making: None,
             #[cfg(not(target_arch = "wasm32"))]
             made: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            wanted: Wanted::default(),
             started: false,
             gpu: None,
             #[cfg(target_arch = "wasm32")]
@@ -969,7 +990,16 @@ impl App {
         if levels.is_empty() {
             bail!("no levels of the game are in it");
         }
-        let mut viewer = Viewer::new(game, levels, 0)?;
+        // The level and cell the command line asked for, in the first copy chosen; one it does not have, the first.
+        let wanted = std::mem::take(&mut self.wanted);
+        let current = find_level(&levels, wanted.level.as_deref()).unwrap_or_else(|error| {
+            note(&format!("{error:#}: at the first level"));
+            0
+        });
+        let mut viewer = Viewer::new(game, levels, current)?;
+        if let Some(cell) = wanted.cell {
+            viewer.go_to(cell);
+        }
         viewer.copy = Some(path.to_owned());
         if let Some(gpu) = &mut self.gpu {
             gpu.renderer.load(&gpu.device, &gpu.queue, &viewer.scene)?;
