@@ -2,9 +2,10 @@
 //! what the keys do. Any number of pads may be connected; they all count.
 //!
 //! A: open a door, send a lift (flying: up); B: down when flying; Y: fly or walk; LB / RB: the level before or the
-//! next; left trigger or the left stick pressed: faster; Back / Select: back to the start; Start: full screen. The
-//! D-pad works as the arrow keys: up and down move, left and right turn (as a Steam controller's D-pad does where it
-//! types arrows, without Steam).
+//! next; left trigger or the left stick pressed: faster; Back / Select: back to the start; Start (☰): the menu, where
+//! another copy of the game is chosen (in the browser: full screen). The D-pad works as the arrow keys: up and down
+//! move, left and right turn (as a Steam controller's D-pad does where it types arrows, without Steam). In the menu
+//! the D-pad or the left stick chooses, A opens, B goes up a folder and ☰ goes back to the game.
 
 use gilrs::{Axis, Button, EventType, Gamepad, Gilrs};
 
@@ -28,6 +29,8 @@ pub enum Action {
     /// Back to the level's start.
     Reset,
     Fullscreen,
+    /// The menu, where a copy of the game is chosen.
+    Menu,
 }
 
 /// What the gamepads ask for in one frame.
@@ -47,8 +50,10 @@ pub struct PadInput {
     pub back: bool,
     pub turn_left: bool,
     pub turn_right: bool,
-    /// The buttons pressed since the last frame, in order.
+    /// What the buttons pressed since the last frame do, in order.
     pub actions: Vec<Action>,
+    /// The buttons pressed since the last frame, in order (the menu reads them as it does the keys).
+    pub buttons: Vec<Button>,
 }
 
 /// The connected gamepads (none where they cannot be read).
@@ -85,7 +90,10 @@ impl Pads {
         };
         while let Some(event) = gilrs.next_event() {
             match event.event {
-                EventType::ButtonPressed(button, _) => input.actions.extend(action(button)),
+                EventType::ButtonPressed(button, _) => {
+                    input.buttons.push(button);
+                    input.actions.extend(action(button));
+                }
                 EventType::Connected => announce(gilrs.gamepad(event.id)),
                 EventType::Disconnected => note("a gamepad was disconnected"),
                 _ => {}
@@ -117,6 +125,12 @@ impl Pads {
     }
 }
 
+impl Default for Pads {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Says which pad was found, and how to wake a Steam controller that is read without Steam.
 fn announce(pad: Gamepad<'_>) {
     note(&format!("gamepad: {}", pad.name()));
@@ -142,7 +156,7 @@ pub fn action(button: Button) -> Option<Action> {
         Button::RightTrigger => Some(Action::NextLevel),
         Button::LeftTrigger => Some(Action::PreviousLevel),
         Button::Select => Some(Action::Reset),
-        Button::Start => Some(Action::Fullscreen),
+        Button::Start => Some(Action::Menu),
         _ => None,
     }
 }
@@ -235,7 +249,7 @@ mod tests {
         assert_eq!(action(Button::RightTrigger), Some(Action::NextLevel));
         assert_eq!(action(Button::LeftTrigger), Some(Action::PreviousLevel));
         assert_eq!(action(Button::Select), Some(Action::Reset));
-        assert_eq!(action(Button::Start), Some(Action::Fullscreen));
+        assert_eq!(action(Button::Start), Some(Action::Menu));
         // Held, not pressed once: B (down), the triggers (faster), the D-pad; and the Guide button belongs to Steam.
         assert_eq!(action(Button::East), None);
         assert_eq!(action(Button::LeftTrigger2), None);

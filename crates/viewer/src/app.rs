@@ -4,7 +4,9 @@
 //!
 //! Mouse: click to look around (Esc lets go). W A S D or the arrows: move; Shift faster; Space: open a door, send a
 //! lift. F: fly through walls and back (Space / E up, C / Q down when flying). N / Page Down: next level, P / Page Up:
-//! the one before; R: back to the start. F11 or Alt+Enter: full screen. A gamepad works too (see [`crate::pad`]).
+//! the one before; R: back to the start. F11 or Alt+Enter: full screen. O: the menu, where another copy of the game
+//! is chosen (on the desktop, see [`crate::choose`]; it also opens when no copy was found). A gamepad works too (see
+//! [`crate::pad`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,6 +23,10 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::choose::{Choice, Chooser};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::overlay::Overlay;
 use crate::pad::{Action, PadInput, Pads};
 use crate::render::Renderer;
 use crate::scene::{self, Scene};
@@ -307,7 +313,8 @@ async fn connect(window: Arc<Window>) -> Result<Gpu> {
     })
 }
 
-pub struct App {
+/// A copy of the game, and the level of it shown.
+struct Viewer {
     game: GameData,
     levels: Vec<String>,
     current: usize,
@@ -319,6 +326,190 @@ pub struct App {
     took_off: Vec3,
     /// The cell the title names.
     cell: Option<(u16, u16)>,
+}
+
+impl Viewer {
+    /// `game` at level `current` of `levels`.
+    fn new(mut game: GameData, levels: Vec<String>, current: usize) -> Result<Self> {
+        let scene = load_scene(&mut game, &levels[current])?;
+        let camera = Camera::at_start(&scene);
+        Ok(Self {
+            game,
+            levels,
+            current,
+            scene,
+            camera,
+            walking: true,
+            took_off: camera.position,
+            cell: None,
+        })
+    }
+
+    fn title(&self) -> String {
+        format!(
+            "trilogy-viewer: level {} ({}/{}), {} (F: {})",
+            code(&self.levels[self.current]),
+            self.current + 1,
+            self.levels.len(),
+            if self.walking { "walking" } else { "flying" },
+            if self.walking { "fly" } else { "walk" },
+        ) + &self
+            .cell
+            .map(|(x, z)| format!(", cell {x},{z}"))
+            .unwrap_or_default()
+    }
+
+    fn reset(&mut self) {
+        self.camera = Camera::at_start(&self.scene);
+        self.took_off = self.camera.position;
+    }
+
+    /// Walking to flying, or back: landing where the camera is if there is room to stand, else where flying began,
+    /// else (a door has closed there since) flying on.
+    fn toggle_walking(&mut self) {
+        let stands = |at: Vec3| walk::stands(&self.scene.grid, [at.x, at.z]);
+        if self.walking {
+            self.took_off = self.camera.position;
+        } else if !stands(self.camera.position) {
+            if !stands(self.took_off) {
+                note("no room to stand here, nor where flying began: still flying");
+                return;
+            }
+            self.camera.position = self.took_off;
+        }
+        self.walking = !self.walking;
+    }
+
+    /// Goes `step` levels on (back when negative), past any that cannot be opened.
+    fn switch(&mut self, step: isize, mut gpu: Option<&mut Gpu>) {
+        let count = self.levels.len() as isize;
+        let mut next = self.current as isize;
+        for _ in 0..count {
+            next = (next + step).rem_euclid(count);
+            match self.open_level(next as usize, gpu.as_deref_mut()) {
+                Ok(()) => return,
+                Err(error) => note(&format!("{error:#}")),
+            }
+        }
+    }
+
+    /// Opens level `index`, keeping the one shown if it cannot be.
+    fn open_level(&mut self, index: usize, gpu: Option<&mut Gpu>) -> Result<()> {
+        let scene = load_scene(&mut self.game, &self.levels[index])?;
+        if let Some(gpu) = gpu {
+            gpu.renderer.load(&gpu.device, &gpu.queue, &scene)?;
+        }
+        self.scene = scene;
+        self.current = index;
+        self.reset();
+        Ok(())
+    }
+
+    /// Runs the level on by the `elapsed` seconds since the last frame, with the keys held and what the gamepads
+    /// ask for. Moving (the camera, doors and lifts) takes no more than a tenth of a second at once, so that a slow
+    /// frame does not carry through walls; lights and animated textures take the time as it is.
+    fn update(&mut self, elapsed: f32, keys: &HashSet<KeyCode>, pad: &PadInput, gpu: Option<&Gpu>) {
+        let seconds = elapsed.min(0.1);
+        let held = |codes: &[KeyCode]| codes.iter().any(|c| keys.contains(c));
+        let fast = held(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) || pad.fast;
+        let speed = match (self.walking, fast) {
+            (true, false) => WALK_SPEED,
+            (true, true) => WALK_SPEED * 2.0,
+            (false, false) => FLY_SPEED,
+            (false, true) => FLY_SPEED * 3.0,
+        };
+        let forward = if self.walking {
+            self.camera.ahead()
+        } else {
+            self.camera.forward()
+        };
+        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        // Keys and buttons go at full speed; a stick as far as it leans.
+        let mut keyed = Vec3::ZERO;
+        if held(&[KeyCode::KeyW, KeyCode::ArrowUp]) || pad.forward {
+            keyed += forward;
+        }
+        if held(&[KeyCode::KeyS, KeyCode::ArrowDown]) || pad.back {
+            keyed -= forward;
+        }
+        if held(&[KeyCode::KeyD]) {
+            keyed += right;
+        }
+        if held(&[KeyCode::KeyA]) {
+            keyed -= right;
+        }
+        if !self.walking {
+            if held(&[KeyCode::Space, KeyCode::KeyE]) || pad.up {
+                keyed += Vec3::Y;
+            }
+            if held(&[KeyCode::KeyC, KeyCode::KeyQ]) || pad.down {
+                keyed -= Vec3::Y;
+            }
+        }
+        let [across, ahead] = pad.moving;
+        let motion =
+            (keyed.normalize_or_zero() + forward * ahead + right * across).clamp_length_max(1.0);
+        if self.walking {
+            self.camera
+                .walk(&self.scene.grid, motion * speed * seconds, seconds);
+        } else {
+            self.camera.position += motion * speed * seconds;
+        }
+        let changes = self.scene.update(elapsed);
+        if let Some(gpu) = gpu {
+            if changes.lights {
+                gpu.renderer
+                    .write_lights(&gpu.queue, &self.scene.lights.colours());
+            }
+            if let Some(range) = changes.vertices {
+                gpu.renderer
+                    .write_vertices(&gpu.queue, range.start, &self.scene.vertices[range]);
+            }
+        }
+        self.camera
+            .move_doors_and_lifts(&mut self.scene, seconds, |first, vertices| {
+                if let Some(gpu) = gpu {
+                    gpu.renderer.write_vertices(&gpu.queue, first, vertices);
+                }
+            });
+        if self.scene.sort_see_through(self.camera.position.to_array())
+            && let Some(gpu) = gpu
+        {
+            gpu.renderer.write_see_through(&gpu.queue, &self.scene);
+        }
+        self.cell = self
+            .scene
+            .grid
+            .locate(self.camera.position.x as i32, self.camera.position.z as i32);
+        // The arrows turn when the mouse is not looking.
+        let turn = 2.0 * seconds;
+        if held(&[KeyCode::ArrowLeft]) || pad.turn_left {
+            self.camera.yaw -= turn;
+        }
+        if held(&[KeyCode::ArrowRight]) || pad.turn_right {
+            self.camera.yaw += turn;
+        }
+        let [x, y] = pad.looking;
+        self.camera.yaw += x * PAD_TURN * seconds;
+        self.camera.pitch = (self.camera.pitch + y * PAD_PITCH * seconds).clamp(-1.5, 1.5);
+    }
+}
+
+pub struct App {
+    /// The copy of the game shown: none yet when it is to be chosen in the menu.
+    viewer: Option<Viewer>,
+    /// The menu where a copy of the game is chosen, while it is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    chooser: Option<Chooser>,
+    /// What draws the menu (made with the device).
+    #[cfg(not(target_arch = "wasm32"))]
+    overlay: Option<Overlay>,
+    /// Where the mouse is, in the menu's points.
+    #[cfg(not(target_arch = "wasm32"))]
+    pointer: egui::Pos2,
+    /// What was chosen in the menu at the last frame, to be done.
+    #[cfg(not(target_arch = "wasm32"))]
+    choice: Option<Choice>,
     /// Whether the window has been made (the device may still be on its way).
     started: bool,
     gpu: Option<Gpu>,
@@ -344,22 +535,41 @@ pub struct App {
 impl App {
     /// The viewer for `game`, at level `current` of `levels`.
     pub fn new(
-        mut game: GameData,
+        game: GameData,
         levels: Vec<String>,
         current: usize,
         fullscreen: bool,
     ) -> Result<Self> {
-        let scene = load_scene(&mut game, &levels[current])?;
-        let camera = Camera::at_start(&scene);
-        Ok(Self {
-            game,
-            levels,
-            current,
-            scene,
-            camera,
-            walking: true,
-            took_off: camera.position,
-            cell: None,
+        Ok(Self::with(
+            Some(Viewer::new(game, levels, current)?),
+            fullscreen,
+        ))
+    }
+
+    /// The window with no game in it yet: the menu, to choose one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn without_game(fullscreen: bool) -> Self {
+        Self::with(None, fullscreen).choose()
+    }
+
+    /// Opens the menu where a copy of the game is chosen, over the game shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn choose(mut self) -> Self {
+        self.open_menu();
+        self
+    }
+
+    fn with(viewer: Option<Viewer>, fullscreen: bool) -> Self {
+        Self {
+            viewer,
+            #[cfg(not(target_arch = "wasm32"))]
+            chooser: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            overlay: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pointer: egui::Pos2::ZERO,
+            #[cfg(not(target_arch = "wasm32"))]
+            choice: None,
             started: false,
             gpu: None,
             #[cfg(target_arch = "wasm32")]
@@ -373,7 +583,7 @@ impl App {
             looking: false,
             last_frame: Instant::now(),
             error: None,
-        })
+        }
     }
 
     /// Runs the viewer in a window until it is closed.
@@ -396,17 +606,13 @@ impl App {
     }
 
     fn title(&self) -> String {
-        format!(
-            "trilogy-viewer: level {} ({}/{}), {} (F: {})",
-            code(&self.levels[self.current]),
-            self.current + 1,
-            self.levels.len(),
-            if self.walking { "walking" } else { "flying" },
-            if self.walking { "fly" } else { "walk" },
-        ) + &self
-            .cell
-            .map(|(x, z)| format!(", cell {x},{z}"))
-            .unwrap_or_default()
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(chooser) = &self.chooser {
+            return chooser.texts().window_title.to_owned();
+        }
+        self.viewer
+            .as_ref()
+            .map_or_else(|| "trilogy-viewer".to_owned(), Viewer::title)
     }
 
     fn show_title(&self) {
@@ -421,62 +627,167 @@ impl App {
     /// Does what a key or a gamepad's button asks for.
     fn act(&mut self, action: Action) {
         match action {
-            Action::Use if self.walking => self.camera.use_within_reach(&mut self.scene),
-            Action::Use => {}
-            Action::ToggleFlying => self.toggle_walking(),
-            Action::NextLevel => self.switch(1),
-            Action::PreviousLevel => self.switch(-1),
-            Action::Reset => self.reset(),
-            Action::Fullscreen => self.toggle_fullscreen(),
+            Action::Fullscreen => return self.toggle_fullscreen(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::Menu => return self.open_menu(),
+            // The page has its own menu: ☰ goes full screen there.
+            #[cfg(target_arch = "wasm32")]
+            Action::Menu => return self.toggle_fullscreen(),
+            _ => {}
         }
-    }
-
-    fn reset(&mut self) {
-        self.camera = Camera::at_start(&self.scene);
-        self.took_off = self.camera.position;
-    }
-
-    /// Walking to flying, or back: landing where the camera is if there is room to stand, else where flying began,
-    /// else (a door has closed there since) flying on.
-    fn toggle_walking(&mut self) {
-        let stands = |at: Vec3| walk::stands(&self.scene.grid, [at.x, at.z]);
-        if self.walking {
-            self.took_off = self.camera.position;
-        } else if !stands(self.camera.position) {
-            if !stands(self.took_off) {
-                note("no room to stand here, nor where flying began: still flying");
-                return;
-            }
-            self.camera.position = self.took_off;
+        let Some(viewer) = &mut self.viewer else {
+            return;
+        };
+        match action {
+            Action::Use if viewer.walking => viewer.camera.use_within_reach(&mut viewer.scene),
+            Action::ToggleFlying => viewer.toggle_walking(),
+            Action::NextLevel => viewer.switch(1, self.gpu.as_mut()),
+            Action::PreviousLevel => viewer.switch(-1, self.gpu.as_mut()),
+            Action::Reset => viewer.reset(),
+            _ => {}
         }
-        self.walking = !self.walking;
         self.show_title();
     }
 
-    /// Goes `step` levels on (back when negative), past any that cannot be opened.
-    fn switch(&mut self, step: isize) {
-        let count = self.levels.len() as isize;
-        let mut next = self.current as isize;
-        for _ in 0..count {
-            next = (next + step).rem_euclid(count);
-            match self.open_level(next as usize) {
-                Ok(()) => return,
-                Err(error) => note(&format!("{error:#}")),
-            }
+    /// Opens the menu where a copy of the game is chosen, in the folder of the one shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_menu(&mut self) {
+        if self.chooser.is_some() {
+            return;
+        }
+        let copy = self
+            .viewer
+            .as_ref()
+            .map(|viewer| std::path::PathBuf::from(viewer.game.describe()));
+        self.chooser = Some(Chooser::new(copy.as_deref()));
+        self.set_looking(false);
+        self.show_title();
+    }
+
+    /// Closes the menu, when there is a game to go back to.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close_menu(&mut self) {
+        if self.viewer.is_some() {
+            self.chooser = None;
+            self.keys.clear();
+            self.show_title();
         }
     }
 
-    /// Opens level `index`, keeping the one shown if it cannot be.
-    fn open_level(&mut self, index: usize) -> Result<()> {
-        let scene = load_scene(&mut self.game, &self.levels[index])?;
+    /// Does what was chosen in the menu.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn chosen(&mut self, event_loop: &ActiveEventLoop, choice: Choice) {
+        match choice {
+            Choice::Quit => event_loop.exit(),
+            Choice::Back => self.close_menu(),
+            Choice::Open(path) => match self.open_copy(&path) {
+                Ok(()) => {
+                    crate::locate::remember(&path);
+                    self.close_menu();
+                }
+                Err(error) => {
+                    note(&format!("{}: {error:#}", path.display()));
+                    if let Some(chooser) = &mut self.chooser {
+                        chooser.problem(&path, &error);
+                    }
+                }
+            },
+        }
+    }
+
+    /// Opens the copy of the game at `path` at its first level, in place of the one shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_copy(&mut self, path: &std::path::Path) -> Result<()> {
+        let game = trilogy_vfs::open_game(path)?;
+        let levels = levels(&game);
+        if levels.is_empty() {
+            bail!("no levels of the game are in it");
+        }
+        let viewer = Viewer::new(game, levels, 0)?;
         if let Some(gpu) = &mut self.gpu {
-            gpu.renderer.load(&gpu.device, &gpu.queue, &scene)?;
+            gpu.renderer.load(&gpu.device, &gpu.queue, &viewer.scene)?;
         }
-        self.scene = scene;
-        self.current = index;
-        self.reset();
-        self.show_title();
+        note(&format!("opened {}", path.display()));
+        self.viewer = Some(viewer);
+        self.last_frame = Instant::now();
         Ok(())
+    }
+
+    /// A key pressed (or held: `repeat`) while the menu is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn key_in_menu(&mut self, event_loop: &ActiveEventLoop, key: KeyCode, repeat: bool) {
+        let alt = [KeyCode::AltLeft, KeyCode::AltRight]
+            .iter()
+            .any(|k| self.keys.contains(k));
+        match key {
+            KeyCode::F11 if !repeat => self.toggle_fullscreen(),
+            KeyCode::Enter | KeyCode::NumpadEnter if alt => {
+                if !repeat {
+                    self.toggle_fullscreen();
+                }
+            }
+            _ => {
+                if let Some(choice) = self.chooser.as_mut().and_then(|c| c.key(key, repeat)) {
+                    self.chosen(event_loop, choice);
+                }
+            }
+        }
+    }
+
+    /// Takes what the mouse does to the menu, while it is open. Whether it was the menu's.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mouse_in_menu(&mut self, event: &WindowEvent) -> bool {
+        use winit::event::MouseScrollDelta;
+        if self.chooser.is_none() {
+            return false;
+        }
+        let scale = self.gpu.as_ref().map_or(1.0, |gpu| {
+            crate::choose::scale(gpu.config.height, gpu.window.scale_factor() as f32)
+        });
+        let Some(overlay) = &mut self.overlay else {
+            return false;
+        };
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointer = egui::pos2(position.x as f32, position.y as f32) / scale;
+                overlay.push(egui::Event::PointerMoved(self.pointer));
+            }
+            WindowEvent::CursorLeft { .. } => overlay.push(egui::Event::PointerGone),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => egui::PointerButton::Primary,
+                    MouseButton::Right => egui::PointerButton::Secondary,
+                    MouseButton::Middle => egui::PointerButton::Middle,
+                    _ => return true,
+                };
+                overlay.push(egui::Event::PointerButton {
+                    pos: self.pointer,
+                    button,
+                    pressed: *state == ElementState::Pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (unit, delta) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        (egui::MouseWheelUnit::Line, egui::vec2(*x, *y))
+                    }
+                    MouseScrollDelta::PixelDelta(at) => (
+                        egui::MouseWheelUnit::Point,
+                        egui::vec2(at.x as f32, at.y as f32) / scale,
+                    ),
+                };
+                overlay.push(egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                });
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn set_looking(&mut self, looking: bool) {
@@ -524,7 +835,13 @@ impl App {
     /// Takes the device made for the window, and shows the level with it.
     fn use_gpu(&mut self, gpu: Result<Gpu>) -> Result<()> {
         let mut gpu = gpu?;
-        gpu.renderer.load(&gpu.device, &gpu.queue, &self.scene)?;
+        if let Some(viewer) = &self.viewer {
+            gpu.renderer.load(&gpu.device, &gpu.queue, &viewer.scene)?;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.overlay = Some(Overlay::new(&gpu.device, gpu.view_format));
+        }
         self.gpu = Some(gpu);
         self.show_title();
         self.last_frame = Instant::now();
@@ -539,11 +856,10 @@ impl App {
         event_loop.exit();
     }
 
-    /// Runs the viewer on by the `elapsed` seconds since the last frame. Moving (the camera, doors and lifts) takes
-    /// no more than a tenth of a second at once, so that a slow frame does not carry through walls; lights and
-    /// animated textures take the time as it is.
-    fn update(&mut self, elapsed: f32) {
-        let seconds = elapsed.min(0.1);
+    /// Runs on by the `elapsed` seconds since the last frame: the menu while it is open, else the level.
+    fn update(&mut self, event_loop: &ActiveEventLoop, elapsed: f32) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = event_loop;
         #[cfg(target_arch = "wasm32")]
         if self.looking {
             if crate::web::pointer_locked() {
@@ -556,96 +872,24 @@ impl App {
             pad if self.focused => pad,
             _ => PadInput::default(),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(chooser) = &mut self.chooser {
+            if let Some(choice) = chooser.pad(&pad, elapsed) {
+                self.chosen(event_loop, choice);
+            }
+            return;
+        }
         for &action in &pad.actions {
             self.act(action);
         }
-        let held = |codes: &[KeyCode]| codes.iter().any(|c| self.keys.contains(c));
-        let fast = held(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) || pad.fast;
-        let speed = match (self.walking, fast) {
-            (true, false) => WALK_SPEED,
-            (true, true) => WALK_SPEED * 2.0,
-            (false, false) => FLY_SPEED,
-            (false, true) => FLY_SPEED * 3.0,
+        let Some(viewer) = &mut self.viewer else {
+            return;
         };
-        let forward = if self.walking {
-            self.camera.ahead()
-        } else {
-            self.camera.forward()
-        };
-        let right = forward.cross(Vec3::Y).normalize_or_zero();
-        // Keys and buttons go at full speed; a stick as far as it leans.
-        let mut keyed = Vec3::ZERO;
-        if held(&[KeyCode::KeyW, KeyCode::ArrowUp]) || pad.forward {
-            keyed += forward;
-        }
-        if held(&[KeyCode::KeyS, KeyCode::ArrowDown]) || pad.back {
-            keyed -= forward;
-        }
-        if held(&[KeyCode::KeyD]) {
-            keyed += right;
-        }
-        if held(&[KeyCode::KeyA]) {
-            keyed -= right;
-        }
-        if !self.walking {
-            if held(&[KeyCode::Space, KeyCode::KeyE]) || pad.up {
-                keyed += Vec3::Y;
-            }
-            if held(&[KeyCode::KeyC, KeyCode::KeyQ]) || pad.down {
-                keyed -= Vec3::Y;
-            }
-        }
-        let [across, ahead] = pad.moving;
-        let motion =
-            (keyed.normalize_or_zero() + forward * ahead + right * across).clamp_length_max(1.0);
-        if self.walking {
-            self.camera
-                .walk(&self.scene.grid, motion * speed * seconds, seconds);
-        } else {
-            self.camera.position += motion * speed * seconds;
-        }
-        let changes = self.scene.update(elapsed);
-        if let Some(gpu) = &self.gpu {
-            if changes.lights {
-                gpu.renderer
-                    .write_lights(&gpu.queue, &self.scene.lights.colours());
-            }
-            if let Some(range) = changes.vertices {
-                gpu.renderer
-                    .write_vertices(&gpu.queue, range.start, &self.scene.vertices[range]);
-            }
-        }
-        let gpu = &self.gpu;
-        self.camera
-            .move_doors_and_lifts(&mut self.scene, seconds, |first, vertices| {
-                if let Some(gpu) = gpu {
-                    gpu.renderer.write_vertices(&gpu.queue, first, vertices);
-                }
-            });
-        if self.scene.sort_see_through(self.camera.position.to_array())
-            && let Some(gpu) = &self.gpu
-        {
-            gpu.renderer.write_see_through(&gpu.queue, &self.scene);
-        }
-        let cell = self
-            .scene
-            .grid
-            .locate(self.camera.position.x as i32, self.camera.position.z as i32);
-        if cell != self.cell {
-            self.cell = cell;
+        let cell = viewer.cell;
+        viewer.update(elapsed, &self.keys, &pad, self.gpu.as_ref());
+        if viewer.cell != cell {
             self.show_title();
         }
-        // The arrows turn when the mouse is not looking.
-        let turn = 2.0 * seconds;
-        if held(&[KeyCode::ArrowLeft]) || pad.turn_left {
-            self.camera.yaw -= turn;
-        }
-        if held(&[KeyCode::ArrowRight]) || pad.turn_right {
-            self.camera.yaw += turn;
-        }
-        let [x, y] = pad.looking;
-        self.camera.yaw += x * PAD_TURN * seconds;
-        self.camera.pitch = (self.camera.pitch + y * PAD_PITCH * seconds).clamp(-1.5, 1.5);
     }
 
     fn draw(&mut self) {
@@ -677,14 +921,37 @@ impl App {
             ..Default::default()
         });
         let size = (gpu.config.width, gpu.config.height);
-        gpu.renderer.draw(
-            &gpu.device,
-            &gpu.queue,
-            &view,
-            size,
-            self.camera.view_projection(size),
-            self.camera.position.to_array(),
-        );
+        if let Some(viewer) = &self.viewer {
+            gpu.renderer.draw(
+                &gpu.device,
+                &gpu.queue,
+                &view,
+                size,
+                viewer.camera.view_projection(size),
+                viewer.camera.position.to_array(),
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Some(chooser), Some(overlay)) = (&mut self.chooser, &mut self.overlay) {
+            let scale = crate::choose::scale(size.1, gpu.window.scale_factor() as f32);
+            // Over the level when there is one, else over the menu's own background.
+            let background = self.viewer.is_none().then_some(crate::choose::BACKGROUND);
+            let mut choice = None;
+            overlay.draw(
+                &gpu.device,
+                &gpu.queue,
+                &view,
+                size,
+                scale,
+                background,
+                |ui| {
+                    if let Some(chosen) = chooser.ui(ui) {
+                        choice = Some(chosen);
+                    }
+                },
+            );
+            self.choice = choice;
+        }
         gpu.window.pre_present_notify();
         gpu.queue.present(frame);
         if suboptimal {
@@ -707,6 +974,8 @@ impl App {
             KeyCode::KeyR => self.act(Action::Reset),
             KeyCode::KeyF => self.act(Action::ToggleFlying),
             KeyCode::Space => self.act(Action::Use),
+            #[cfg(not(target_arch = "wasm32"))]
+            KeyCode::KeyO => self.act(Action::Menu),
             _ => {}
         }
     }
@@ -739,6 +1008,10 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.mouse_in_menu(&event) {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -763,6 +1036,10 @@ impl ApplicationHandler for App {
             } => match state {
                 ElementState::Pressed => {
                     self.keys.insert(key);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.chooser.is_some() {
+                        return self.key_in_menu(event_loop, key, repeat);
+                    }
                     if !repeat {
                         self.pressed(event_loop, key);
                     }
@@ -796,8 +1073,12 @@ impl ApplicationHandler for App {
                 let now = Instant::now();
                 let elapsed = (now - self.last_frame).as_secs_f32();
                 self.last_frame = now;
-                self.update(elapsed);
+                self.update(event_loop, elapsed);
                 self.draw();
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(choice) = self.choice.take() {
+                    self.chosen(event_loop, choice);
+                }
                 if let Some(gpu) = &self.gpu {
                     gpu.window.request_redraw();
                 }
@@ -809,9 +1090,10 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event
             && self.looking
+            && let Some(viewer) = &mut self.viewer
         {
-            self.camera.yaw += delta.0 as f32 * 0.003;
-            self.camera.pitch = (self.camera.pitch - delta.1 as f32 * 0.003).clamp(-1.5, 1.5);
+            viewer.camera.yaw += delta.0 as f32 * 0.003;
+            viewer.camera.pitch = (viewer.camera.pitch - delta.1 as f32 * 0.003).clamp(-1.5, 1.5);
         }
     }
 }

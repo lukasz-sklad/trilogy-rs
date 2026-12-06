@@ -28,6 +28,9 @@ winit.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 clap.workspace = true
+# The menu where a copy of the game is chosen: egui's layout and widgets, drawn by our own painter (render on wgpu).
+# Its own fonts: Ubuntu for the words, and the emoji and icon ones for the menu's signs.
+egui = { version = "0.38", default-features = false, features = ["bytemuck", "monochrome_emoji_fonts"] }
 png.workspace = true
 pollster.workspace = true
 
