@@ -47,6 +47,8 @@ cargo run --release -p trilogy-viewer -- DANE --level 311    # wybrany poziom
 cargo run --release -p trilogy-viewer                        # kopia znaleziona sama albo zapamiętana
 ```
 
+Pierwsze zbudowanie trwa kilka minut: wersja `--release` jest optymalizowana jako całość (szybsza i mniejsza).
+
 Bez podanej ścieżki program sam szuka Twojej kopii: najpierw tej użytej ostatnio, potem na Pulpicie, w Pobranych,
 Dokumentach i `~/Games`, w reszcie katalogu domowego, na karcie pamięci i pendrive'ach. Znalezioną albo podaną ścieżkę
 zapamiętuje w `~/.config/trilogy-rs/game`.

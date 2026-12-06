@@ -30,6 +30,18 @@ dla graczy i osób z zewnątrz; to, co dotyczy tylko naszej pracy, jest tutaj.
 - Uwagi recenzentów sprawdzamy w kodzie i z zachowaniem oryginału. Jeśli gra działa tak, jak zgłoszony „błąd”,
   odrzucamy uwagę i podajemy powód.
 
+## Budowanie
+
+- Profil `release` ma pełne optymalizacje: całość jako jeden moduł (LTO „fat”, jedna jednostka kodu), panika kończy
+  program od razu (`panic = "abort"`), bez symboli. Z niego powstają AppImage, strona i prywatny kontener, i z niego
+  budujemy program, który właściciel uruchamia. Nie osłabiamy go.
+- Do własnych prób (zrzuty, szybkie sprawdzenie zmiany) służy `cargo build --profile quick`: bez LTO, przebudowa po
+  zmianie trwa sekundy zamiast minuty. Nic z niego nie trafia do graczy.
+- Żadnych flag zależnych od procesora (`target-cpu=native` itp.) w repozytorium: AppImage i strona mają działać na
+  każdym komputerze.
+- Strona: `web/build.sh` usuwa z wasm tylko informacje do debugowania, a nazwy funkcji usuwa wasm-bindgen. Pełne
+  `strip` zabrałoby mu sekcję `target_features`, z której odczytuje włączone funkcje WebAssembly.
+
 ## Przed pushem
 
 ```sh
