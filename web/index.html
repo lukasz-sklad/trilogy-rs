@@ -122,19 +122,14 @@
     // Files no level needs (films, music, whole disc images inside a folder) are left in the folder.
     const LARGEST = 64 * 1024 * 1024;
 
-    // What the address asks for: ?poziom=311&komorka=39,100 (or level= and cell=; ":" will do for "=", and "." or
-    // "-" for "," between the cell's numbers).
+    // What the address asks for: ?poziom=311&komorka=39,100 (or level= and cell=; "poziom:311" will do for
+    // "poziom=311", and "." or "-" for "," between the cell's numbers). Parameters are split as usual, at "&" only.
     function asked(names) {
-      const decoded = (text) => {
-        try {
-          return decodeURIComponent(text.replace(/\+/g, " ")).trim();
-        } catch {
-          return text.trim();
-        }
-      };
-      for (const part of location.search.slice(1).split(/[&;?\/]/)) {
-        const [, key, value] = part.match(/^([^=:]*)[=:]?(.*)$/);
-        if (names.includes(decoded(key).toLowerCase())) return decoded(value);
+      for (const [key, value] of new URLSearchParams(location.search)) {
+        const [name, text] = value === "" && key.includes(":")
+          ? [key.slice(0, key.indexOf(":")), key.slice(key.indexOf(":") + 1)]
+          : [key, value];
+        if (names.includes(name.trim().toLowerCase())) return text.trim();
       }
       return undefined;
     }
