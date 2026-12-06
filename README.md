@@ -52,6 +52,18 @@ otwarcie drzwi, przy których się stoi, i wysłanie windy, na której albo obok
 ściany i z powrotem do chodzenia (w locie Spacja / E: w górę, C / Q: w dół); N / Page Down: następny poziom,
 P / Page Up: poprzedni; R: powrót na start; F11 albo Alt+Enter: pełny ekran.
 
+Pad (także w przeglądarce): lewa gałka: ruch (jak mocno wychylona, tak szybko); prawa gałka: rozglądanie; A: drzwi
+i windy (w locie: w górę); B: w locie w dół; Y: latanie i chodzenie; LB / RB: poprzedni / następny poziom; lewy spust
+albo wciśnięta lewa gałka: szybciej; Back / Select: powrót na start; Start: pełny ekran; krzyżak jak strzałki
+(góra / dół: ruch, lewo / prawo: obrót).
+
+**Steam Controller** (i inne kontrolery Valve) bez Steama zaczyna jako klawiatura i mysz: krzyżak wysyła strzałki,
+a gałki i przyciski nie robią nic. Przytrzymaj chwilę ☰ (Start): kontroler przełączy się w tryb pada i działa jak
+każdy pad (ponowne przytrzymanie przywraca klawiaturę i mysz). Uruchomiony ze Steama działa przez Steam Input w
+układzie „Gamepad”, a prawy trackpad działa wtedy jak prawa gałka. Przeglądarkę poziomów dodaje się do Steama przez
+*Gry → Dodaj grę spoza Steam do biblioteki…* (plik `target/release/trilogy-viewer`, w *Opcjach uruchamiania*
+ścieżka do kopii gry).
+
 Okno otwiera się zmaksymalizowane, z `--fullscreen` od razu na pełnym ekranie. Obraz rysuje się w rozdzielczości
 okna.
 
