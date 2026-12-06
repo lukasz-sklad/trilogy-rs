@@ -852,8 +852,22 @@ impl Viewer {
         }
     }
 
+    /// Whether the copy's briefings name all the missions: a saved game's mission is its place among them, so
+    /// with one missing those after it would be taken for others.
+    fn all_missions(&self) -> Result<()> {
+        if self.campaign.len() != campaign::MISSIONS {
+            bail!(
+                "the copy's briefings name {} of the {} missions: a saved game's could be taken for another",
+                self.campaign.len(),
+                campaign::MISSIONS
+            );
+        }
+        Ok(())
+    }
+
     /// Saves the mission the player is in, with what they carry now, in slot `slot` named `name`.
     fn save(&self, slot: usize, name: &[u8]) -> Result<()> {
+        self.all_missions()?;
         let code = code(&self.levels[self.current]);
         let mission = self
             .campaign
@@ -872,6 +886,7 @@ impl Viewer {
     /// The game saved in slot `slot`: the level of its mission, what the player carries into it and the settings it
     /// brings.
     fn load(&self, slot: usize) -> Result<Next> {
+        self.all_missions()?;
         let file = saves::read(slot).with_context(|| format!("no {}", saves::file_name(slot)))?;
         let saved = trilogy_formats::save::read(&file)?.saved;
         let mission = usize::from(saved.mission);
