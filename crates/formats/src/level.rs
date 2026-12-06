@@ -348,13 +348,20 @@ impl Lift {
         self.flags & 16 != 0
     }
 
-    /// The cells of its rectangle, (x, z); `None` when the rectangle is not inside the grid.
-    pub fn cells(&self, grid: &Grid) -> Option<Vec<(u16, u16)>> {
+    /// Whether its whole rectangle is inside the grid.
+    fn fits(&self, grid: &Grid) -> bool {
         let (x, z) = (u16::from(self.cell.0), u16::from(self.cell.1));
         let (width, depth) = (u16::from(self.size.0), u16::from(self.size.1));
-        if x + width > grid.width || z + depth > grid.depth {
+        x < grid.width && z < grid.depth && x + width <= grid.width && z + depth <= grid.depth
+    }
+
+    /// The cells of its rectangle, (x, z); `None` when the rectangle is not inside the grid.
+    pub fn cells(&self, grid: &Grid) -> Option<Vec<(u16, u16)>> {
+        if !self.fits(grid) {
             return None;
         }
+        let (x, z) = (u16::from(self.cell.0), u16::from(self.cell.1));
+        let (width, depth) = (u16::from(self.size.0), u16::from(self.size.1));
         Some(
             (z..z + depth)
                 .flat_map(|cz| (x..x + width).map(move |cx| (cx, cz)))
@@ -363,8 +370,11 @@ impl Lift {
     }
 
     /// Its bottom and top floors in steps of 32, as the cells keep them (a byte: the top wraps as the game's does);
-    /// `None` when its first cell is outside the grid.
+    /// `None` when the rectangle is not inside the grid.
     pub fn floors(&self, grid: &Grid) -> Option<(u8, u8)> {
+        if !self.fits(grid) {
+            return None;
+        }
         let bottom = grid.cell(u16::from(self.cell.0), u16::from(self.cell.1))?.0[11];
         Some((bottom, bottom.wrapping_add(self.rise)))
     }
@@ -1075,6 +1085,7 @@ mod tests {
         assert!(lifts[0].starts_up() && lifts[0].fast());
         // The map is one cell: the rectangle does not fit.
         assert_eq!(lifts[0].cells(&map.grid), None);
+        assert_eq!(lifts[0].floors(&map.grid), None);
         let grid = Grid {
             width: 3,
             depth: 3,
@@ -1083,6 +1094,13 @@ mod tests {
         let cells = lifts[0].cells(&grid).unwrap();
         assert_eq!(cells, [(1, 0), (2, 0), (1, 1), (2, 1), (1, 2), (2, 2)]);
         assert_eq!(lifts[0].floors(&grid), Some((250, 34)));
+        // Its first cell inside the grid, the rest past the edge.
+        let across = Lift {
+            cell: (2, 1),
+            size: (2, 1),
+            ..lifts[0]
+        };
+        assert_eq!((across.cells(&grid), across.floors(&grid)), (None, None));
         let lights = map.lights().unwrap();
         let light = lights[0];
         assert_eq!(

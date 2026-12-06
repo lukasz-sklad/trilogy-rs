@@ -36,8 +36,8 @@ pub struct Scene {
     pub see_through: Range<u32>,
     /// `PAGE_SIZE` × `PAGE_SIZE` RGBA pixels each: a texture page through one of its palette banks.
     pub layers: Vec<Vec<u8>>,
-    /// Eye position at the start cell.
-    pub start: [f32; 3],
+    /// The cell the player starts in ([`Scene::start`]).
+    start_cell: (u16, u16),
     /// Which way to look at the start, in radians (0 looks along +z): along the longest run of open cells.
     pub start_yaw: f32,
     /// The cells, for walking; doors change them as they open and close.
@@ -77,6 +77,12 @@ pub struct Changes {
 }
 
 impl Scene {
+    /// Eye position at the start cell, on its floor as it is now (a lift there may have moved it).
+    pub fn start(&self) -> [f32; 3] {
+        let (x, y, z) = self.grid.cell_centre(self.start_cell.0, self.start_cell.1);
+        [x as f32, y as f32 + EYE_HEIGHT, z as f32]
+    }
+
     /// Runs the lights and animated textures on by `seconds`.
     pub fn update(&mut self, seconds: f32) -> Changes {
         let lights = self.lights.update(seconds);
@@ -427,10 +433,11 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
         }
     }
     for record in &lifts {
-        let (x, z) = (u16::from(record.cell.0), u16::from(record.cell.1));
-        if scene.grid.cell(x, z).is_none() {
+        // A lift whose rectangle is not all inside the grid is left out, its model too.
+        if record.floors(&scene.grid).is_none() {
             continue;
         }
+        let (x, z) = (u16::from(record.cell.0), u16::from(record.cell.1));
         // The model, as stored, from the middle of the lift's first cell; its heights from the lift's floor.
         let (x, _, z) = scene.grid.cell_centre(x, z);
         let point = |v: level::Vertex| {
@@ -457,8 +464,7 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
     scene.opaque = 0..opaque;
     scene.see_through = opaque..scene.indices.len() as u32;
     scene.layers = placed.pixels;
-    let (x, y, z) = map.grid.cell_centre(map.start.0, map.start.1);
-    scene.start = [x as f32, y as f32 + EYE_HEIGHT, z as f32];
+    scene.start_cell = map.start;
     scene.start_yaw = open_direction(map);
     scene
 }
@@ -559,7 +565,7 @@ mod tests {
         let lights: Vec<u32> = scene.vertices[..5].iter().map(|v| v.light).collect();
         assert_eq!(lights, [0, 1, 2, 3, 0]);
         assert!(scene.problems.is_empty());
-        assert_eq!(scene.start, [0.0, EYE_HEIGHT, 0.0]);
+        assert_eq!(scene.start(), [0.0, EYE_HEIGHT, 0.0]);
     }
 
     #[test]
@@ -679,6 +685,9 @@ mod tests {
     #[test]
     fn places_lift_models_on_their_floors() {
         let mut data = build::map(&[[0, 0, 0]], &[], 6, 6);
+        // The player starts on the lift.
+        data[8] = 1;
+        data[10] = 2;
         // Lift of 2×3 cells from (1, 2), rising 40 steps, up at the start, model 3; and one off the grid.
         let lift = [1, 2, 2, 3, 0, 40, 1, 1, 0, 0, 1, 0, 3, 0, 0, 0];
         let outside = [5, 5, 2, 1, 0, 40, 1, 1, 0, 0, 1, 0, 3, 0, 0, 0];
@@ -701,6 +710,8 @@ mod tests {
         let scene = build(&map, &models, &texture_file());
         assert_eq!(scene.lifts.len(), 1);
         assert_eq!(scene.lifts[0].vertices, 0..4);
+        // The one off the grid adds nothing, not even its model.
+        assert_eq!(scene.vertices.len(), 4);
         // Cell (1, 2) is centred on (-768, -256); the lift is up, at 40 steps of 32.
         assert_eq!(
             scene.vertices[0].position,
@@ -708,6 +719,8 @@ mod tests {
         );
         assert_eq!(scene.grid.cell(2, 4).unwrap().floor(), 1280);
         assert_eq!(scene.grid.cell(3, 4).unwrap().floor(), 0);
+        // The eye starts on the lift's floor as it is, not as the map has it.
+        assert_eq!(scene.start()[1], 1280.0 + EYE_HEIGHT);
     }
 
     #[test]

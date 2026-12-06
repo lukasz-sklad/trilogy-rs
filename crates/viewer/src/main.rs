@@ -186,7 +186,7 @@ struct Camera {
 impl Camera {
     fn at_start(scene: &Scene) -> Self {
         Self {
-            position: Vec3::from(scene.start),
+            position: Vec3::from(scene.start()),
             yaw: scene.start_yaw,
             pitch: 0.0,
         }
