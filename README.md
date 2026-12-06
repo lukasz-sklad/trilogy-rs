@@ -57,11 +57,12 @@ i windy (w locie: w górę); B: w locie w dół; Y: latanie i chodzenie; LB / RB
 albo wciśnięta lewa gałka: szybciej; Back / Select: powrót na start; Start: pełny ekran; krzyżak jak strzałki
 (góra / dół: ruch, lewo / prawo: obrót).
 
-**Steam Controller** (i inne kontrolery Valve) jest padem tylko wtedy, gdy przeglądarkę poziomów uruchamia Steam:
-Steam Input udaje wtedy pada Xbox, a bez Steama kontroler działa jako klawiatura i mysz. Dodaj ją w Steamie przez
-*Gry → Dodaj grę spoza Steam do biblioteki…* (plik `target/release/trilogy-viewer`), we *Właściwościach → Opcjach
-uruchamiania* wpisz ścieżkę do swojej kopii gry, i uruchamiaj ze Steama: w trybie pulpitu albo w trybie gry. Prawy
-trackpad działa w szablonie „Gamepad” jak prawa gałka.
+**Steam Controller** (i inne kontrolery Valve) bez Steama zaczyna jako klawiatura i mysz: krzyżak wysyła strzałki,
+a gałki i przyciski nie robią nic. Przytrzymaj chwilę ☰ (Start): kontroler przełączy się w tryb pada i działa jak
+każdy pad (ponowne przytrzymanie przywraca klawiaturę i mysz). Uruchomiony ze Steama działa przez Steam Input w
+układzie „Gamepad”, a prawy trackpad działa wtedy jak prawa gałka. Przeglądarkę poziomów dodaje się do Steama przez
+*Gry → Dodaj grę spoza Steam do biblioteki…* (plik `target/release/trilogy-viewer`, w *Opcjach uruchamiania*
+ścieżka do kopii gry).
 
 Okno otwiera się zmaksymalizowane, z `--fullscreen` od razu na pełnym ekranie. Obraz rysuje się w rozdzielczości
 okna.
