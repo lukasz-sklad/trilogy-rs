@@ -126,14 +126,6 @@ TRILOGY_DATA=/ścieżka/do/obrazu.dmg cargo test -p trilogy-tools --test real_da
 7. Przeglądarka (WebGPU, pliki z dysku gracza), dopracowanie pod Steam Decka
 8. Dane z PS1, własne mapy i tryby
 
-## Przeglądy kodu
-
-- **CodeRabbit** recenzuje każdy pull request przy otwarciu i przy każdym pushu (`.coderabbit.yaml`, recenzje po polsku).
-- **Cotygodniowy PR zbiorczy**: workflow `weekly-review` w każdy poniedziałek otwiera PR `main → reviewed` ze wszystkim,
-  co przybyło od ostatniego przeglądu. Scalaj go **zwykłym merge commitem** (nie squash ani rebase), żeby następny
-  tydzień pokazywał tylko nowe zmiany.
-- **Claude**: cykliczny przegląd w chmurze.
-
 ## Licencja
 
 MIT (patrz `LICENSE`). Licencja obejmuje tylko kod tego repozytorium, nie dane gry.

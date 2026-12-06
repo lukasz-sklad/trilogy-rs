@@ -1,0 +1,55 @@
+# trilogy-rs: jak tu pracujemy
+
+Dokumentacja dla nas: właściciela repozytorium i Claude Code (który czyta ją na początku każdej pracy). README jest
+dla graczy i osób z zewnątrz; to, co dotyczy tylko naszej pracy, jest tutaj.
+
+## Projekt
+
+- Własna implementacja *Alien Trilogy* w Rust + wgpu. `Alien-Trilogy-Remastered` (obok repozytorium) służy tylko do
+  sprawdzania, jak gra się zachowuje i jak wyglądają formaty plików: nigdy nie przenosimy stamtąd kodu.
+- Gra ma działać z własnej kopii gracza na Linuksie (w tym SteamOS), Windowsie, macOS i w przeglądarce.
+- Rozmawiamy, piszemy opisy PR-ów i tę dokumentację po polsku. Kod, komentarze w kodzie i commity: po angielsku.
+
+## Dane gry
+
+- Nigdy nie commitujemy danych gry, obrazów płyt ani niczego z nich wyeksportowanego (PNG, WAV, zrzuty ekranu).
+  Repozytorium jest publiczne i czytają je zewnętrzne usługi (CodeRabbit). `.gitignore` blokuje typowe rozszerzenia,
+  `data/` i `out/` są na pliki lokalne.
+- Testy używają tylko danych syntetycznych. Test na prawdziwych danych uruchamia się lokalnie:
+  `TRILOGY_DATA=/ścieżka/do/obrazu.dmg cargo test -p trilogy-tools --test real_data`.
+- Nie przepisujemy ani nie tłumaczymy do repozytorium tekstów z gry.
+- Prywatny kontener z grą (`web/container.sh`) zostaje na komputerze właściciela: nigdy nie trafia do rejestru ani do
+  repozytorium.
+
+## Gałęzie i pull requesty
+
+- Każda zmiana idzie gałęzią i pull requestem do `main`. Scalamy zwykłym merge commitem (nie squash ani rebase).
+- PR scala się dopiero wtedy, gdy właściciel napisze „scal”. Nigdy w turach bez jego udziału (np. `/steward`).
+- Uwagi recenzentów sprawdzamy w kodzie i z zachowaniem oryginału. Jeśli gra działa tak, jak zgłoszony „błąd”,
+  odrzucamy uwagę i podajemy powód.
+
+## Przed pushem
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p trilogy-viewer --lib --target wasm32-unknown-unknown -- -D warnings
+cargo test --workspace
+web/build.sh    # gdy zmienia się strona albo przeglądarka poziomów
+```
+
+## Przeglądy kodu
+
+- **CodeRabbit** recenzuje każdy pull request przy otwarciu i przy każdym pushu (`.coderabbit.yaml`, recenzje po
+  polsku).
+- **Cotygodniowy PR zbiorczy**: workflow `weekly-review` w każdy poniedziałek otwiera PR `main → reviewed` ze
+  wszystkim, co przybyło od ostatniego przeglądu. Scalaj go **zwykłym merge commitem** (nie squash ani rebase), żeby
+  następny tydzień pokazywał tylko nowe zmiany.
+- **Claude**: cykliczny przegląd w chmurze, w poniedziałki. Raport trafia jako komentarz do PR-a `main → reviewed`.
+
+## Strona
+
+- Wersja przeglądarkowa (`web/`) publikuje się na GitHub Pages przez workflow `pages` przy każdym pushu do `main`.
+  W ustawieniach Pages źródłem musi być „GitHub Actions” (w trybie „Deploy from a branch” GitHub pokazuje tylko
+  README).
+- Strona ma ciemny motyw.
