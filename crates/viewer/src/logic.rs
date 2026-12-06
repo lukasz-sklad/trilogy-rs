@@ -1,8 +1,8 @@
 //! What happens in a level, as its actions say ([`trilogy_formats::level::Action`]): walking into a cell runs the
 //! action it names, and using a switch or a door runs the action that turns it on or opens it. An action runs its
-//! chain of commands: switch presses for doors, lifts, lights and animated textures, switches turned on, the level's
-//! exit. A command that cannot be done (a door that needs another switch first, a lift on its way) ends the chain
-//! there.
+//! chain of commands: switch presses for doors, lifts, lights and animated textures, switches turned on (some take
+//! a battery), pickups brought out, the level's exit. A command that cannot be done (a door that needs another
+//! switch first, a lift on its way) ends the chain there.
 
 use std::fmt;
 
@@ -10,9 +10,11 @@ use trilogy_formats::level::{self, Command, Grid};
 
 use crate::animation::Animations;
 use crate::doors::{Door, Unlock};
+use crate::inventory::{Inventory, kind};
 use crate::lifts::Lift;
 use crate::lighting::Lights;
 use crate::panels::Panels;
+use crate::pickups::Pickups;
 
 /// Commands run at most in one go: a chain that goes round in a circle must end.
 const MOST_COMMANDS: usize = 512;
@@ -39,6 +41,10 @@ pub enum Said {
     AlreadyOn,
     /// A switch that nothing is linked to.
     NothingLinked,
+    /// A switch that takes a battery, and the player has none.
+    NeedsBattery,
+    /// Something the player picked up, by its kind.
+    PickedUp(u8),
     /// The level's exit.
     Exit,
     /// A damaged chain of commands, or one the game's logic here does not know yet.
@@ -55,6 +61,8 @@ impl fmt::Display for Said {
             }
             Said::AlreadyOn => "this switch is on already",
             Said::NothingLinked => "this switch is linked to nothing",
+            Said::NeedsBattery => "this switch takes a battery",
+            Said::PickedUp(what) => return write!(out, "picked up {}", kind::name(*what)),
             Said::Exit => "the level's exit (going on to the next level comes later)",
             Said::Unknown => "this does something the game's logic here does not do yet",
         })
@@ -69,6 +77,8 @@ pub struct World<'a> {
     pub lights: &'a mut Lights,
     pub animations: &'a mut Animations,
     pub panels: &'a mut Panels,
+    pub pickups: &'a mut Pickups,
+    pub inventory: &'a mut Inventory,
 }
 
 /// How a chain of commands is run.
@@ -92,13 +102,18 @@ pub struct Logic {
     switched: Vec<usize>,
     /// What the last chain said.
     said: Option<Said>,
+    /// Whether battery switches take a battery: not in a level with none to pick up (those of the ninth section
+    /// have such switches and no battery).
+    batteries: bool,
 }
 
 impl Logic {
-    pub fn new(actions: Vec<level::Action>, commands: Vec<Command>) -> Self {
+    /// The level's actions and commands; `batteries`: whether its battery switches take a battery.
+    pub fn new(actions: Vec<level::Action>, commands: Vec<Command>, batteries: bool) -> Self {
         Self {
             actions,
             commands,
+            batteries,
             ..Self::default()
         }
     }
@@ -168,8 +183,9 @@ impl Logic {
             return Some(Said::NothingLinked);
         };
         if on {
-            // One on already does nothing more; but a battery switch runs its action again (in the game it does
-            // not, and then a lift that comes back by itself can leave the player with no way on).
+            // One on already does nothing more; but a battery switch runs its action again, with no other battery
+            // (in the game it does not, and then a lift that comes back by itself can leave the player with no way
+            // on).
             if !battery {
                 return None;
             }
@@ -182,14 +198,13 @@ impl Logic {
             self.chain(first, run, world);
             return self.said;
         }
-        // Until there are pickups, a battery switch turns on without a battery.
         self.run_used(action, world);
         self.said
     }
 
     /// Runs action `action` as the player uses something. The switches it turned on are pressed; one it turned on
-    /// goes back off if the chain could not be done to its end (to be used again), and so does one of the kind
-    /// whose action runs every time (it sends a lift back and forth).
+    /// goes back off if the chain could not be done to its end (to be used again, its battery given back), and so
+    /// does one of the kind whose action runs every time (it sends a lift back and forth).
     fn run_used(&mut self, action: usize, world: &mut World) -> bool {
         let run = Run {
             used: true,
@@ -208,6 +223,9 @@ impl Logic {
             if let Some(panel) = world.panels.object(object) {
                 if !done || (every_time && panel.kind == 24) {
                     panel.set(false);
+                }
+                if !done && self.batteries && panel.takes_a_battery() {
+                    world.inventory.batteries = world.inventory.batteries.saturating_add(1);
                 }
                 if done {
                     world.panels.pressed(object);
@@ -286,8 +304,13 @@ impl Logic {
                     return false;
                 }
             }
-            // Pickups and enemies come in later steps: what brings them out does nothing yet.
-            Command::PICKUP | Command::ENEMY => {
+            Command::PICKUP => {
+                if run.again || !world.pickups.count(target, command.delta) {
+                    return false;
+                }
+            }
+            // Enemies come in a later step: what brings them out does nothing yet.
+            Command::ENEMY => {
                 if run.again {
                     return false;
                 }
@@ -306,6 +329,13 @@ impl Logic {
                     }
                     self.said = Some(Said::AlreadyOn);
                     return false;
+                }
+                if self.batteries && panel.takes_a_battery() {
+                    if world.inventory.batteries == 0 {
+                        self.said = Some(Said::NeedsBattery);
+                        return false;
+                    }
+                    world.inventory.batteries -= 1;
                 }
                 panel.set(true);
                 self.switched.push(target);
@@ -430,6 +460,7 @@ fn in_sight(grid: &Grid, from: [f32; 2], to: [f32; 2]) -> bool {
 mod tests {
     use super::*;
     use crate::panels::{LOOKS, Panel};
+    use crate::pickups::Item;
     use trilogy_formats::level::{Cell, Light};
 
     /// A 12×12 grid of open cells, floor 64: the world spans -3072 to 3072 both ways.
@@ -488,6 +519,7 @@ mod tests {
     /// 7. a chain that goes round in a circle.
     /// 8. battery switch 5: turns it on and sends the lift.
     /// 9. opening door 2, then the exit.
+    /// 10. a count towards pickup 0 (a battery that needs 2), every time (walked into).
     struct Level {
         grid: Grid,
         doors: Vec<Door>,
@@ -495,6 +527,8 @@ mod tests {
         lights: Lights,
         animations: Animations,
         panels: Panels,
+        pickups: Pickups,
+        inventory: Inventory,
         logic: Logic,
     }
 
@@ -551,6 +585,7 @@ mod tests {
                 action(1, 8, 255),
                 action(1, 9, 1),
                 action(1, 11, 255),
+                action(1, 13, 255),
             ];
             let commands = vec![
                 command(Command::SWITCH, 1, 3, 1),
@@ -566,7 +601,17 @@ mod tests {
                 command(Command::LIFT, 1, 0, 255),
                 command(Command::OPEN_DOOR, 1, 2, 12),
                 command(Command::EXIT, 0, 0, 255),
+                command(Command::PICKUP, 1, 0, 255),
             ];
+            let battery = Item::new(
+                (kind::BATTERY, 1, 1),
+                2,
+                [256.0, 256.0],
+                64.0,
+                0..0,
+                Vec::new(),
+            );
+            let pickups = Pickups::new(vec![Some(battery)], 0..0, &grid, &mut []);
             Self {
                 panels: Panels::new(switches, &mut vertices),
                 grid,
@@ -574,7 +619,12 @@ mod tests {
                 lifts,
                 lights: Lights::new(&[light]),
                 animations: Animations::default(),
-                logic: Logic::new(actions, commands),
+                pickups,
+                inventory: Inventory {
+                    batteries: 1,
+                    ..Inventory::default()
+                },
+                logic: Logic::new(actions, commands, true),
             }
         }
 
@@ -588,6 +638,8 @@ mod tests {
                     lights: &mut self.lights,
                     animations: &mut self.animations,
                     panels: &mut self.panels,
+                    pickups: &mut self.pickups,
+                    inventory: &mut self.inventory,
                 },
             )
         }
@@ -670,16 +722,63 @@ mod tests {
     }
 
     #[test]
-    fn a_battery_switch_on_already_runs_its_action_again() {
+    fn a_battery_switch_takes_a_battery_and_on_already_runs_its_action_again() {
         let mut level = Level::new();
         let at = [-2816.0, -1192.0];
+        level.inventory.batteries = 0;
+        assert_eq!(level.use_from(at, NORTH), Some(Said::NeedsBattery));
+        assert!(!level.switch_on(5));
+        level.inventory.batteries = 1;
         assert_eq!(level.use_from(at, NORTH), None);
         assert!(level.switch_on(5));
+        assert_eq!(level.inventory.batteries, 0);
         assert!(!level.lifts[0].switch(1, false));
         level.wait(3.0);
+        // Again, with no battery left.
         assert_eq!(level.use_from(at, NORTH), None);
         assert!(level.switch_on(5));
         assert!(!level.lifts[0].switch(1, false));
+    }
+
+    #[test]
+    fn a_battery_switch_whose_chain_cannot_be_done_gives_its_battery_back() {
+        let mut level = Level::new();
+        // The lift on its way: the switch's action turns it on, then cannot send the lift.
+        assert!(level.lifts[0].switch(1, false));
+        let at = [-2816.0, -1192.0];
+        assert_eq!(level.use_from(at, NORTH), Some(Said::LiftNotReady));
+        assert!(!level.switch_on(5));
+        assert_eq!(level.inventory.batteries, 1);
+    }
+
+    #[test]
+    fn a_level_without_batteries_has_battery_switches_take_none() {
+        let mut level = Level::new();
+        level.logic.batteries = false;
+        level.inventory.batteries = 0;
+        assert_eq!(level.use_from([-2816.0, -1192.0], NORTH), None);
+        assert!(level.switch_on(5));
+        assert_eq!(level.inventory.batteries, 0);
+    }
+
+    #[test]
+    fn counts_bring_a_pickup_out_and_walking_by_picks_it_up() {
+        let mut level = Level::new();
+        let lying = |level: &Level| level.pickups.items[0].as_ref().unwrap().lying();
+        level.walk_into(10);
+        assert!(!lying(&level));
+        // Still in the cell: no second count.
+        level.walk_into(10);
+        assert!(!lying(&level));
+        level.walk_into(0);
+        level.walk_into(10);
+        assert!(lying(&level));
+        let floor = level.grid.floor_at(256, 256).unwrap() as f32;
+        let taken = level
+            .pickups
+            .pick_up([256.0, floor, 256.0], &level.grid, &mut level.inventory);
+        assert_eq!(taken, [kind::BATTERY]);
+        assert_eq!(level.inventory.batteries, 2);
     }
 
     #[test]

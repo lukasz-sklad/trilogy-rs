@@ -9,6 +9,7 @@ pub mod bundle;
 pub mod choose;
 mod clock;
 mod doors;
+mod inventory;
 mod lifts;
 mod lighting;
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,6 +19,7 @@ mod logic;
 pub mod overlay;
 pub mod pad;
 mod panels;
+mod pickups;
 pub mod render;
 pub mod scene;
 mod walk;

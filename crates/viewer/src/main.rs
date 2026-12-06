@@ -48,8 +48,8 @@ mod desktop {
         /// Picture size for --screenshot
         #[arg(long, default_value = "1280x720", value_parser = parse_size)]
         size: (u32, u32),
-        /// Walk forward this many seconds before --screenshot, using switches and doors on the way (to try walls,
-        /// doors and switches)
+        /// Walk forward this many seconds before --screenshot, using switches and doors on the way and picking
+        /// things up (to try walls, doors, switches and pickups)
         #[arg(long)]
         walk: Option<f32>,
         /// Open full screen (F11 or Alt+Enter switches)
@@ -223,6 +223,9 @@ mod desktop {
                         note(&said.map(|s| s.to_string()).unwrap_or_default());
                         told = said;
                     }
+                }
+                for said in scene.pick_up(camera.feet()) {
+                    note(&said.to_string());
                 }
                 camera.move_doors_and_lifts(scene, tick, |_, _| {});
                 camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
