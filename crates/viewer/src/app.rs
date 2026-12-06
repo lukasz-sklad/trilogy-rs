@@ -599,6 +599,8 @@ struct Viewer {
     clock: Clock,
     /// The level is done (its exit reached, its time up): what comes next is up to [`Viewer::finish`].
     finished: bool,
+    /// The level has just begun: the time of the frame it began in was before it.
+    begun: bool,
 }
 
 impl Viewer {
@@ -625,6 +627,7 @@ impl Viewer {
             time_left: None,
             clock: Clock::default(),
             finished: false,
+            begun: false,
         };
         viewer.begin();
         Ok(viewer)
@@ -643,6 +646,7 @@ impl Viewer {
         }
         self.time_left = seconds.map(|seconds| (seconds * TICKS) as u32);
         self.clock = Clock::default();
+        self.begun = true;
     }
 
     /// After the level is done: on to the next mission with what the player has (all but what belongs to the
@@ -794,6 +798,12 @@ impl Viewer {
     /// ask for. Moving (the camera, doors and lifts) takes no more than a tenth of a second at once, so that a slow
     /// frame does not carry through walls; lights and animated textures take the time as it is.
     fn update(&mut self, elapsed: f32, keys: &HashSet<KeyCode>, pad: &PadInput, gpu: Option<&Gpu>) {
+        // A level opened in this frame (by the pad, before this update) starts its time from now.
+        let elapsed = if std::mem::take(&mut self.begun) {
+            0.0
+        } else {
+            elapsed
+        };
         let seconds = elapsed.min(0.1);
         let held = |codes: &[KeyCode]| codes.iter().any(|c| keys.contains(c));
         let fast = held(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) || pad.fast;
