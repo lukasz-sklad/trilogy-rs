@@ -213,7 +213,7 @@ mod tests {
             position: [0.0; 3],
             uv: [0.0; 2],
             layer: 0,
-            shade: 1.0,
+            light: 0,
         }];
         door.place(&mut model);
         assert!(model[0].position[1] > 80.0 + 0.85 * TRAVEL as f32);

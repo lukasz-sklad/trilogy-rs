@@ -1,10 +1,11 @@
-//! Draws a [`Scene`] with wgpu: the texture pages as one array texture, opaque faces with see-through texels
-//! cut out, then see-through faces blended on top, fading into the dark with distance.
+//! Draws a [`Scene`] with wgpu: the texture pages as one array texture, shaded by the level's lights, opaque faces
+//! with see-through texels cut out, then see-through faces blended on top, fading into the dark with distance.
 
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use wgpu::util::DeviceExt;
 
+use crate::lighting::LIGHTS;
 use crate::scene::{Scene, Vertex};
 use trilogy_formats::psxt::PAGE_SIZE;
 
@@ -27,6 +28,8 @@ pub struct Renderer {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
+    /// The lights' colours, four a light.
+    lights: wgpu::Buffer,
     level: Option<Level>,
     depth: Option<(wgpu::TextureView, (u32, u32))>,
 }
@@ -75,6 +78,16 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -94,7 +107,7 @@ impl Renderer {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x3, 1 => Float32x2, 2 => Uint32, 3 => Float32
+                            0 => Float32x3, 1 => Float32x2, 2 => Uint32, 3 => Uint32
                         ],
                     })],
                 },
@@ -142,12 +155,19 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let lights = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lights"),
+            size: (LIGHTS * 4 * std::mem::size_of::<[f32; 4]>()) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self {
             pipeline,
             blended,
             layout,
             sampler,
             uniforms,
+            lights,
             level: None,
             depth: None,
         }
@@ -229,15 +249,20 @@ impl Renderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.lights.as_entire_binding(),
+                },
             ],
         });
+        self.write_lights(queue, &scene.lights.colours());
         // An empty buffer cannot be bound: keep one vertex and one index at least.
         let vertices: &[Vertex] = if scene.vertices.is_empty() {
             &[Vertex {
                 position: [0.0; 3],
                 uv: [0.0; 2],
                 layer: 0,
-                shade: 0.0,
+                light: 0,
             }]
         } else {
             &scene.vertices
@@ -265,7 +290,13 @@ impl Renderer {
         Ok(())
     }
 
-    /// Replaces vertices of the level, from vertex `first` on: a door that moved.
+    /// Replaces the lights' colours: four a light, `LIGHTS` of them.
+    pub fn write_lights(&self, queue: &wgpu::Queue, colours: &[[f32; 4]]) {
+        let colours = &colours[..colours.len().min(LIGHTS * 4)];
+        queue.write_buffer(&self.lights, 0, bytemuck::cast_slice(colours));
+    }
+
+    /// Replaces vertices of the level, from vertex `first` on: a door that moved, a texture that changed.
     pub fn write_vertices(&self, queue: &wgpu::Queue, first: usize, vertices: &[Vertex]) {
         if let Some(level) = &self.level
             && !vertices.is_empty()

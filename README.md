@@ -60,10 +60,17 @@ niski sufit też, z każdej wysokości można zeskoczyć. Drzwi (modele `Dnnn` z
 Spacji i zamykają się po czasie zapisanym w poziomie, kiedy nikt w nich nie stoi; część zostaje otwarta na stałe.
 Zamki i przełączniki przyjdą z logiką gry: na razie otwierają się wszystkie drzwi.
 
+Ściany mają światła z tablicy poziomu: kolor, w jakim gra cieniuje teksturę (128 zostawia ją bez zmian, 255 prawie
+podwaja), w trybie 4 osobny dla każdego narożnika. Część świateł miga: na przemian w zapisanych odstępach, losowo
+albo kilka razy przy włączeniu. Tekstury animowane odtwarzają skrypty klatek
+z poziomu, 30 kroków na sekundę jak w grze. Światła i animacje czekające na przełącznik stoją, dopóki przełączników
+nie ma.
+
 Tytuł okna podaje numer poziomu, tryb i komórkę, w której się stoi (przydaje się do zgłaszania miejsc).
 
 Bez okna, do porównywania i testów: `--screenshot plik.png [--at x,y,z] [--look yaw,pitch] [--walk sekundy]
-[--size 1280x720]` (`--walk` idzie naprzód i otwiera drzwi po drodze).
+[--size 1280x720]` (`--walk` idzie naprzód i otwiera drzwi po drodze; w tym czasie biegną też światła
+i animacje).
 
 Test na prawdziwych danych uruchamia się tylko po podaniu ścieżki (w CI danych nie ma):
 
