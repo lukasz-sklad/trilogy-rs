@@ -66,10 +66,12 @@ Sterowanie: kliknięcie w okno włącza rozglądanie myszą (Esc je wyłącza, d
 strzałki: ruch (strzałki w lewo i w prawo obracają, gdy mysz nie jest przechwycona); Shift: szybciej; Spacja:
 użycie przełącznika albo drzwi przed sobą; F: latanie przez
 ściany i z powrotem do chodzenia (w locie Spacja / E: w górę, C / Q: w dół); N / Page Down: następny poziom,
-P / Page Up: poprzedni; R: powrót na start; O: menu z wyborem kopii gry; F11 albo Alt+Enter: pełny ekran.
+P / Page Up: poprzedni; R: powrót na start; 1–5: broń (pistolet, strzelba, karabin pulsacyjny, miotacz ognia,
+smartgun, jeśli ją masz); O: menu z wyborem kopii gry; F11 albo Alt+Enter: pełny ekran.
 
 Pad (także w przeglądarce): lewa gałka: ruch (jak mocno wychylona, tak szybko); prawa gałka: rozglądanie; A: przełączniki
-i drzwi (w locie: w górę); B: w locie w dół; Y: latanie i chodzenie; LB / RB: poprzedni / następny poziom; lewy spust
+i drzwi (w locie: w górę); B: w locie w dół; X: następna broń; Y: latanie i chodzenie; LB / RB: poprzedni / następny
+poziom; lewy spust
 albo wciśnięta lewa gałka: szybciej; Back / Select: powrót na start; ☰ (Start): menu z wyborem kopii gry (w
 przeglądarce: pełny ekran); krzyżak jak strzałki (góra / dół: ruch, lewo / prawo: obrót).
 
@@ -104,8 +106,14 @@ strzelaniem. Przełączniki na baterie zużywają jedną baterię; gdy ich akcja
 bateria wraca. Gracz zaczyna jak w nowej grze: pełne zdrowie i pistolet z zapasowymi magazynkami. Każdy poziom zaczyna
 się od nowa.
 
-Komunikaty (np. że drzwi są zamknięte albo co się podniosło) trafiają na razie, po angielsku, do terminala albo
-konsoli przeglądarki: na ekran przyjdą z HUD-em.
+Nad poziomem są panele gry (z `LANGUAGE/PNL0GFX?.BND`, w trzeciej sekcji `PNL1`): u góry po prawej zdrowie, pod
+nim ładunki (z karabinem pulsacyjnym w ręku: granaty) i pancerz, na dole po lewej amunicja broni w ręku (z
+zapasowymi magazynkami). Obraz ma rozmiar ekranu gry, 320×240, powiększony o całe piksele tyle razy, ile mieści
+wysokość okna; to, co z lewej, trzyma się lewej krawędzi, a to, co z prawej, prawej. Komunikaty, które gra pokazuje
+(co się podniosło, że przełącznik potrzebuje baterii, że zamek drzwi dostał naciśnięcie albo drzwi się otwierają),
+są na ekranie jej słowami i jej czcionką, w języku plików kopii (systemu, jeśli kopia go ma, inaczej po angielsku),
+po kolei, do czterech naraz. Resztę (np. że drzwi otwiera tylko przełącznik) przeglądarka pisze po angielsku do
+terminala albo konsoli przeglądarki. Kolor świateł w panelach jest na razie nasz. Wykrywacz ruchu przyjdzie z wrogami.
 
 Ściany mają światła z tablicy poziomu: kolor, w jakim gra cieniuje teksturę (128 zostawia ją bez zmian, 255 prawie
 podwaja), w trybie 4 osobny dla każdego narożnika. Część świateł miga: na przemian w zapisanych odstępach, losowo

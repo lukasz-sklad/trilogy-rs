@@ -9,6 +9,7 @@ pub mod bundle;
 pub mod choose;
 mod clock;
 mod doors;
+pub mod hud;
 mod inventory;
 mod lifts;
 mod lighting;

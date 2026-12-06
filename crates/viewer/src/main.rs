@@ -14,10 +14,11 @@ mod desktop {
     use trilogy_viewer::app::{self, App, Camera, WALK_SPEED, note};
     use trilogy_viewer::bundle;
     use trilogy_viewer::choose::{self, Chooser};
+    use trilogy_viewer::hud::{self, Hud};
     use trilogy_viewer::locate;
     use trilogy_viewer::overlay::Overlay;
     use trilogy_viewer::render::Renderer;
-    use trilogy_viewer::scene::Scene;
+    use trilogy_viewer::scene::{Said, Scene};
 
     /// What pictures without a window are drawn as.
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -188,7 +189,7 @@ mod desktop {
     }
 
     /// Draws one frame of a level without a window and writes it as a PNG.
-    fn screenshot(args: &Args, scene: &mut Scene, out: &Path) -> Result<()> {
+    fn screenshot(args: &Args, scene: &mut Scene, hud: &mut Hud, out: &Path) -> Result<()> {
         let offscreen = Offscreen::new(args.size)?;
         // --at, when given, says where the camera is, and the cell is not used.
         let mut camera = match args.cell.filter(|_| args.at.is_none()) {
@@ -210,30 +211,33 @@ mod desktop {
         }
         if let Some(seconds) = args.walk {
             let tick = 1.0 / 60.0;
-            let mut told = None;
+            let mut told = Vec::new();
+            let tell = |said: Vec<Said>, hud: &mut Hud| {
+                for said in said {
+                    note(&said.to_string());
+                    hud.say(said);
+                }
+            };
             // Steps of a 60th: a part step at the end is left out.
             for _ in 0..(seconds.clamp(0.0, 600.0) * 60.0) as usize {
                 scene.update(tick);
+                hud.update(tick);
                 // What the player is told, once each time it changes.
                 for said in [
                     camera.use_ahead(scene),
                     scene.walk_into([camera.position.x, camera.position.z]),
                 ] {
-                    if said.is_some() && said != told {
-                        note(&said.map(|s| s.to_string()).unwrap_or_default());
-                        told = said;
+                    if !said.is_empty() && said != told {
+                        told.clone_from(&said);
+                        tell(said, hud);
                     }
                 }
-                for said in scene.pick_up(camera.feet()) {
-                    note(&said.to_string());
-                }
+                tell(scene.pick_up(camera.feet()), hud);
                 camera.move_doors_and_lifts(scene, tick, |_, _| {});
                 camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
             }
             // Where the last step ended too.
-            for said in scene.pick_up(camera.feet()) {
-                note(&said.to_string());
-            }
+            tell(scene.pick_up(camera.feet()), hud);
         }
         scene.sort_see_through(camera.position.to_array());
         let mut renderer = Renderer::new(&offscreen.device, FORMAT);
@@ -252,6 +256,11 @@ mod desktop {
             camera.view_projection(args.size),
             camera.position.to_array(),
         );
+        let mut layer = hud::Layer::new(&offscreen.device, FORMAT);
+        if let Some(picture) = hud.draw(Some(hud::Status::of(&scene.inventory)), args.size) {
+            layer.write(&offscreen.device, &offscreen.queue, &picture);
+        }
+        layer.draw(&offscreen.device, &offscreen.queue, &offscreen.view());
         offscreen.save(out)
     }
 
@@ -314,7 +323,8 @@ mod desktop {
         if let Some(out) = &args.screenshot {
             let (mut game, levels, current) = open(&args, &data)?;
             let mut scene = app::load_scene(&mut game, &levels[current])?;
-            return screenshot(&args, &mut scene, out);
+            let mut hud = app::read_hud(&mut game, &levels[current]);
+            return screenshot(&args, &mut scene, &mut hud, out);
         }
         let found = open(&args, &data);
         // The copy opened and has the level asked for (not its first): what fails from here is that level.

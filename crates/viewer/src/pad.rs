@@ -23,6 +23,8 @@ const STEAM_VIRTUAL_PAD: u16 = 0x11ff;
 pub enum Action {
     /// Open the door, send the lift within reach (walking only).
     Use,
+    /// Take the next weapon carried in hand.
+    NextWeapon,
     ToggleFlying,
     NextLevel,
     PreviousLevel,
@@ -153,6 +155,7 @@ pub fn action(button: Button) -> Option<Action> {
     match button {
         Button::South => Some(Action::Use),
         Button::North => Some(Action::ToggleFlying),
+        Button::West => Some(Action::NextWeapon),
         Button::RightTrigger => Some(Action::NextLevel),
         Button::LeftTrigger => Some(Action::PreviousLevel),
         Button::Select => Some(Action::Reset),
@@ -246,6 +249,7 @@ mod tests {
     fn buttons_do_what_the_keys_do() {
         assert_eq!(action(Button::South), Some(Action::Use));
         assert_eq!(action(Button::North), Some(Action::ToggleFlying));
+        assert_eq!(action(Button::West), Some(Action::NextWeapon));
         assert_eq!(action(Button::RightTrigger), Some(Action::NextLevel));
         assert_eq!(action(Button::LeftTrigger), Some(Action::PreviousLevel));
         assert_eq!(action(Button::Select), Some(Action::Reset));
