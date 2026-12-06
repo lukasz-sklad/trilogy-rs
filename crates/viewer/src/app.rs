@@ -645,9 +645,15 @@ impl Viewer {
 struct Wanted {
     level: Option<String>,
     cell: Option<(u16, u16)>,
-    /// A copy the level did not open in: chosen again, it opens at its first level (other copies still get the
-    /// level and cell).
-    failed_in: Option<std::path::PathBuf>,
+    /// The copies the level did not open in: chosen again, each opens at its first level (other copies still get
+    /// the level and cell).
+    failed_in: HashSet<std::path::PathBuf>,
+}
+
+/// A copy's path as the copies the level failed in are kept: the same copy reached another way is the same.
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_key(path: &std::path::Path) -> std::path::PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
 }
 
 pub struct App {
@@ -741,8 +747,16 @@ impl App {
         self.wanted = Wanted {
             level,
             cell,
-            failed_in: None,
+            failed_in: HashSet::new(),
         };
+        self
+    }
+
+    /// Says that the level asked for did not open in the copy at `path`: chosen in the menu, it opens at its
+    /// first level.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn level_failed_in(mut self, path: &std::path::Path) -> Self {
+        self.wanted.failed_in.insert(copy_key(path));
         self
     }
 
@@ -1000,16 +1014,22 @@ impl App {
         // The level and cell the command line asked for, in the first copy that opens; one it does not have, the
         // first. A copy that does not open leaves them for the next; one the level did not open in, chosen again,
         // opens at its first level.
-        let asked = self.wanted.failed_in.as_deref() != Some(path);
-        let current = if asked {
-            find_level(&levels, self.wanted.level.as_deref()).unwrap_or_else(|error| {
-                note(&format!("{error:#}: at the first level"));
-                0
-            })
+        let key = copy_key(path);
+        let (current, cell) = if self.wanted.failed_in.contains(&key) {
+            (0, None)
         } else {
-            0
+            match self.wanted.level.as_deref() {
+                None => (0, self.wanted.cell),
+                Some(level) => match find_level(&levels, Some(level)) {
+                    Ok(current) => (current, self.wanted.cell),
+                    // The cell was one of that level: not used in another.
+                    Err(error) => {
+                        note(&format!("{error:#}: at the first level's start"));
+                        (0, None)
+                    }
+                },
+            }
         };
-        let cell = self.wanted.cell.filter(|_| asked);
         let opened = Viewer::new(game, levels, current).and_then(|mut viewer| {
             if let Some(cell) = cell {
                 viewer.go_to(cell);
@@ -1024,7 +1044,7 @@ impl App {
             Ok(viewer) => viewer,
             // The level asked for is what did not open: this copy, chosen again, opens at its first.
             Err(error) if current != 0 => {
-                self.wanted.failed_in = Some(path.to_owned());
+                self.wanted.failed_in.insert(key);
                 bail!("{error:#} (choose the copy again to open it at its first level)");
             }
             Err(error) => return Err(error),

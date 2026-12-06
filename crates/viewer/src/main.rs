@@ -309,7 +309,10 @@ mod desktop {
             let mut scene = app::load_scene(&mut game, &levels[current])?;
             return screenshot(&args, &mut scene, out);
         }
-        let opened = open(&args, &data)
+        let found = open(&args, &data);
+        // The copy opened and has the level asked for (not its first): what fails from here is that level.
+        let level_failed = found.as_ref().is_ok_and(|&(_, _, current)| current != 0);
+        let opened = found
             .and_then(|(game, levels, current)| App::new(game, levels, current, args.fullscreen))
             .map(|app| match args.cell {
                 Some(cell) => app.in_cell(cell),
@@ -321,8 +324,13 @@ mod desktop {
             // or any with --choose, leaves the menu open to show another.
             Err(error) if args.choose || args.data.is_none() => {
                 note(&format!("{}: {error:#}", data.display()));
-                App::failed_to_open(&data, &error, args.fullscreen)
-                    .starting_at(args.level.clone(), args.cell)
+                let app = App::failed_to_open(&data, &error, args.fullscreen)
+                    .starting_at(args.level.clone(), args.cell);
+                if level_failed {
+                    app.level_failed_in(&data)
+                } else {
+                    app
+                }
             }
             Err(error) => return Err(error),
         };
