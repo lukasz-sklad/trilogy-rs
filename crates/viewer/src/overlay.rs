@@ -48,9 +48,6 @@ pub struct Overlay {
 impl Overlay {
     /// An overlay for views of `format` (an sRGB one).
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let ctx = egui::Context::default();
-        ctx.set_theme(egui::Theme::Dark);
-        ctx.all_styles_mut(menu_style);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay"),
             source: wgpu::ShaderSource::Wgsl(include_str!("overlay.wgsl").into()),
@@ -141,7 +138,7 @@ impl Overlay {
             }],
         });
         Self {
-            ctx,
+            ctx: context(),
             events: Vec::new(),
             began: Instant::now(),
             pipeline,
@@ -169,9 +166,11 @@ impl Overlay {
         self.events.push(event);
     }
 
-    /// Drops what the mouse did that no frame has taken yet (the menu closed, or opens anew).
-    pub fn forget_input(&mut self) {
+    /// Starts afresh, for a menu opened anew: what the mouse did that no frame has taken yet, and what egui keeps of
+    /// it (a button held, a scroll bar being dragged), are forgotten.
+    pub fn start_afresh(&mut self) {
         self.events.clear();
+        self.ctx = context();
     }
 
     /// Lays out one frame of `ui` and draws it into `view`, of `size` pixels, at `scale` pixels to a point: over
@@ -384,6 +383,14 @@ impl Overlay {
             bind_group,
         }
     }
+}
+
+/// egui as the menu has it, with no input yet.
+fn context() -> egui::Context {
+    let ctx = egui::Context::default();
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(menu_style);
+    ctx
 }
 
 /// The menu's look: the page's dark green, and text large enough to be read from a sofa.

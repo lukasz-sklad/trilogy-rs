@@ -687,8 +687,10 @@ impl App {
         // What the mouse did before belongs to the game; where it is now, to the menu.
         let pointer = self.pointer();
         if let Some(overlay) = &mut self.overlay {
-            overlay.forget_input();
-            overlay.push(pointer.map_or(egui::Event::PointerGone, egui::Event::PointerMoved));
+            overlay.start_afresh();
+            if let Some(pointer) = pointer {
+                overlay.push(egui::Event::PointerMoved(pointer));
+            }
         }
         self.show_title();
     }
@@ -715,9 +717,6 @@ impl App {
         if self.viewer.is_some() {
             self.chooser = None;
             self.keys.clear();
-            if let Some(overlay) = &mut self.overlay {
-                overlay.forget_input();
-            }
             self.show_title();
         }
     }

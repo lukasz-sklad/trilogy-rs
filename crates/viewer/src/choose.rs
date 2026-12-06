@@ -230,6 +230,9 @@ impl Chooser {
     }
 
     fn with(texts: &'static Texts, places: Vec<Row>, copy: Option<&Path>) -> Self {
+        // A path given from where the program was started is taken from there (whether or not there is anything).
+        let copy = copy.map(|copy| std::path::absolute(copy).unwrap_or_else(|_| copy.to_owned()));
+        let copy = copy.as_deref();
         let home = places.iter().find_map(|row| match row {
             Row::Place(Place::Home(home)) => Some(home.clone()),
             _ => None,
@@ -702,6 +705,13 @@ mod tests {
         let mut without = Chooser::with(&ENGLISH, places(&home, false), None);
         assert_eq!(without.pad(&start, 0.0), None);
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_copy_named_from_where_the_program_started_is_found_there() {
+        let here = std::env::current_dir().unwrap();
+        let chooser = Chooser::with(&ENGLISH, Vec::new(), Some(Path::new("missing.iso")));
+        assert_eq!(chooser.folder, here);
     }
 
     #[test]
