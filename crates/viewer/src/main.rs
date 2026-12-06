@@ -6,14 +6,13 @@ fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop {
-    use std::path::PathBuf;
-
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use anyhow::{Context, Result, bail};
     use clap::Parser;
     use glam::Vec3;
     use trilogy_viewer::app::{self, App, Camera, WALK_SPEED, note};
+    use trilogy_viewer::bundle;
     use trilogy_viewer::choose::{self, Chooser};
     use trilogy_viewer::locate;
     use trilogy_viewer::overlay::Overlay;
@@ -28,8 +27,8 @@ mod desktop {
     #[derive(Parser)]
     #[command(name = "trilogy-viewer", version)]
     struct Args {
-        /// Your copy of the game. Left out: the one used last, or one found in your home folder or on a memory
-        /// card or USB drive (and remembered).
+        /// Your copy of the game. Left out: the one in this AppImage, if it has one, else the one used last, or one
+        /// found in your home folder or on a memory card or USB drive (and remembered).
         data: Option<PathBuf>,
         /// The level to open, by its number (111 is the first)
         #[arg(long)]
@@ -56,6 +55,10 @@ mod desktop {
         /// the menu
         #[arg(long)]
         choose: bool,
+        /// Make an AppImage with your copy of the game in it, beside the AppImage this runs from, and quit. It is
+        /// for you alone: never share it.
+        #[arg(long)]
+        make_appimage: bool,
     }
 
     fn parse_numbers<const N: usize>(text: &str, separator: char) -> Result<[f32; N], String> {
@@ -222,6 +225,9 @@ mod desktop {
         let offscreen = Offscreen::new(args.size)?;
         let mut overlay = Overlay::new(&offscreen.device, FORMAT);
         let mut chooser = Chooser::new(copy, copy.is_some());
+        if copy.is_some() && bundle::offer().is_some() {
+            chooser = chooser.offer_appimage();
+        }
         let view = offscreen.view();
         let scale = choose::scale(args.size.1, 1.0);
         // The first frame lays the text out; the second is drawn as the window shows it.
@@ -243,10 +249,14 @@ mod desktop {
 
     pub fn main() -> Result<()> {
         let args = Args::parse();
-        let data = match &args.data {
-            Some(path) => Some(path.clone()),
-            None => locate::game(),
-        };
+        let data = args
+            .data
+            .clone()
+            .or_else(bundle::game_inside)
+            .or_else(locate::game);
+        if args.make_appimage {
+            return make_appimage(data);
+        }
         if args.choose
             && let Some(out) = &args.screenshot
         {
@@ -283,6 +293,31 @@ mod desktop {
         };
         let app = if args.choose { app.choose() } else { app };
         app.run()
+    }
+
+    /// Makes an AppImage with the copy of the game at `data` in it, beside the AppImage this runs from.
+    fn make_appimage(data: Option<PathBuf>) -> Result<()> {
+        let appimage = bundle::running_appimage()
+            .context("--make-appimage works only in trilogy-rs's AppImage")?;
+        let out = bundle::offer().context("the game is in this AppImage already")?;
+        let copy = data.context(
+            "no copy of the game found: give its path, as in: --make-appimage /path/to/copy.iso",
+        )?;
+        note(&format!("making {} with {}", out.display(), copy.display()));
+        let mut told = 0;
+        bundle::make(&appimage, &copy, &out, |done, of| {
+            let tenths = done * 10 / of;
+            if tenths > told {
+                told = tenths;
+                note(&format!("{}%", tenths * 10));
+            }
+        })?;
+        note(&format!(
+            "wrote {}: start that one from now on. Your copy of the game is in it: keep it to yourself, never \
+             share it.",
+            out.display()
+        ));
+        Ok(())
     }
 
     /// Opens the copy at `data`, and finds the level to begin with in it.

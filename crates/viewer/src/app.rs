@@ -514,6 +514,12 @@ pub struct App {
     /// What was chosen in the menu at the last frame, to be done.
     #[cfg(not(target_arch = "wasm32"))]
     choice: Option<Choice>,
+    /// An AppImage with the game being made.
+    #[cfg(not(target_arch = "wasm32"))]
+    making: Option<crate::bundle::Making>,
+    /// How the making of the last one went, for the menu.
+    #[cfg(not(target_arch = "wasm32"))]
+    made: Option<crate::bundle::Progress>,
     /// Whether the window has been made (the device may still be on its way).
     started: bool,
     gpu: Option<Gpu>,
@@ -593,6 +599,10 @@ impl App {
             cursor: None,
             #[cfg(not(target_arch = "wasm32"))]
             choice: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            making: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            made: None,
             started: false,
             gpu: None,
             #[cfg(target_arch = "wasm32")]
@@ -682,7 +692,14 @@ impl App {
             .viewer
             .as_ref()
             .and_then(|viewer| viewer.copy.as_deref());
-        self.chooser = Some(Chooser::new(copy, self.viewer.is_some()));
+        let mut chooser = Chooser::new(copy, self.viewer.is_some());
+        if copy.is_some() && crate::bundle::offer().is_some() {
+            chooser = chooser.offer_appimage();
+        }
+        if let Some(progress) = &self.made {
+            chooser.show_making(progress);
+        }
+        self.chooser = Some(chooser);
         self.set_looking(false);
         // What the mouse did before belongs to the game; where it is now, to the menu.
         let pointer = self.pointer();
@@ -718,7 +735,60 @@ impl App {
             self.chooser = None;
             self.keys.clear();
             self.show_title();
+            // How the making ended is told once.
+            if self.making.is_none() {
+                self.made = None;
+            }
         }
+    }
+
+    /// Makes an AppImage with the copy shown in it, beside the AppImage this runs from, unless one is being made.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn make_appimage(&mut self) {
+        use crate::bundle::{self, Making, Progress};
+        let copy = self.viewer.as_ref().and_then(|viewer| viewer.copy.clone());
+        let (None, Some(appimage), Some(out), Some(copy)) = (
+            &self.making,
+            bundle::running_appimage(),
+            bundle::offer(),
+            copy,
+        ) else {
+            return;
+        };
+        note(&format!("making {} with {}", out.display(), copy.display()));
+        self.making = Some(Making::start(appimage, copy, out));
+        self.tell_making(Progress::Files(0, 0));
+    }
+
+    /// Takes in how the making of an AppImage with the game goes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn follow_making(&mut self) {
+        use crate::bundle::Progress;
+        let Some(making) = &self.making else {
+            return;
+        };
+        for progress in making.poll() {
+            match &progress {
+                Progress::Done(path) => {
+                    note(&format!("wrote {}", path.display()));
+                    self.making = None;
+                }
+                Progress::Failed(error) => {
+                    note(&format!("no AppImage with the game made: {error}"));
+                    self.making = None;
+                }
+                Progress::Files(..) => {}
+            }
+            self.tell_making(progress);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn tell_making(&mut self, progress: crate::bundle::Progress) {
+        if let Some(chooser) = &mut self.chooser {
+            chooser.show_making(&progress);
+        }
+        self.made = Some(progress);
     }
 
     /// Does what was chosen in the menu.
@@ -727,6 +797,7 @@ impl App {
         match choice {
             Choice::Quit => event_loop.exit(),
             Choice::Back => self.close_menu(),
+            Choice::MakeAppImage => self.make_appimage(),
             Choice::Open(path) => match self.open_copy(&path) {
                 Ok(()) => {
                     crate::locate::remember(&path);
@@ -921,6 +992,8 @@ impl App {
             pad if self.focused => pad,
             _ => PadInput::default(),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.follow_making();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(chooser) = &mut self.chooser {
             if let Some(choice) = chooser.pad(&pad, elapsed) {

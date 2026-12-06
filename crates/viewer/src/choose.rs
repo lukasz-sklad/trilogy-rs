@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use gilrs::Button;
 use winit::keyboard::KeyCode;
 
+use crate::bundle::Progress;
 use crate::locate::{self, Place};
 use crate::pad::PadInput;
 
@@ -40,6 +41,8 @@ pub enum Choice {
     Open(PathBuf),
     /// Back to the game shown.
     Back,
+    /// An AppImage with the copy shown in it, to be made beside the one this runs from.
+    MakeAppImage,
     Quit,
 }
 
@@ -53,6 +56,11 @@ pub struct Texts {
     home: &'static str,
     whole_disk: &'static str,
     back: &'static str,
+    make_appimage: &'static str,
+    making: &'static str,
+    made: &'static str,
+    made_after: &'static str,
+    not_made: &'static str,
     quit: &'static str,
     open_folder: &'static str,
     up: &'static str,
@@ -75,6 +83,11 @@ const ENGLISH: Texts = Texts {
     home: "Home folder",
     whole_disk: "Whole disk",
     back: "Back to the game",
+    make_appimage: "Make an AppImage with the game",
+    making: "Making an AppImage with your game in it…",
+    made: "Done: ",
+    made_after: ". Start that one from now on. Your copy of the game is in it: keep it to yourself, never share it.",
+    not_made: "The AppImage with the game was not made: ",
     quit: "Quit",
     open_folder: "Open this folder: the game is in it",
     up: "Up a folder",
@@ -98,6 +111,12 @@ const POLISH: Texts = Texts {
     home: "Katalog domowy",
     whole_disk: "Cały dysk",
     back: "Wróć do gry",
+    make_appimage: "Stwórz AppImage z grą",
+    making: "Tworzę AppImage z Twoją grą w środku…",
+    made: "Gotowe: ",
+    made_after: ". Od teraz uruchamiaj ten plik. Jest w nim Twoja kopia gry: zachowaj go dla siebie, nikomu go nie \
+                 udostępniaj.",
+    not_made: "Nie udało się stworzyć AppImage z grą: ",
     quit: "Zakończ",
     open_folder: "Otwórz ten folder: jest w nim gra",
     up: "Folder wyżej",
@@ -146,6 +165,7 @@ enum Side {
 enum Row {
     Back,
     Place(Place),
+    MakeAppImage,
     Quit,
     /// The folder shown holds the game.
     ThisFolder,
@@ -208,6 +228,8 @@ pub struct Chooser {
     /// Above the rows: why the menu is open, or why a copy did not open.
     message: String,
     problem: bool,
+    /// The message tells of something done.
+    done: bool,
     /// The selection moved: it is scrolled into view.
     moved: bool,
     /// Up or down held on a gamepad.
@@ -258,6 +280,7 @@ impl Chooser {
             show_hidden: false,
             message,
             problem: false,
+            done: false,
             moved: true,
             vertical: Repeat::default(),
             across: 0,
@@ -271,6 +294,32 @@ impl Chooser {
         self.texts
     }
 
+    /// Offers to make an AppImage with the copy shown in it (a row above quitting).
+    pub fn offer_appimage(mut self) -> Self {
+        let at = self.places.len() - usize::from(self.places.last() == Some(&Row::Quit));
+        self.places.insert(at, Row::MakeAppImage);
+        self
+    }
+
+    /// Says how the making of the AppImage with the game goes.
+    pub fn show_making(&mut self, progress: &Progress) {
+        let texts = self.texts;
+        (self.message, self.problem, self.done) = match progress {
+            Progress::Files(done, of) if *of > 0 => (
+                format!("{} {}%", texts.making, done * 100 / of),
+                false,
+                false,
+            ),
+            Progress::Files(..) => (texts.making.to_owned(), false, false),
+            Progress::Done(path) => (
+                format!("{}{}{}", texts.made, path.display(), texts.made_after),
+                false,
+                true,
+            ),
+            Progress::Failed(error) => (format!("{}{error}", texts.not_made), true, false),
+        };
+    }
+
     /// Whether there is a game to go back to.
     fn over_a_game(&self) -> bool {
         self.places.first() == Some(&Row::Back)
@@ -280,6 +329,7 @@ impl Chooser {
     pub fn problem(&mut self, path: &Path, error: &anyhow::Error) {
         self.message = format!("{}: {}{error:#}", path.display(), self.texts.not_a_copy);
         self.problem = true;
+        self.done = false;
     }
 
     /// Shows what `folder` holds, with `select` chosen if it is there, else the way to open the folder as the game,
@@ -388,6 +438,7 @@ impl Chooser {
             .clone();
         match row {
             Row::Back => return Some(Choice::Back),
+            Row::MakeAppImage => return Some(Choice::MakeAppImage),
             Row::Quit => return Some(Choice::Quit),
             Row::ThisFolder => return Some(Choice::Open(self.folder.clone())),
             Row::File(path) => return Some(Choice::Open(path)),
@@ -504,6 +555,8 @@ impl Chooser {
                 let message = egui::RichText::new(&self.message);
                 ui.label(if self.problem {
                     message.color(ui.visuals().error_fg_color)
+                } else if self.done {
+                    message.color(GREEN)
                 } else {
                     message
                 });
@@ -585,6 +638,7 @@ impl Chooser {
             Row::Place(Place::Folder(path)) => format!("📁 {}", name(path)),
             Row::Place(Place::Drive(path)) => format!("💾 {}", name(path)),
             Row::Place(Place::Root(path)) => format!("🖴 {} ({})", texts.whole_disk, path.display()),
+            Row::MakeAppImage => format!("📦 {}", texts.make_appimage),
             Row::Quit => format!("🗙 {}", texts.quit),
             Row::ThisFolder => {
                 return egui::RichText::new(format!("▶ {}", texts.open_folder)).color(GREEN);
@@ -704,6 +758,31 @@ mod tests {
         assert_eq!(chooser.pad(&start, 0.0), Some(Choice::Back));
         let mut without = Chooser::with(&ENGLISH, places(&home, false), None);
         assert_eq!(without.pad(&start, 0.0), None);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn an_appimage_with_the_game_is_offered_above_quitting_and_its_making_told() {
+        let home = scratch("appimage");
+        let mut chooser = Chooser::with(&ENGLISH, places(&home, true), None).offer_appimage();
+        assert_eq!(chooser.places[chooser.places.len() - 2], Row::MakeAppImage);
+        chooser.key(KeyCode::ArrowLeft, false);
+        chooser.key(KeyCode::End, false);
+        chooser.key(KeyCode::ArrowUp, false);
+        assert_eq!(
+            chooser.key(KeyCode::Enter, false),
+            Some(Choice::MakeAppImage)
+        );
+        chooser.show_making(&Progress::Files(0, 0));
+        assert_eq!(chooser.message, ENGLISH.making);
+        chooser.show_making(&Progress::Files(1, 3));
+        assert!(chooser.message.ends_with(" 33%"));
+        chooser.show_making(&Progress::Done(home.join("game.AppImage")));
+        assert!(chooser.done && !chooser.problem);
+        assert!(chooser.message.contains("game.AppImage"));
+        chooser.show_making(&Progress::Failed("no room".into()));
+        assert!(chooser.problem && !chooser.done);
+        assert!(chooser.message.ends_with("no room"));
         fs::remove_dir_all(&home).unwrap();
     }
 
