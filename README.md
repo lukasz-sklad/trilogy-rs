@@ -89,21 +89,6 @@ web/build.sh                             # strona w web/dist
 python3 -m http.server -d web/dist 8000  # i http://localhost:8000
 ```
 
-**Prywatna wersja w kontenerze**, z Twoją kopią w środku: strona otwiera grę od razu, bez wybierania plików.
-
-```sh
-web/container.sh /ścieżka/do/obrazu.iso   # Podman (ENGINE=docker dla Dockera), potem http://localhost:7417
-```
-
-Obraz kontenera zawiera grę. Zostaje na Twoim komputerze: nie wysyłaj go do żadnego rejestru. Strona jest dostępna
-tylko z tego komputera (127.0.0.1). Sam `web/Containerfile` buduje wersję bez gry.
-
-Test na prawdziwych danych uruchamia się tylko po podaniu ścieżki (w CI danych nie ma):
-
-```sh
-TRILOGY_DATA=/ścieżka/do/obrazu.dmg cargo test -p trilogy-tools --test real_data
-```
-
 ## Struktura
 
 | Crate | Zawartość |

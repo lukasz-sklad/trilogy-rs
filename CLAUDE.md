@@ -18,8 +18,10 @@ dla graczy i osób z zewnątrz; to, co dotyczy tylko naszej pracy, jest tutaj.
 - Testy używają tylko danych syntetycznych. Test na prawdziwych danych uruchamia się lokalnie:
   `TRILOGY_DATA=/ścieżka/do/obrazu.dmg cargo test -p trilogy-tools --test real_data`.
 - Nie przepisujemy ani nie tłumaczymy do repozytorium tekstów z gry.
-- Prywatny kontener z grą (`web/container.sh`) zostaje na komputerze właściciela: nigdy nie trafia do rejestru ani do
-  repozytorium.
+- Prywatny kontener z grą zostaje na komputerze właściciela: nigdy nie trafia do rejestru ani do repozytorium.
+  `web/container.sh /ścieżka/do/obrazu.iso` buduje go (Podman, `ENGINE=docker` dla Dockera) i uruchamia na
+  `127.0.0.1:7417` (`PORT=...` dla innego portu); strona otwiera grę od razu, bez wybierania plików. Sam
+  `web/Containerfile` buduje wersję bez gry. Portu 8080 nie zajmujemy.
 
 ## Gałęzie i pull requesty
 
