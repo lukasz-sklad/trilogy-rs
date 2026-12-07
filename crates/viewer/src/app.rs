@@ -770,6 +770,8 @@ struct Viewer {
     clock: Clock,
     /// The level is done (its exit reached, its time up): what comes next is up to [`Viewer::finish`].
     finished: bool,
+    /// The player died on this frame: what comes next is up to [`Viewer::died`].
+    died: bool,
     /// The level has just begun: the time of the frame it began in was before it.
     begun: bool,
     /// The briefing of the mission about to begin, while it is shown: the level waits for it.
@@ -810,6 +812,7 @@ impl Viewer {
             time_left: None,
             clock: Clock::default(),
             finished: false,
+            died: false,
             begun: false,
             briefing: None,
             next: None,
@@ -834,6 +837,7 @@ impl Viewer {
         self.entry = self.scene.inventory.clone();
         self.told.clear();
         self.finished = false;
+        self.died = false;
         let mission = self.campaign.mission(code(&self.levels[self.current]));
         let seconds = mission.and_then(campaign::time);
         if let Some(seconds) = seconds {
@@ -876,6 +880,7 @@ impl Viewer {
 
     /// When the player dies: restarts the current mission from its beginning with what they carried at its entry.
     fn died(&mut self, gpu: Option<&mut Gpu>) {
+        self.died = false;
         self.finished = false;
         note(&format!(
             "level {}: died; starting again",
@@ -1282,7 +1287,11 @@ impl Viewer {
             .walking
             .then(|| self.camera.standing_floor(&self.scene.grid))
             .flatten();
+        let was_dead = self.scene.inventory.dead;
         self.scene.update_player(elapsed, standing_floor);
+        if !was_dead && self.scene.inventory.dead {
+            self.died = true;
+        }
         let changes = self.scene.update(elapsed);
         self.hud.update(elapsed);
         if let Some(left) = &mut self.time_left {
@@ -2049,7 +2058,7 @@ impl App {
             }
         } else {
             viewer.update(elapsed, &self.keys, &pad, self.gpu.as_ref());
-            if viewer.scene.inventory.dead {
+            if viewer.died {
                 viewer.died(self.gpu.as_mut());
                 self.last_frame = Instant::now();
             } else if viewer.finished {

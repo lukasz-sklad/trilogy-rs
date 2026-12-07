@@ -1321,13 +1321,19 @@ mod tests {
     #[test]
     fn player_update_ticks_lights_and_applies_floor_damage_when_standing() {
         let mut data = build::map(&[[0, 0, 0]], &[], 1, 1);
-        build::tables(&mut data, &[], &[], &[[0; 28]; 3], &[], &[]);
+        let mut lit = [0u8; 28];
+        lit[4..7].fill(64);
+        lit[25] = 1;
+        build::tables(&mut data, &[], &[], &[[0; 28], [0; 28], lit], &[], &[]);
         let map = level::parse_map(&data).unwrap();
         let mut scene = build(&map, &Models::default(), &texture_file());
 
         scene.inventory.take(kind::LAMP, 1, 1);
         assert_eq!(scene.use_light(), Some(Lit::Lamp));
-        assert!(scene.update(1.0 / 30.0).lights);
+        for _ in 0..32 {
+            assert!(scene.update(1.0 / 30.0).lights);
+        }
+        assert!((scene.lights.colours()[8][0] - 192.0 / 160.0).abs() < 1e-5);
 
         // Not standing on a floor (falling or flying): no floor damage.
         scene.update_player(1.0 / 30.0, None);
@@ -1336,10 +1342,14 @@ mod tests {
         scene.update_player(1.0 / 30.0, Some(8));
         assert_eq!(scene.inventory.health, 90);
 
-        // Running out the lamp triggers fade-out on lights.
+        // Running out the lamp triggers fade-out so light 2 returns to normal after 64 ticks.
         scene.inventory.lamp_ticks = 1;
         scene.update_player(1.0 / 30.0, None);
         assert_eq!(scene.inventory.lamp_ticks, 0);
-        assert!(scene.update(1.0 / 30.0).lights);
+        for _ in 0..64 {
+            assert!(scene.update(1.0 / 30.0).lights);
+        }
+        assert!(!scene.update(1.0 / 30.0).lights);
+        assert_eq!(scene.lights.colours()[8], [0.5, 0.5, 0.5, 0.0]);
     }
 }

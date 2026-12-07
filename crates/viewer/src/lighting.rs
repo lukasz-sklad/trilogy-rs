@@ -113,6 +113,7 @@ impl Lights {
 
     /// Starts the night-vision goggles light boost (fades up over 32 ticks).
     pub fn start_goggles(&mut self) {
+        self.boost.lamp = false;
         self.boost.goggles = true;
         self.boost.rising = true;
         self.boost.falling = false;
@@ -417,5 +418,25 @@ mod tests {
         assert!((c[0] - 255.0 / NEUTRAL_SCALED).abs() < 1e-5);
         assert!((c[1] - 255.0 / NEUTRAL_SCALED).abs() < 1e-5);
         assert!((c[2] - 255.0 / NEUTRAL_SCALED).abs() < 1e-5);
+    }
+
+    #[test]
+    fn starting_goggles_while_lamp_fades_out_switches_to_goggles_light() {
+        let steady = light(0, 64, 0, true, 0, 0, [0, 0]);
+        let mut lights = Lights::new(&[steady, steady, steady]);
+        lights.start_lamp();
+        for _ in 0..32 {
+            lights.tick();
+        }
+        lights.fade_light();
+        for _ in 0..10 {
+            lights.tick();
+        }
+        lights.start_goggles();
+        for _ in 0..32 {
+            lights.tick();
+        }
+        let c = lights.colours()[8];
+        assert!(c[2] > c[1] && c[1] > c[0], "{c:?}");
     }
 }
