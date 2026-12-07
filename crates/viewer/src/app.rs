@@ -882,6 +882,7 @@ impl Viewer {
     fn died(&mut self, gpu: Option<&mut Gpu>) {
         self.died = false;
         self.finished = false;
+        self.time_left = None;
         note(&format!(
             "level {}: died; starting again",
             code(&self.levels[self.current])
@@ -2064,7 +2065,7 @@ impl App {
             if viewer.died {
                 viewer.died(self.gpu.as_mut());
                 self.last_frame = Instant::now();
-            } else if viewer.finished {
+            } else if viewer.finished && !viewer.scene.inventory.dead {
                 viewer.finish(self.gpu.as_mut());
                 // The time the next level took to load is not the player's.
                 self.last_frame = Instant::now();
