@@ -34,6 +34,29 @@ pub(crate) fn in_diagonal_wall(kind: u8, lx: i32, lz: i32) -> bool {
     }
 }
 
+fn diagonal_wall_t(
+    kind: u8,
+    origin: [f32; 3],
+    dir: Vec3,
+    cell_x0: f32,
+    cell_z0: f32,
+    t_enter: f32,
+    t_exit: f32,
+) -> f32 {
+    let fx = origin[0] - cell_x0;
+    let fz = origin[2] - cell_z0;
+    let (num, den) = match kind {
+        25 | 28 => (511.0 - (fx + fz), dir.x + dir.z),
+        26 | 27 => (fz - fx, dir.x - dir.z),
+        _ => return t_enter,
+    };
+    if den.abs() > 1e-6 {
+        (num / den).clamp(t_enter, t_exit)
+    } else {
+        t_enter
+    }
+}
+
 /// Traverses every grid cell along `origin + dir * t` (`t <= max_t`) via 2D DDA, calling `on_cell` as each cell
 /// is entered, and stops at the first missing floor, solid cell, diagonal wall, half-step riser, ramp floor or
 /// ceiling. Returns `(stop_t, blocked)`.
@@ -117,15 +140,25 @@ pub(crate) fn trace_ray(
         if in_diagonal_wall(cell.kind(), lx0, lz0) {
             return (t_enter, true);
         }
+        let mut hit_t: Option<f32> = None;
+        let mut limit = t_exit;
         if in_diagonal_wall(cell.kind(), lx1, lz1) {
-            return ((t_enter + t_exit) * 0.5, true);
+            let t = diagonal_wall_t(cell.kind(), origin, dir, cell_x0, cell_z0, t_enter, limit);
+            hit_t = Some(t);
+            limit = t;
         }
         let ceil = cell.ceiling() as f32;
         if origin[1] + dir.y * t_enter >= ceil {
             return (t_enter, true);
         }
-        if origin[1] + dir.y * t_exit >= ceil {
-            return (t_exit, true);
+        if origin[1] + dir.y * limit >= ceil {
+            let t = if dir.y > 1e-6 {
+                ((ceil - origin[1]) / dir.y).clamp(t_enter, limit)
+            } else {
+                t_enter
+            };
+            hit_t = Some(t);
+            limit = t;
         }
         let x_min = cell_x0.round() as i32;
         let z_min = cell_z0.round() as i32;
@@ -134,21 +167,42 @@ pub(crate) fn trace_ray(
             46 | 47 if dir.x.abs() > 1e-6 => Some((cell_x0 + 256.5 - origin[0]) / dir.x),
             _ => None,
         }
-        .filter(|&t| t > t_enter && t < t_exit);
+        .filter(|&t| t > t_enter && t < limit);
         if let Some(t_seam) = half_seam
             && (origin[1] + dir.y * t_seam) <= (cell.floor() + 128) as f32
         {
-            return (t_seam, true);
+            hit_t = Some(t_seam);
+            limit = t_seam;
         }
-        for t in [t_enter, (t_enter + t_exit) * 0.5, t_exit] {
-            let px = ((origin[0] + dir.x * t).round() as i32).clamp(x_min, x_min + 511);
-            let pz = ((origin[2] + dir.z * t).round() as i32).clamp(z_min, z_min + 511);
-            let Some(floor) = grid.floor_at(px, pz) else {
-                return (t, true);
-            };
-            if (origin[1] + dir.y * t) <= floor as f32 {
-                return (t, true);
+        if cell.kind() < 45 {
+            let floor = cell.floor() as f32;
+            if origin[1] + dir.y * t_enter <= floor {
+                return (t_enter, true);
             }
+            if origin[1] + dir.y * limit <= floor {
+                let t = if dir.y < -1e-6 {
+                    ((floor - origin[1]) / dir.y).clamp(t_enter, limit)
+                } else {
+                    t_enter
+                };
+                hit_t = Some(t);
+            }
+        } else {
+            for t in [t_enter, (t_enter + limit) * 0.5, limit] {
+                let px = ((origin[0] + dir.x * t).round() as i32).clamp(x_min, x_min + 511);
+                let pz = ((origin[2] + dir.z * t).round() as i32).clamp(z_min, z_min + 511);
+                let Some(floor) = grid.floor_at(px, pz) else {
+                    hit_t = Some(t);
+                    break;
+                };
+                if (origin[1] + dir.y * t) <= floor as f32 {
+                    hit_t = Some(t);
+                    break;
+                }
+            }
+        }
+        if let Some(t) = hit_t {
+            return (t, true);
         }
         if t_exit >= max_t {
             return (max_t, false);
@@ -371,5 +425,42 @@ mod tests {
         assert!(!stands(&g, [120.0, 120.0]));
         assert!(stands(&g, [40.0, 40.0]));
         assert!(!walk(&g, [0.0, 0.0], [f32::NAN, 0.0])[0].is_nan());
+    }
+
+    #[test]
+    fn trace_ray_stops_precisely_at_diagonal_wall_and_ceiling() {
+        // Diagonal wall kind 28 (solid where lx + lz >= 511) on a 1×1 grid spanning [-256..256, -256..256].
+        let g = grid(1, vec![cell(28, 0, ROOM)]);
+        let (t_high, blocked_high) = trace_ray(
+            &g,
+            [-256.0, 640.0, -256.0 + 450.0],
+            Vec3::X,
+            1000.0,
+            |_, _, _, _| {},
+        );
+        assert!(blocked_high);
+        assert!((t_high - 61.0).abs() < 1.0, "{t_high}");
+
+        let (t_low, blocked_low) = trace_ray(
+            &g,
+            [-256.0, 640.0, -256.0 + 150.0],
+            Vec3::X,
+            1000.0,
+            |_, _, _, _| {},
+        );
+        assert!(blocked_low);
+        assert!((t_low - 361.0).abs() < 1.0, "{t_low}");
+
+        // Open cell with ceiling at 704: ray from [-240, 640, 0] along [0.8, 0.6, 0.0] hits ceiling at t=(704-640)/0.6.
+        let open_low_ceil = grid(1, vec![cell(0, 0, 704)]);
+        let (t_ceil, blocked_ceil) = trace_ray(
+            &open_low_ceil,
+            [-240.0, 640.0, 0.0],
+            Vec3::new(0.8, 0.6, 0.0),
+            1000.0,
+            |_, _, _, _| {},
+        );
+        assert!(blocked_ceil);
+        assert!((t_ceil - (704.0 - 640.0) / 0.6).abs() < 0.1, "{t_ceil}");
     }
 }

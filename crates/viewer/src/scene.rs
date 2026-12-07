@@ -176,20 +176,26 @@ impl Scene {
                 actions.push((t, action));
             }
         });
-        let stop_t = self
-            .enemies
-            .hit_ray(origin, dir, max_t, damage, &self.grid)
-            .unwrap_or(max_t);
+        let hit = self.enemies.find_hit(origin, dir, max_t, &self.grid);
+        let stop_t = hit.map_or(max_t, |(_, t)| t);
         let mut said = Vec::new();
+        let mut exited = false;
         for (t_enter, action) in actions {
             if t_enter > stop_t {
                 break;
             }
             let (logic, mut world) = self.world();
-            said.extend(logic.shot_into(action, &mut world));
-            if said.contains(&Said::Exit) {
+            let step_said = logic.shot_into(action, &mut world);
+            if step_said.contains(&Said::Exit) {
+                exited = true;
+            }
+            said.extend(step_said);
+            if exited {
                 break;
             }
+        }
+        if !exited && let Some((idx, _)) = hit {
+            self.enemies.damage_enemy(idx, damage, &self.grid);
         }
         said
     }
@@ -200,7 +206,7 @@ impl Scene {
     /// as many as the highest number (0x4fa50).
     pub fn assessment(&self, kinds: &[u8]) -> [u8; 3] {
         let killed = self.enemies.killed_aliens();
-        let aliens: usize = (1..=14).filter_map(|kind| self.to_shoot.get(&kind)).sum();
+        let aliens = self.enemies.total_aliens();
         let aliens = match killed {
             0 => 0,
             killed => campaign::percent(killed.min(aliens), aliens),
@@ -244,7 +250,7 @@ impl Scene {
                     (usize::from(self.inventory.tags) + shot_only, tags.count())
                 }
                 kind if (1..=14).contains(&kind) => {
-                    let total = self.to_shoot.get(&kind).copied().unwrap_or(0);
+                    let total = self.enemies.total(kind);
                     (self.enemies.killed(kind).min(total), total)
                 }
                 kind => {
@@ -862,13 +868,17 @@ pub fn build_with_enemies(
         ));
     }
     scene.panels = Panels::new(switches, &mut scene.vertices);
-    // What only shooting does for a mission: as the game counts it, the enemies and vents of each kind, and the
-    // objects that are not switches.
+    // What only shooting does for a mission: vents from the enemy table, destructible objects that are not
+    // switches, and (after building `scene.enemies`) only those `1..=14` enemies actually placed on `grid`.
+    let non_alien_enemies = enemies
+        .iter()
+        .map(|e| e.kind)
+        .filter(|kind| !(1..=14).contains(kind));
     let objects_to_destroy = objects
         .iter()
         .map(|o| o.kind)
         .filter(|&kind| (20..33).contains(&kind) && !campaign::SWITCHES.contains(&kind));
-    for kind in enemies.iter().map(|e| e.kind).chain(objects_to_destroy) {
+    for kind in non_alien_enemies.chain(objects_to_destroy) {
         *scene.to_shoot.entry(kind).or_default() += 1;
     }
     // Each pickup's model about its middle, scaled; the pickups place them.
@@ -938,7 +948,7 @@ pub fn build_with_enemies(
     scene
         .pickups
         .shot_only(&scene.logic.brought_out_by_the_player());
-    let enemy_atlas = EnemyAtlas::pack(enemy_art, &mut placed.pixels);
+    let enemy_atlas = EnemyAtlas::pack(enemy_art, &enemies, &mut placed.pixels);
     scene.enemies = Enemies::new(
         &enemies,
         &scene.grid,
@@ -946,6 +956,9 @@ pub fn build_with_enemies(
         &mut scene.vertices,
         &mut scene.indices,
     );
+    for enemy in scene.enemies.items.iter().flatten() {
+        *scene.to_shoot.entry(enemy.original_kind).or_default() += 1;
+    }
     let opaque = scene.indices.len() as u32;
     scene.indices.extend(see_through);
     scene.opaque = 0..opaque;
@@ -1017,9 +1030,17 @@ mod tests {
     fn a_mission_counts_what_can_be_done_yet() {
         // Three identity tags in a strip of three cells: one lying there, one an action of the player brings out
         // and one only shooting does.
-        // Two enemies of kind 5, a crate (kind 20) and a switch (kind 22, counted otherwise).
+        // Two valid on-grid enemies of kind 5 plus one off-grid kind-5 record (must be excluded from totals),
+        // a crate (kind 20) and a switch (kind 22, counted otherwise).
         let mut data = build::map(&[], &[], 3, 1);
         let tag = |x, needs| [x, 0, kind::TAG, 1, 1, 0, needs, 0];
+        let enemy = |x, z, kind| {
+            let mut record = [0; 20];
+            record[0] = kind;
+            record[1] = x;
+            record[2] = z;
+            record
+        };
         let object = |kind| {
             let mut record = [0; 16];
             record[2] = kind;
@@ -1028,7 +1049,7 @@ mod tests {
         build::all(
             &mut data,
             &build::Tables {
-                enemies: &[[5; 20], [5; 20]],
+                enemies: &[enemy(0, 0, 5), enemy(1, 0, 5), enemy(5, 5, 5)],
                 objects: &[object(20), object(22)],
                 pickups: &[tag(0, 0), tag(1, 1), tag(2, 1)],
                 actions: &[[0; 4], [level::BY_PLAYER, 0, 1, 0]],
@@ -1047,6 +1068,8 @@ mod tests {
             .collect();
         assert_eq!(shot_only, [false, false, true]);
         assert_eq!(scene.to_shoot, HashMap::from([(5, 2), (20, 1)]));
+        assert_eq!(scene.enemies.total(5), 2);
+        assert_eq!(scene.enemies.total_aliens(), 2);
         // One of three tags is lying out, neither enemy has been killed yet (0+1 of 2+3 = 20%), while crates
         // still pre-credit until destructible objects exist.
         assert_eq!(scene.objectives(&[campaign::TAGS]), 33);
@@ -1639,5 +1662,37 @@ mod tests {
         // Once dying/dead, shots pass through to cell 2 behind it.
         scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16);
         assert!(scene.pickups.items[0].as_ref().unwrap().lying());
+    }
+
+    #[test]
+    fn exit_shot_stops_before_damaging_enemy_behind_it() {
+        // 3×1 strip: cell 1 holds BY_SHOT EXIT action 1; cell 2 holds an enemy (kind 6, hp 16).
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
+        let mut alien = [0u8; 20];
+        alien[0] = 6;
+        alien[1] = 2;
+        alien[2] = 0;
+        alien[5] = 0; // hp = 16
+        build::all(
+            &mut data,
+            &build::Tables {
+                enemies: &[alien],
+                actions: &[[0; 4], [level::BY_SHOT, 0, 1, 0]],
+                commands: &[[level::Command::EXIT, 255, 0, 0]],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..3 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        map.grid.cell_mut(1, 0).unwrap().0[15] = 1;
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        let said = scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32);
+        assert_eq!(said, [Said::Exit]);
+        assert_eq!(scene.enemies.items[0].as_ref().unwrap().health, 16);
+        assert_eq!(scene.enemies.killed_aliens(), 0);
+        assert_eq!(scene.assessment(&[6])[0], 0);
     }
 }

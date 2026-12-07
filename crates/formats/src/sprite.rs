@@ -122,9 +122,22 @@ pub fn decode_streams(data: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(frames)
 }
 
-/// Decodes a sprite chunk (`Fnnn`) whose streams have known pixel sizes `expected`, handling an uncompressed raw
-/// final tail frame when `i + 1 == expected.len()` and the remaining bytes match `size` exactly.
-pub fn decode_chunk_frames(data: &[u8], expected: &[usize]) -> Result<Vec<Vec<u8>>> {
+/// How the final frame in a sprite chunk (`Fnnn`) is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailFrame {
+    /// Every frame in the chunk, including the last, is an LZSS stream.
+    Lzss,
+    /// The final frame in the chunk is stored uncompressed as raw palette indices (used by `BURSTER.B16 F004`).
+    Raw,
+}
+
+/// Decodes a sprite chunk (`Fnnn`) whose streams have known pixel sizes `expected`. When `tail` is
+/// [`TailFrame::Raw`], the final frame is read as uncompressed palette indices matching `size` bytes.
+pub fn decode_chunk_frames(
+    data: &[u8],
+    expected: &[usize],
+    tail: TailFrame,
+) -> Result<Vec<Vec<u8>>> {
     if expected.len() > MAX_STREAMS {
         return Err(Error::new(format!(
             "sprite chunk requests {} frames, exceeds {MAX_STREAMS} stream limit",
@@ -140,7 +153,13 @@ pub fn decode_chunk_frames(data: &[u8], expected: &[usize]) -> Result<Vec<Vec<u8
     let mut frames = Vec::with_capacity(expected.len());
     let mut p = 0;
     for (i, &size) in expected.iter().enumerate() {
-        if i + 1 == expected.len() && data.len().checked_sub(p) == Some(size) {
+        if tail == TailFrame::Raw && i + 1 == expected.len() {
+            let remaining = data.len().saturating_sub(p);
+            if remaining != size {
+                return Err(Error::new(format!(
+                    "raw tail frame {i} at chunk offset {p} has {remaining} bytes, expected {size}"
+                )));
+            }
             frames.push(data[p..].to_vec());
             break;
         }
@@ -208,9 +227,18 @@ mod tests {
         // Mixed chunk: LZSS stream followed by an uncompressed tail frame.
         let mut mixed = vec![0x04, b'X', b'Y', 0x00, 0x00, 0, 0, 0];
         mixed.extend_from_slice(b"TAIL");
-        let frames = decode_chunk_frames(&mixed, &[2, 4]).unwrap();
+        let frames = decode_chunk_frames(&mixed, &[2, 4], TailFrame::Raw).unwrap();
         assert_eq!(frames, vec![b"XY".to_vec(), b"TAIL".to_vec()]);
-        assert!(decode_chunk_frames(&mixed, &[2, 5]).is_err());
+        assert!(decode_chunk_frames(&mixed, &[2, 5], TailFrame::Raw).is_err());
+        assert!(decode_chunk_frames(&mixed, &[2, 4], TailFrame::Lzss).is_err());
+
+        // Regression: a 7-byte LZSS stream whose compressed byte length equals its decoded size (7) must
+        // still be LZSS-decoded under TailFrame::Lzss rather than treated as raw pixels.
+        let same_len_lzss = [0x1e, 65, 255, 255, 255, 0, 0];
+        assert_eq!(
+            decode_chunk_frames(&same_len_lzss, &[7], TailFrame::Lzss).unwrap(),
+            vec![vec![65; 7]]
+        );
     }
 
     #[test]

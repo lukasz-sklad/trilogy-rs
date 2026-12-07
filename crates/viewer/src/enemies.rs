@@ -71,6 +71,7 @@ const WORLD_SCALES: [f32; KINDS] = [
 struct AnimLayout {
     chunk: usize,
     ticks: u8,
+    tail: sprite::TailFrame,
     frames: &'static [(u32, u32)],
 }
 
@@ -86,6 +87,16 @@ const fn anim(chunk: usize, ticks: u8, frames: &'static [(u32, u32)]) -> AnimLay
     AnimLayout {
         chunk,
         ticks,
+        tail: sprite::TailFrame::Lzss,
+        frames,
+    }
+}
+
+const fn anim_raw_tail(chunk: usize, ticks: u8, frames: &'static [(u32, u32)]) -> AnimLayout {
+    AnimLayout {
+        chunk,
+        ticks,
+        tail: sprite::TailFrame::Raw,
         frames,
     }
 }
@@ -135,7 +146,7 @@ const LAYOUTS: [KindLayout; KINDS] = [
         walk: anim(0, 4, &[(40, 48), (36, 32), (32, 28), (44, 40)]),
         attack: anim(2, 4, &[(52, 64), (72, 56), (72, 56), (84, 52)]),
         pain: anim(3, 4, &[(36, 36), (72, 44), (100, 44), (112, 44)]),
-        death: anim(
+        death: anim_raw_tail(
             4,
             4,
             &[
@@ -499,17 +510,25 @@ impl EnemyArt {
             .context("enemy bundle has no C000 palette")
             .and_then(|c| sprite::parse_palette_16(c.data).map_err(anyhow::Error::from))?;
 
-        let mut cache: HashMap<usize, Vec<DecodedFrame>> = HashMap::new();
+        let mut cache: HashMap<(usize, bool), Vec<DecodedFrame>> = HashMap::new();
         let mut load = |anim: AnimLayout| -> Result<Vec<DecodedFrame>> {
-            if let Some(cached) = cache.get(&anim.chunk) {
+            let raw_tail = anim.tail == sprite::TailFrame::Raw;
+            if let Some(cached) = cache.get(&(anim.chunk, raw_tail)) {
                 return Ok(cached.clone());
             }
+            let want = [
+                b'F',
+                b'0' + ((anim.chunk / 100) % 10) as u8,
+                b'0' + ((anim.chunk / 10) % 10) as u8,
+                b'0' + (anim.chunk % 10) as u8,
+            ];
             let entry = bank
                 .entries
-                .get(anim.chunk)
+                .iter()
+                .find(|entry| entry.id == want)
                 .ok_or_else(|| anyhow!("missing enemy chunk F{:03}", anim.chunk))?;
             let expected: Vec<usize> = anim.frames.iter().map(|&(w, h)| (w * h) as usize).collect();
-            let raw_frames = sprite::decode_chunk_frames(entry.data, &expected)?;
+            let raw_frames = sprite::decode_chunk_frames(entry.data, &expected, anim.tail)?;
             let decoded: Vec<DecodedFrame> = anim
                 .frames
                 .iter()
@@ -520,7 +539,7 @@ impl EnemyArt {
                     pixels: raw.into_iter().map(|i| palette[usize::from(i)]).collect(),
                 })
                 .collect();
-            cache.insert(anim.chunk, decoded.clone());
+            cache.insert((anim.chunk, raw_tail), decoded.clone());
             Ok(decoded)
         };
 
@@ -554,11 +573,13 @@ struct AtlasKind {
 #[derive(Debug, Clone, Default)]
 pub struct EnemyAtlas {
     kinds: [Option<AtlasKind>; KINDS],
+    placeholder: Option<AtlasFrame>,
 }
 
 impl EnemyAtlas {
-    /// Packs every decoded frame in `art` into `256×256` RGBA layers appended to `layers`.
-    pub fn pack(art: &EnemyArt, layers: &mut Vec<Vec<u8>>) -> Self {
+    /// Packs every decoded frame in `art` into `256×256` RGBA layers appended to `layers`, adding a visible
+    /// placeholder sprite only when `records` references a supported enemy kind whose sprite bank is missing.
+    pub fn pack(art: &EnemyArt, records: &[level::Enemy], layers: &mut Vec<Vec<u8>>) -> Self {
         let mut packer = LayerPacker::new(layers);
         let mut kinds: [Option<AtlasKind>; KINDS] = std::array::from_fn(|_| None);
         for (i, slot) in art.kinds.iter().enumerate() {
@@ -574,7 +595,45 @@ impl EnemyAtlas {
                 death: pack_list(&set.death),
             });
         }
-        Self { kinds }
+        let needs_placeholder = records.iter().any(|record| {
+            let Some(slot) = usize::from(record.kind)
+                .checked_sub(1)
+                .filter(|&i| i < KINDS)
+            else {
+                return false;
+            };
+            let missing_primary = art.kinds[slot].is_none();
+            let missing_unfolded = match record.kind {
+                8 => art.kinds[5].is_none(),
+                9 => art.kinds[4].is_none(),
+                _ => false,
+            };
+            missing_primary || missing_unfolded
+        });
+        let placeholder =
+            needs_placeholder.then(|| packer.insert(&missing_placeholder_frame(), 1.0));
+        Self { kinds, placeholder }
+    }
+}
+
+fn missing_placeholder_frame() -> DecodedFrame {
+    const SIDE: u32 = 16;
+    let mut pixels = Vec::with_capacity((SIDE * SIDE) as usize);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let border = x == 0 || y == 0 || x + 1 == SIDE || y + 1 == SIDE;
+            let checker = ((x / 4) + (y / 4)).is_multiple_of(2);
+            pixels.push(if border || checker {
+                [255, 192, 0, 255]
+            } else {
+                [32, 16, 0, 255]
+            });
+        }
+    }
+    DecodedFrame {
+        width: SIDE,
+        height: SIDE,
+        pixels,
     }
 }
 
@@ -662,7 +721,7 @@ pub enum State {
 
 #[derive(Debug, Clone)]
 pub struct Enemy {
-    original_kind: u8,
+    pub original_kind: u8,
     kind: u8,
     pub state: State,
     pub position: [f32; 3],
@@ -794,7 +853,20 @@ impl Enemy {
     }
 
     fn current_atlas_frame(&self, atlas: &EnemyAtlas) -> Option<AtlasFrame> {
-        let set = atlas.kinds[usize::from(self.kind - 1)].as_ref()?;
+        if self.state == State::Waiting {
+            return None;
+        }
+        let Some(set) = atlas.kinds[usize::from(self.kind - 1)].as_ref() else {
+            return atlas.placeholder.map(|mut frame| {
+                frame.width = self.radius * 1.6;
+                frame.height = if self.state == State::Dead {
+                    self.hitbox_h * 0.35
+                } else {
+                    self.hitbox_h
+                };
+                frame
+            });
+        };
         let frames = match self.state {
             State::Waiting => return None,
             State::Idle | State::Chase => &set.walk,
@@ -987,16 +1059,52 @@ impl Enemies {
         self.killed.iter().sum()
     }
 
-    /// Tests a shot ray `(origin, dir)` up to distance `max_t` against all living enemies, applying `damage` to
-    /// the closest hit enemy and returning `Some(hit_t)`.
-    pub fn hit_ray(
+    /// Total spawned enemies recorded for `kind` (`1..=14`).
+    pub fn total(&self, kind: u8) -> usize {
+        self.items
+            .iter()
+            .flatten()
+            .filter(|enemy| enemy.original_kind == kind)
+            .count()
+    }
+
+    /// Total spawned enemies across all `1..=14` enemy kinds.
+    pub fn total_aliens(&self) -> usize {
+        self.items.iter().flatten().count()
+    }
+
+    /// Synchronizes grounded non-waiting enemies with the current floor height (such as active lifts).
+    fn sync_floors(&mut self, grid: &Grid) -> bool {
+        let mut changed = false;
+        for enemy in self.items.iter_mut().flatten() {
+            if enemy.state == State::Waiting || enemy.on_ceiling {
+                continue;
+            }
+            if let Some(floor) = grid.floor_at(
+                enemy.position[0].round() as i32,
+                enemy.position[2].round() as i32,
+            ) {
+                let y = floor as f32;
+                if (enemy.position[1] - y).abs() > 1e-3 {
+                    enemy.position[1] = y;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Finds the closest living enemy intersected by `(origin, dir)` up to distance `max_t` without mutating it.
+    pub fn find_hit(
         &mut self,
         origin: [f32; 3],
         dir: Vec3,
         max_t: f32,
-        damage: i32,
         grid: &Grid,
-    ) -> Option<f32> {
+    ) -> Option<(usize, f32)> {
+        if self.sync_floors(grid) {
+            self.dirty = true;
+        }
         let mut best: Option<(usize, f32)> = None;
         for (idx, slot) in self.items.iter().enumerate() {
             let Some(enemy) = slot else { continue };
@@ -1017,8 +1125,17 @@ impl Enemies {
                 best = Some((idx, t));
             }
         }
-        let (idx, t_hit) = best?;
-        let enemy = self.items[idx].as_mut()?;
+        best
+    }
+
+    /// Applies `damage` to enemy `idx`, transitioning it into pain or dying and incrementing kill counters.
+    pub fn damage_enemy(&mut self, idx: usize, damage: i32, grid: &Grid) -> bool {
+        let Some(enemy) = self.items.get_mut(idx).and_then(Option::as_mut) else {
+            return false;
+        };
+        if !enemy.alive() {
+            return false;
+        }
         enemy.health -= damage;
         if enemy.health <= 0 {
             enemy.health = 0;
@@ -1037,19 +1154,35 @@ impl Enemies {
             }
         }
         self.dirty = true;
+        true
+    }
+
+    /// Tests a shot ray `(origin, dir)` up to distance `max_t` against all living enemies, applying `damage` to
+    /// the closest hit enemy and returning `Some(hit_t)`.
+    pub fn hit_ray(
+        &mut self,
+        origin: [f32; 3],
+        dir: Vec3,
+        max_t: f32,
+        damage: i32,
+        grid: &Grid,
+    ) -> Option<f32> {
+        let (idx, t_hit) = self.find_hit(origin, dir, max_t, grid)?;
+        self.damage_enemy(idx, damage, grid);
         Some(t_hit)
     }
 
     /// Orients all enemy billboards to `camera_right` right away (used on level load and CLI screenshots).
     pub fn place(
         &mut self,
-        _grid: &Grid,
+        grid: &Grid,
         vertices: &mut [Vertex],
         camera_right: [f32; 3],
     ) -> Option<Range<usize>> {
         if self.vertices.is_empty() {
             return None;
         }
+        self.sync_floors(grid);
         for enemy in self.items.iter().flatten() {
             enemy.place_quad(&self.atlas, vertices, camera_right);
         }
@@ -1070,6 +1203,9 @@ impl Enemies {
     ) -> Option<Range<usize>> {
         if self.vertices.is_empty() {
             return None;
+        }
+        if self.sync_floors(grid) {
+            self.dirty = true;
         }
         let ticks = self.clock.run(seconds);
         for _ in 0..ticks {
@@ -1405,7 +1541,7 @@ mod tests {
         let mut art = EnemyArt::default();
         art.kinds[0] = Some(set);
         let mut layers = Vec::new();
-        let atlas = EnemyAtlas::pack(&art, &mut layers);
+        let atlas = EnemyAtlas::pack(&art, &[], &mut layers);
         assert!(!layers.is_empty());
         assert!(atlas.kinds[0].is_some());
     }
@@ -1421,12 +1557,12 @@ mod tests {
                 (i == 0).then(|| EnemyArt::decode_kind(1, &make_egg_bundle()).unwrap())
             }),
         };
-        let mut layers = Vec::new();
-        let atlas = EnemyAtlas::pack(&art, &mut layers);
         let records = [
             enemy_record(6, 4, 0, 1, 0), // warrior at cell 4 (x=+1024..), immediate
             enemy_record(1, 0, 0, 0, 1), // egg at cell 0, needs 1 count
         ];
+        let mut layers = Vec::new();
+        let atlas = EnemyAtlas::pack(&art, &records, &mut layers);
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         let mut enemies = Enemies::new(&records, &grid, atlas, &mut vertices, &mut indices);
@@ -1516,5 +1652,84 @@ mod tests {
             );
         }
         assert!(inv.health < 100);
+    }
+
+    #[test]
+    fn decodes_chunks_by_id_regardless_of_file_order() {
+        let chunk = |frames: &[(u32, u32)]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for &(w, h) in frames {
+                out.extend(lzss_zeros((w * h) as usize));
+            }
+            out
+        };
+        let mut pal = vec![0u8; 512];
+        pal[2..4].copy_from_slice(&0x001fu16.to_le_bytes());
+        let l = &LAYOUTS[0];
+        let reordered = iff::build(
+            b"0003",
+            &[
+                (b"F002", &chunk(l.death.frames)),
+                (b"F001", &chunk(l.pain.frames)),
+                (b"F000", &chunk(l.walk.frames)),
+                (b"C000", &pal),
+            ],
+        );
+        let set = EnemyArt::decode_kind(1, &reordered).unwrap();
+        assert_eq!((set.walk[0].width, set.walk[0].height), (48, 60));
+        assert_eq!(set.death.len(), 5);
+    }
+
+    #[test]
+    fn draws_visible_placeholder_when_enemy_art_is_missing() {
+        let grid = open_grid(2, 1);
+        let records = [
+            enemy_record(6, 0, 0, 1, 0), // active warrior with missing WAR.B16
+            enemy_record(1, 1, 0, 0, 1), // waiting egg with missing EGGS.B16
+        ];
+        let mut layers = Vec::new();
+        let atlas = EnemyAtlas::pack(&EnemyArt::default(), &records, &mut layers);
+        assert!(atlas.placeholder.is_some());
+        assert_eq!(layers.len(), 1);
+
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut enemies = Enemies::new(&records, &grid, atlas, &mut vertices, &mut indices);
+        enemies.place(&grid, &mut vertices, [1.0, 0.0, 0.0]);
+        // Active placeholder spans width and height instead of collapsing to a point.
+        assert!(
+            (vertices[1].position[0] - vertices[0].position[0]).abs() > 100.0
+                && (vertices[2].position[1] - vertices[0].position[1]).abs() > 100.0
+        );
+        // Waiting enemy stays collapsed until activated.
+        assert_eq!(vertices[4].position, vertices[6].position);
+    }
+
+    #[test]
+    fn grounded_stationary_enemy_follows_moving_lift_floor() {
+        let mut grid = open_grid(2, 1);
+        let records = [enemy_record(1, 0, 0, 1, 0)]; // stationary egg on cell (0, 0)
+        let mut layers = Vec::new();
+        let atlas = EnemyAtlas::pack(&EnemyArt::default(), &records, &mut layers);
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut enemies = Enemies::new(&records, &grid, atlas, &mut vertices, &mut indices);
+        assert_eq!(enemies.items[0].as_ref().unwrap().position[1], 0.0);
+
+        // Raise cell (0, 0) floor to 128 (4 steps of 32 in byte 11) as a lift moves upward.
+        grid.cell_mut(0, 0).unwrap().0[11] = 4;
+        let mut inv = Inventory::default();
+        let changed = enemies.update(
+            0.0,
+            [512.0, 640.0, 0.0],
+            &grid,
+            &mut inv,
+            &mut vertices,
+            [1.0, 0.0, 0.0],
+        );
+        assert!(changed.is_some());
+        assert_eq!(enemies.items[0].as_ref().unwrap().position[1], 128.0);
+        assert_eq!(vertices[0].position[1], 128.0);
+        assert_eq!(vertices[2].position[1], 128.0 + 512.0);
     }
 }

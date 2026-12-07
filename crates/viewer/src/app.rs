@@ -81,8 +81,8 @@ pub fn judge(campaign: &Campaign, scene: &Scene, code: &str) -> Option<After> {
     let kinds = campaign::objectives(mission);
     let percent = scene.objectives(kinds);
     let after = campaign.after(mission, percent);
-    let shooting = if kinds.iter().any(|&kind| campaign::needs_shooting(kind)) {
-        " (what needs shooting counted as done)"
+    let shooting = if kinds.iter().any(|&kind| campaign::pre_credited(kind)) {
+        " (vents and destructibles counted as done)"
     } else {
         ""
     };
@@ -1418,16 +1418,6 @@ impl Viewer {
             }
         }
         let changes = self.scene.update(elapsed);
-        let was_dead = self.scene.inventory.dead;
-        let enemy_verts = self.scene.update_enemies(
-            elapsed,
-            self.camera.position.to_array(),
-            self.camera.right(),
-        );
-        if !was_dead && self.scene.inventory.dead {
-            self.died = true;
-        }
-        self.hud.update(elapsed);
         if let Some(left) = &mut self.time_left {
             *left = left.saturating_sub(self.clock.run(elapsed));
             if *left == 0 {
@@ -1436,6 +1426,21 @@ impl Viewer {
                 self.finished = true;
             }
         }
+        let enemy_verts = if self.finished {
+            None
+        } else {
+            let was_dead = self.scene.inventory.dead;
+            let verts = self.scene.update_enemies(
+                elapsed,
+                self.camera.position.to_array(),
+                self.camera.right(),
+            );
+            if !was_dead && self.scene.inventory.dead {
+                self.died = true;
+            }
+            verts
+        };
+        self.hud.update(elapsed);
         if let Some(gpu) = gpu {
             if changes.lights {
                 gpu.renderer

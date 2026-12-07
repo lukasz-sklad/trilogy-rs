@@ -108,9 +108,9 @@ końcu 46%), idzie do następnej; kto za mało, zaczyna misję od nowa, z tym, c
 wpuszcza do misji dodatkowej na czas (30 do 60 sekund), która kończy się wyjściem albo z upływem czasu; pozostałe
 sekundy widać w lewym górnym rogu, zielone, a od 17 migające na czerwono i żółto. Na następny
 poziom przechodzą zdrowie, pancerz, broń, amunicja, granaty i ładunki; baterie, lampy, gogle, identyfikatory i mapa
-zostają na poprzednim. Cele wymagające niszczenia skrzyń, beczek i zapór oraz identyfikatory wypadające ze skrzyń
-liczą się jeszcze jako wykonane, natomiast zabici wrogowie zliczają się już na bieżąco. Poziomy spoza kampanii (np.
-`9xx`) nigdzie nie prowadzą.
+zostają na poprzednim. Cele wymagające niszczenia skrzyń, beczek i zapór oraz identyfikatory, które wypadają
+tylko ze skrzyń i z wrogów, liczą się jeszcze jako wykonane, natomiast zabici wrogowie zliczają się już na bieżąco.
+Poziomy spoza kampanii (np. `9xx`) nigdzie nie prowadzą.
 
 Po misji gra pokazuje ocenę, jak na PC: na tle menu (`GFX/LOGOSGFX.BND`) trzy wiersze, czyli zabici obcy, odkryte
 sekretne miejsca i wykonana część misji, każdy z procentem liczonym w górę i paskiem w barwach od czerwieni do
