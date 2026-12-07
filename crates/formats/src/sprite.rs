@@ -6,54 +6,71 @@ use crate::{Error, Result, u16le};
 
 /// Largest frame accepted when decoding a stream of unknown size (256 × 256 pixels).
 const MAX_FRAME: usize = 256 * 256;
+/// Upper bound on streams and total decoded pixel bytes within one `Fnnn` chunk.
+const MAX_STREAMS: usize = 512;
+const MAX_CHUNK_DECODED: usize = 4 * 1024 * 1024;
 
 /// Decodes one LZSS stream from `data` starting at `start`, returning the decompressed bytes and the byte offset
 /// immediately after the end-of-stream marker.
 fn decode_lzss(data: &[u8], start: usize, limit: usize) -> Result<(Vec<u8>, usize)> {
-    let mut out = Vec::with_capacity(limit.min(8192));
+    let mut out = Vec::new();
     let mut p = start;
     let mut mask = 0u32;
-    let next_byte = |p: &mut usize| -> Result<u8> {
-        let b = *data
-            .get(*p)
-            .ok_or_else(|| Error::new("truncated sprite stream"))?;
+    let next_byte = |p: &mut usize, decoded: usize| -> Result<u8> {
+        let b = *data.get(*p).ok_or_else(|| {
+            Error::new(format!(
+                "truncated sprite stream starting at {start}: ended at offset {} after {decoded} decoded bytes (of {} total)",
+                *p,
+                data.len()
+            ))
+        })?;
         *p += 1;
         Ok(b)
     };
     loop {
         mask >>= 1;
         if (mask & 0xff00) == 0 {
-            mask = 0xff00 | u32::from(next_byte(&mut p)?);
+            mask = 0xff00 | u32::from(next_byte(&mut p, out.len())?);
         }
         if (mask & 1) == 0 {
             if out.len() >= limit {
-                return Err(Error::new("sprite stream exceeds expected size"));
+                return Err(Error::new(format!(
+                    "sprite stream starting at {start} exceeds limit {limit} bytes at offset {p} ({} decoded)",
+                    out.len()
+                )));
             }
-            out.push(next_byte(&mut p)?);
+            let b = next_byte(&mut p, out.len())?;
+            out.push(b);
             continue;
         }
-        let code = next_byte(&mut p)?;
+        let code = next_byte(&mut p, out.len())?;
         let (distance, count) = if code >= 96 {
             (256 - usize::from(code), 2)
         } else {
-            let low = usize::from(next_byte(&mut p)?);
+            let low = usize::from(next_byte(&mut p, out.len())?);
             let distance = ((usize::from(code) & 15) << 8) | low;
             if distance == 0 {
                 break;
             }
             let kind = code >> 4;
             let count = if kind == 5 {
-                usize::from(next_byte(&mut p)?) + 8
+                usize::from(next_byte(&mut p, out.len())?) + 8
             } else {
                 usize::from(kind) + 3
             };
             (distance, count)
         };
         if distance == 0 || distance > out.len() {
-            return Err(Error::new("invalid back-reference in sprite stream"));
+            return Err(Error::new(format!(
+                "invalid back-reference in sprite stream starting at {start}: distance {distance} with {} bytes decoded (offset {p})",
+                out.len()
+            )));
         }
         if out.len() + count > limit {
-            return Err(Error::new("sprite stream exceeds expected size"));
+            return Err(Error::new(format!(
+                "sprite stream starting at {start} exceeds limit {limit} bytes at offset {p}: {} + {count}",
+                out.len()
+            )));
         }
         for _ in 0..count {
             let b = out[out.len() - distance];
@@ -83,8 +100,22 @@ pub fn decode_frame(data: &[u8], start: usize, expected: usize) -> Result<Vec<u8
 pub fn decode_streams(data: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut frames = Vec::new();
     let mut p = 0;
+    let mut total = 0usize;
     while p < data.len() {
-        let (frame, end) = decode_lzss(data, p, MAX_FRAME)?;
+        if frames.len() >= MAX_STREAMS {
+            return Err(Error::new(format!(
+                "sprite chunk has more than {MAX_STREAMS} streams at offset {p}"
+            )));
+        }
+        let remaining = MAX_CHUNK_DECODED.saturating_sub(total);
+        let limit = MAX_FRAME.min(remaining);
+        let (frame, end) = decode_lzss(data, p, limit).map_err(|error| {
+            Error::new(format!(
+                "stream {} at chunk offset {p}: {error}",
+                frames.len()
+            ))
+        })?;
+        total += frame.len();
         frames.push(frame);
         p = (end + 3) & !3;
     }
@@ -141,12 +172,21 @@ mod tests {
 
     #[test]
     fn rejects_invalid_streams_and_palettes() {
-        // Distance past output start.
-        assert!(decode_frame(&[0x01, 254, 0, 0], 0, 2).is_err());
-        // Truncated stream.
-        assert!(decode_frame(&[0x00, 1], 0, 4).is_err());
+        // Distance past output start: error includes offset and distance.
+        let err = decode_frame(&[0x01, 254, 0, 0], 0, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("distance 2"), "{err}");
+        assert!(err.contains("offset"), "{err}");
+        // Truncated stream: error mentions truncation and offset.
+        let err = decode_frame(&[0x00, 1], 0, 4).unwrap_err().to_string();
+        assert!(err.contains("truncated") && err.contains("offset"), "{err}");
         // Decoded size mismatch.
         assert!(decode_frame(&[0x02, b'A', 0, 0], 0, 2).is_err());
+        // Too many empty streams in one chunk are rejected cleanly before exhausting memory.
+        let many = [0x01u8, 0x00, 0x00, 0x00].repeat(MAX_STREAMS + 1);
+        let err = decode_streams(&many).unwrap_err().to_string();
+        assert!(err.contains(&MAX_STREAMS.to_string()), "{err}");
         // Wrong palette size.
         assert!(parse_palette_16(&[0; 510]).is_err());
 

@@ -31,19 +31,24 @@ struct Boost {
 
 impl Boost {
     fn multiplier(&self) -> [i32; 3] {
+        let active_goggles = self.goggles && (self.rising || self.falling || self.ramp > 0);
         if self.lamp {
             [self.ramp + 0x1400, self.ramp + 0x1400, 0x1000]
-        } else if self.goggles {
+        } else if active_goggles {
             [0x1000, self.ramp + 0x1200, (3 * self.ramp) / 2 + 0x1400]
         } else if self.flash > 0 {
             FLASH_MULT
+        } else if self.goggles {
+            [0x1000, 0x1200, 0x1400]
         } else {
             NORMAL_MULT
         }
     }
 
-    fn tick(&mut self) {
-        self.flash = self.flash.saturating_sub(1);
+    fn tick(&mut self, hold_flash: bool) {
+        if !hold_flash {
+            self.flash = self.flash.saturating_sub(1);
+        }
         if !(self.lamp || self.goggles) {
             return;
         }
@@ -91,6 +96,7 @@ pub struct Lights {
     clock: Clock,
     boost: Boost,
     boost_dirty: bool,
+    flash_just_fired: bool,
 }
 
 impl Lights {
@@ -105,6 +111,7 @@ impl Lights {
             clock: Clock::default(),
             boost: Boost::default(),
             boost_dirty: false,
+            flash_just_fired: false,
         }
     }
 
@@ -132,8 +139,9 @@ impl Lights {
 
     /// Triggers a brief muzzle flash (`TRILOGY.EXE` at 0x10bf9 bit 0x04 and 0xba7ac).
     pub fn flash(&mut self) {
-        // Two ticks so a shot fired right before `update` stays lit for this frame and clears on the next tick.
-        self.boost.flash = 2;
+        self.boost.flash = 1;
+        // Held across every tick of the shot's own frame so slow frames never clear it before drawing.
+        self.flash_just_fired = true;
         self.boost_dirty = true;
     }
 
@@ -148,9 +156,14 @@ impl Lights {
     }
 
     /// One game tick. Returns whether a light went on or off, or the lamp/goggles boost changed.
+    #[cfg(test)]
     fn tick(&mut self) -> bool {
+        self.tick_with(false)
+    }
+
+    fn tick_with(&mut self, hold_flash: bool) -> bool {
         let before = self.boost.multiplier();
-        self.boost.tick();
+        self.boost.tick(hold_flash);
         let random = self.random();
         // A few ticks more or less, so that lights of one kind do not blink together. One draw a tick for every
         // light, as the game does: lights that switch in the same tick stay together.
@@ -216,9 +229,10 @@ impl Lights {
 
     /// Runs the lights on by `seconds`, a tick at a time. Returns whether a light or the lamp/goggles boost changed.
     pub fn update(&mut self, seconds: f32) -> bool {
+        let hold_flash = std::mem::take(&mut self.flash_just_fired);
         let mut changed = std::mem::take(&mut self.boost_dirty);
         for _ in 0..self.clock.run(seconds) {
-            changed |= self.tick();
+            changed |= self.tick_with(hold_flash);
         }
         changed
     }
@@ -473,5 +487,40 @@ mod tests {
         let before = lights.colours()[8];
         lights.flash();
         assert_eq!(lights.colours()[8], before);
+    }
+
+    #[test]
+    fn flash_stays_lit_across_multi_tick_shot_frame_and_after_faded_goggles() {
+        let steady = light(0, 64, 0, true, 0, 0, [0, 0]);
+        let mut lights = Lights::new(&[steady, steady, steady]);
+
+        // Even if the shot frame advances 3 ticks at once, the flash remains visible until the next frame.
+        lights.flash();
+        assert!(lights.update(3.0 / 30.0));
+        let expected_flash = (64.0 * 0x2000 as f32 / MULT_DIVISOR) / NEUTRAL_SCALED;
+        assert!((lights.colours()[8][0] - expected_flash).abs() < 1e-5);
+        assert!(lights.update(1.0 / 30.0));
+        assert_eq!(lights.colours()[8], [0.5, 0.5, 0.5, 0.0]);
+
+        // After goggles fade out to residual tint, shooting flashes again instead of staying dim.
+        lights.start_goggles();
+        for _ in 0..32 {
+            lights.tick();
+        }
+        lights.fade_light();
+        for _ in 0..64 {
+            lights.tick();
+        }
+        assert!(!lights.tick());
+        let faded = lights.colours()[8];
+
+        lights.flash();
+        assert!(lights.update(1.0 / 30.0));
+        let flashed = lights.colours()[8];
+        assert!((flashed[0] - expected_flash).abs() < 1e-5);
+        assert!((flashed[2] - expected_flash).abs() < 1e-5);
+
+        assert!(lights.update(1.0 / 30.0));
+        assert_eq!(lights.colours()[8], faded);
     }
 }

@@ -529,11 +529,8 @@ fn language_letter() -> char {
     'E'
 }
 
-/// Decodes the five first-person weapon sprite banks (`GFX/MM9.B16` etc.), skipping any missing or unreadable
-/// bundle with a note.
-pub fn read_weapons(game: &mut GameData) -> WeaponArt {
-    let mut art = WeaponArt::default();
-    for (weapon, path) in weapons::FILES.iter().enumerate() {
+fn read_weapon_into(game: &mut GameData, art: &mut WeaponArt, weapon: usize) {
+    if let Some(path) = weapons::FILES.get(weapon) {
         match game
             .read(path)
             .map_err(anyhow::Error::from)
@@ -542,6 +539,23 @@ pub fn read_weapons(game: &mut GameData) -> WeaponArt {
             Ok(sprites) => art.weapons[weapon] = Some(sprites),
             Err(error) => note(&format!("{path}: weapon sprites not loaded: {error:#}")),
         }
+    }
+}
+
+/// Decodes only the single first-person weapon sprite bank `weapon`, skipping any missing or unreadable bundle
+/// with a note.
+pub fn read_weapon(game: &mut GameData, weapon: usize) -> WeaponArt {
+    let mut art = WeaponArt::default();
+    read_weapon_into(game, &mut art, weapon);
+    art
+}
+
+/// Decodes the five first-person weapon sprite banks (`GFX/MM9.B16` etc.), skipping any missing or unreadable
+/// bundle with a note.
+pub fn read_weapons(game: &mut GameData) -> WeaponArt {
+    let mut art = WeaponArt::default();
+    for weapon in 0..weapons::FILES.len() {
+        read_weapon_into(game, &mut art, weapon);
     }
     art
 }
@@ -1333,17 +1347,25 @@ impl Viewer {
         if !was_dead && self.scene.inventory.dead {
             self.died = true;
         }
+        let can_fire = self.walking && !self.scene.inventory.dead;
+        if !can_fire {
+            self.weapon_state.clear_queued_fire();
+        }
         let firing =
             (mouse_fire || held(&[KeyCode::ControlLeft, KeyCode::ControlRight]) || pad.fire)
-                && self.walking
-                && !self.scene.inventory.dead;
+                && can_fire;
         let moving = self.walking && motion.length_squared() > 0.0;
-        let shots = self
-            .weapon_state
-            .update(elapsed, &mut self.scene.inventory, firing, moving);
-        for _ in 0..shots {
-            let said = self.camera.shoot(&mut self.scene);
-            self.tell(&said);
+        for _ in 0..self.weapon_state.run_ticks(elapsed) {
+            if self.finished || self.scene.inventory.dead {
+                break;
+            }
+            if self
+                .weapon_state
+                .step(&mut self.scene.inventory, firing, moving)
+            {
+                let said = self.camera.shoot(&mut self.scene);
+                self.tell(&said);
+            }
         }
         let changes = self.scene.update(elapsed);
         self.hud.update(elapsed);
@@ -1462,6 +1484,7 @@ pub struct App {
     focused: bool,
     looking: bool,
     mouse_fire: bool,
+    pad_fire: bool,
     last_frame: Instant,
     error: Option<anyhow::Error>,
 }
@@ -1569,6 +1592,7 @@ impl App {
             focused: true,
             looking: false,
             mouse_fire: false,
+            pad_fire: false,
             last_frame: Instant::now(),
             error: None,
         }
@@ -2100,6 +2124,10 @@ impl App {
                 Some(Action::Menu | Action::Fullscreen)
             )
         });
+        if !viewer.covered() && pad.fire && !self.pad_fire {
+            viewer.weapon_state.queue_fire();
+        }
+        self.pad_fire = pad.fire;
         if viewer.saves.is_some() {
             // The level waits.
         } else if viewer.assessment.is_some() {
@@ -2273,6 +2301,13 @@ impl App {
                     viewer.weapon_state.select(&viewer.scene.inventory, weapon);
                 }
             }
+            KeyCode::ControlLeft | KeyCode::ControlRight => {
+                if let Some(viewer) = &mut self.viewer
+                    && !viewer.covered()
+                {
+                    viewer.weapon_state.queue_fire();
+                }
+            }
             #[cfg(not(target_arch = "wasm32"))]
             KeyCode::KeyO => self.act(Action::Menu),
             _ => {}
@@ -2371,8 +2406,11 @@ impl ApplicationHandler for App {
                 ElementState::Pressed => {
                     if !self.looking {
                         self.set_looking(true);
-                    } else if self.viewer.as_ref().is_some_and(|viewer| !viewer.covered()) {
+                    } else if let Some(viewer) = &mut self.viewer
+                        && !viewer.covered()
+                    {
                         self.mouse_fire = true;
+                        viewer.weapon_state.queue_fire();
                     }
                 }
                 ElementState::Released => self.mouse_fire = false,
@@ -2381,6 +2419,7 @@ impl ApplicationHandler for App {
                 self.focused = focused;
                 if !focused {
                     self.keys.clear();
+                    self.pad_fire = false;
                     self.set_looking(false);
                 }
             }

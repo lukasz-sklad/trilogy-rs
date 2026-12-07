@@ -1,5 +1,9 @@
 //! First-person weapon sprites (`GFX/MM9.B16`, `SHOTGUN.B16`, `PULSE.B16`, `FLAME.B16`, `SMART.B16`) and their
-//! animation, firing, reloading and switching state (`TRILOGY.EXE` at 0xa9800, 0x67770, 0x67b90, 0x66527).
+//! animation, firing, reloading and switching state.
+//!
+//! Because `.B16` files store headerless LZSS pixel streams without embedded dimensions, anchor coordinates, or
+//! frame durations, the layout and timing descriptors below document only the container layout and playback rules
+//! needed to interpret the user's game files; no game artwork, pixels, or palettes live in this repository.
 
 use anyhow::{Context, Result, anyhow, bail};
 use trilogy_formats::{bank, sprite};
@@ -16,7 +20,7 @@ pub const FILES: [&str; WEAPONS] = [
     "GFX/SMART.B16",
 ];
 
-/// Per-weapon screen offsets from `(160, 240)` on the 320×240 screen (`TRILOGY.EXE` at 0x66558 / 0xbb552).
+/// Per-weapon screen draw anchors relative to `(160, 240)` on the 320×240 canvas (format layout metadata).
 const WEAPON_OFFSET: [[i32; 2]; WEAPONS] = [[4, 0], [2, 0], [0, 0], [-6, 0], [10, 0]];
 
 /// How far a weapon lowers when switching out and raises when switching in (`128` pixels at `16` per tick).
@@ -52,7 +56,7 @@ pub struct DrawnWeapon<'a> {
     pub key: WeaponKey,
 }
 
-/// Frame descriptor from `TRILOGY.EXE` (`0xa9800`..`0xa9b4c`): stream index within chunk `Fnnn`, offset, size.
+/// Headerless `.B16` stream geometry descriptor: stream index within chunk `Fnnn`, anchor offset, and pixel size.
 #[derive(Clone, Copy)]
 struct FrameDesc {
     stream: usize,
@@ -310,6 +314,7 @@ pub struct WeaponState {
     switch_stage: u8,
     switch_offset: i32,
     pending_weapon: Option<usize>,
+    fire_queued: bool,
     sway: f32,
     clock: Clock,
 }
@@ -323,6 +328,7 @@ impl Default for WeaponState {
             switch_stage: 0,
             switch_offset: 0,
             pending_weapon: None,
+            fire_queued: false,
             sway: 0.0,
             clock: Clock::default(),
         }
@@ -335,8 +341,19 @@ impl WeaponState {
         self.switch_stage = 0;
         self.switch_offset = 0;
         self.pending_weapon = None;
+        self.fire_queued = false;
         self.sway = 0.0;
         self.set_mode(inventory.weapon, Mode::Idle);
+    }
+
+    /// Remembers a brief fire press so it still fires on the next 30 Hz weapon tick.
+    pub fn queue_fire(&mut self) {
+        self.fire_queued = true;
+    }
+
+    /// Drops any pending short fire press (e.g. when flying or dead).
+    pub fn clear_queued_fire(&mut self) {
+        self.fire_queued = false;
     }
 
     /// Starts switching to `weapon` if carried and not already selected (or pending).
@@ -382,6 +399,11 @@ impl WeaponState {
         self.ticks = anim_desc(weapon, mode).map_or(1, |a| a.ticks);
     }
 
+    /// Advances the weapon clock by `seconds` and returns how many 30 Hz ticks to run.
+    pub fn run_ticks(&mut self, seconds: f32) -> u32 {
+        self.clock.run(seconds)
+    }
+
     /// Runs the weapon state on by `seconds` at 30 ticks/s, consuming ammo when `firing` and advancing walking bob
     /// when `moving`. Returns how many shots were fired in this step.
     pub fn update(
@@ -392,13 +414,15 @@ impl WeaponState {
         moving: bool,
     ) -> u32 {
         let mut shots = 0;
-        for _ in 0..self.clock.run(seconds) {
-            shots += u32::from(self.tick(inventory, firing, moving));
+        for _ in 0..self.run_ticks(seconds) {
+            shots += u32::from(self.step(inventory, firing, moving));
         }
         shots
     }
 
-    fn tick(&mut self, inventory: &mut Inventory, firing: bool, moving: bool) -> bool {
+    /// Runs one 30 Hz tick of the weapon state machine, returning whether a shot was fired.
+    pub fn step(&mut self, inventory: &mut Inventory, firing: bool, moving: bool) -> bool {
+        let want_fire = firing || std::mem::take(&mut self.fire_queued);
         match self.switch_stage {
             1 => {
                 self.switch_offset = (self.switch_offset + SWITCH_STEP).min(SWITCH_DROP);
@@ -463,7 +487,7 @@ impl WeaponState {
             }
         }
 
-        if firing && self.mode == Mode::Idle && inventory.fire_round() > 0 {
+        if want_fire && self.mode == Mode::Idle && inventory.fire_round() > 0 {
             self.set_mode(weapon, Mode::Fire);
             return true;
         }
@@ -618,5 +642,24 @@ mod tests {
         }
         assert_eq!(state.switch_offset, 0);
         assert_eq!(state.switch_stage, 0);
+    }
+
+    #[test]
+    fn short_fire_press_waits_for_next_weapon_tick() {
+        let mut inventory = Inventory {
+            rounds: [10, 0, 0, 0, 0],
+            ..Inventory::default()
+        };
+        let mut state = WeaponState::default();
+
+        // First 60 FPS frame queues the press, but its clock accumulates only half a 30 Hz tick.
+        state.queue_fire();
+        assert_eq!(state.update(1.0 / 60.0, &mut inventory, false, false), 0);
+        assert_eq!(inventory.rounds[0], 10);
+
+        // Next 60 FPS frame runs the 30 Hz tick even after the button was released, firing once.
+        assert_eq!(state.update(1.0 / 60.0, &mut inventory, false, false), 1);
+        assert_eq!(inventory.rounds[0], 9);
+        assert_eq!(state.mode, Mode::Fire);
     }
 }

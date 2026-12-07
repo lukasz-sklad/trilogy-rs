@@ -382,7 +382,7 @@ mod desktop {
                 let countdown = mission
                     .and_then(campaign::time)
                     .map(|seconds| hud::Countdown::seconds(seconds - steps_on_level as f32 / 60.0));
-                let weapons = app::read_weapons(game);
+                let weapons = app::read_weapon(game, scene.inventory.weapon);
                 let state = WeaponState::default();
                 hud.draw(
                     Some(hud::Status::of(&scene.inventory)),
