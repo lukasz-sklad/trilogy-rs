@@ -2,10 +2,10 @@
 //! another. The same on the desktop and in the browser; only how the window and the graphics device are made, and
 //! where messages go, differ.
 //!
-//! Mouse: click to look around (Esc lets go). W A S D or the arrows: move; Shift faster; Space: use the switch or
-//! the door ahead (the level's logic says what it does, [`crate::logic`]). L: switch on a shoulder lamp or
-//! night-vision goggles. F: fly through walls and back (Space / E up, C / Q down when flying). N / Page Down: next
-//! level, P / Page Up:
+//! Mouse: click to look around, left button fires once looking (Esc lets go). W A S D or the arrows: move;
+//! Shift faster; Ctrl: fire; Space: use the switch or the door ahead (the level's logic says what it does,
+//! [`crate::logic`]). L: switch on a shoulder lamp or night-vision goggles. F: fly through walls and back (Space /
+//! E up, C / Q down when flying). N / Page Down: next level, P / Page Up:
 //! the one before; R: back to the start. F11 or Alt+Enter: full screen. O: the menu, where another copy of the game
 //! is chosen (on the desktop, see [`crate::choose`]; it also opens when no copy was found). A gamepad works too (see
 //! [`crate::pad`]).
@@ -41,6 +41,7 @@ use crate::render::Renderer;
 use crate::saves::{self, Chosen};
 use crate::scene::{self, Scene};
 use crate::walk;
+use crate::weapons::{self, WeaponArt, WeaponState};
 
 /// A line for whoever runs the viewer: on the terminal, or in the browser's console.
 pub fn note(line: &str) {
@@ -528,6 +529,37 @@ fn language_letter() -> char {
     'E'
 }
 
+fn read_weapon_into(game: &mut GameData, art: &mut WeaponArt, weapon: usize) {
+    if let Some(path) = weapons::FILES.get(weapon) {
+        match game
+            .read(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|data| WeaponArt::decode_weapon(weapon, &data))
+        {
+            Ok(sprites) => art.weapons[weapon] = Some(sprites),
+            Err(error) => note(&format!("{path}: weapon sprites not loaded: {error:#}")),
+        }
+    }
+}
+
+/// Decodes only the single first-person weapon sprite bank `weapon`, skipping any missing or unreadable bundle
+/// with a note.
+pub fn read_weapon(game: &mut GameData, weapon: usize) -> WeaponArt {
+    let mut art = WeaponArt::default();
+    read_weapon_into(game, &mut art, weapon);
+    art
+}
+
+/// Decodes the five first-person weapon sprite banks (`GFX/MM9.B16` etc.), skipping any missing or unreadable
+/// bundle with a note.
+pub fn read_weapons(game: &mut GameData) -> WeaponArt {
+    let mut art = WeaponArt::default();
+    for weapon in 0..weapons::FILES.len() {
+        read_weapon_into(game, &mut art, weapon);
+    }
+    art
+}
+
 /// Walking speed, world units a second (a cell is 512); Shift doubles it.
 pub const WALK_SPEED: f32 = 1536.0;
 /// Flying speed; Shift makes it three times as fast.
@@ -594,6 +626,11 @@ impl Camera {
             self.position.y - scene::EYE_HEIGHT,
             [ahead.x, ahead.z],
         )
+    }
+
+    /// Fires a shot along the camera's forward direction. Returns what the player is told.
+    pub fn shoot(&self, scene: &mut Scene) -> Vec<Said> {
+        scene.shoot(self.position.to_array(), self.forward().to_array())
     }
 
     /// Moves the doors and lifts on, the doors the camera stands in kept open; `moved` hears of the vertices of
@@ -760,6 +797,9 @@ struct Viewer {
     told: Vec<Said>,
     /// What is shown over the level.
     hud: Hud,
+    /// Decoded weapon sprite art and the current weapon's animation state.
+    weapons_art: WeaponArt,
+    weapon_state: WeaponState,
     /// The game's missions in order.
     campaign: Campaign,
     /// What the player had as the level began: they have it again when its mission starts again.
@@ -793,6 +833,7 @@ impl Viewer {
     fn new(mut game: GameData, levels: Vec<String>, current: usize) -> Result<Self> {
         let scene = load_scene(&mut game, &levels[current])?;
         let hud = read_hud(&mut game, &levels[current]);
+        let weapons_art = read_weapons(&mut game);
         let campaign = read_campaign(&mut game);
         let camera = Camera::at_start(&scene);
         let mut viewer = Self {
@@ -807,6 +848,8 @@ impl Viewer {
             cell: None,
             told: Vec::new(),
             hud,
+            weapons_art,
+            weapon_state: WeaponState::default(),
             campaign,
             entry: Inventory::default(),
             time_left: None,
@@ -835,6 +878,7 @@ impl Viewer {
     /// time starts.
     fn begin(&mut self) {
         self.entry = self.scene.inventory.clone();
+        self.weapon_state.sync(&self.scene.inventory);
         self.told.clear();
         self.finished = false;
         self.died = false;
@@ -1234,7 +1278,14 @@ impl Viewer {
     /// Runs the level on by the `elapsed` seconds since the last frame, with the keys held and what the gamepads
     /// ask for. Moving (the camera, doors and lifts) takes no more than a tenth of a second at once, so that a slow
     /// frame does not carry through walls; lights and animated textures take the time as it is.
-    fn update(&mut self, elapsed: f32, keys: &HashSet<KeyCode>, pad: &PadInput, gpu: Option<&Gpu>) {
+    fn update(
+        &mut self,
+        elapsed: f32,
+        keys: &HashSet<KeyCode>,
+        pad: &PadInput,
+        mouse_fire: bool,
+        gpu: Option<&Gpu>,
+    ) {
         // A level opened in this frame (by the pad, before this update) starts its time from now.
         let elapsed = if std::mem::take(&mut self.begun) {
             0.0
@@ -1296,6 +1347,26 @@ impl Viewer {
         if !was_dead && self.scene.inventory.dead {
             self.died = true;
         }
+        let can_fire = self.walking && !self.scene.inventory.dead;
+        if !can_fire {
+            self.weapon_state.clear_queued_fire();
+        }
+        let firing =
+            (mouse_fire || held(&[KeyCode::ControlLeft, KeyCode::ControlRight]) || pad.fire)
+                && can_fire;
+        let moving = self.walking && motion.length_squared() > 0.0;
+        for _ in 0..self.weapon_state.run_ticks(elapsed) {
+            if self.finished || self.scene.inventory.dead {
+                break;
+            }
+            if self
+                .weapon_state
+                .step(&mut self.scene.inventory, firing, moving)
+            {
+                let said = self.camera.shoot(&mut self.scene);
+                self.tell(&said);
+            }
+        }
         let changes = self.scene.update(elapsed);
         self.hud.update(elapsed);
         if let Some(left) = &mut self.time_left {
@@ -1321,7 +1392,9 @@ impl Viewer {
             }
         }
         if self.walking && !self.scene.inventory.dead {
-            self.walk_into();
+            if !self.finished {
+                self.walk_into();
+            }
             self.pick_up();
         }
         self.camera
@@ -1412,6 +1485,8 @@ pub struct App {
     /// Whether the window has the focus: one in the background hears neither keys nor gamepads.
     focused: bool,
     looking: bool,
+    mouse_fire: bool,
+    pad_fire: bool,
     last_frame: Instant,
     error: Option<anyhow::Error>,
 }
@@ -1518,6 +1593,8 @@ impl App {
             pads: Pads::new(),
             focused: true,
             looking: false,
+            mouse_fire: false,
+            pad_fire: false,
             last_frame: Instant::now(),
             error: None,
         }
@@ -1581,7 +1658,7 @@ impl App {
         }
         match action {
             Action::Use if viewer.walking => viewer.use_ahead(),
-            Action::NextWeapon => viewer.scene.inventory.next_weapon(),
+            Action::NextWeapon => viewer.weapon_state.next(&viewer.scene.inventory),
             Action::Light => {
                 if let Some(lit) = viewer.scene.use_light() {
                     note(match lit {
@@ -1940,6 +2017,7 @@ impl App {
             || gpu.window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
         if !looking {
             let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
+            self.mouse_fire = false;
         }
         self.looking = looking && grabbed;
         // Hidden only when grabbed: else the mouse would be lost and still not look around.
@@ -2048,6 +2126,10 @@ impl App {
                 Some(Action::Menu | Action::Fullscreen)
             )
         });
+        if !viewer.covered() && pad.fire && !self.pad_fire {
+            viewer.weapon_state.queue_fire();
+        }
+        self.pad_fire = pad.fire;
         if viewer.saves.is_some() {
             // The level waits.
         } else if viewer.assessment.is_some() {
@@ -2061,7 +2143,13 @@ impl App {
                 self.last_frame = Instant::now();
             }
         } else {
-            viewer.update(elapsed, &self.keys, &pad, self.gpu.as_ref());
+            viewer.update(
+                elapsed,
+                &self.keys,
+                &pad,
+                self.mouse_fire,
+                self.gpu.as_ref(),
+            );
             if viewer.died {
                 viewer.died(self.gpu.as_mut());
                 self.last_frame = Instant::now();
@@ -2123,8 +2211,17 @@ impl App {
                 briefing.draw(size)
             } else {
                 let countdown = viewer.time_left.map(hud::Countdown::new);
+                let weapon = viewer
+                    .walking
+                    .then(|| {
+                        viewer
+                            .weapon_state
+                            .drawn(&viewer.weapons_art, viewer.scene.inventory.weapon)
+                    })
+                    .flatten();
                 viewer.hud.draw(
                     Some(hud::Status::of(&viewer.scene.inventory)),
+                    weapon,
                     countdown,
                     size,
                 )
@@ -2200,8 +2297,17 @@ impl App {
                     KeyCode::Digit4 => 3,
                     _ => 4,
                 };
-                if let Some(viewer) = &mut self.viewer {
-                    viewer.scene.inventory.select(weapon);
+                if let Some(viewer) = &mut self.viewer
+                    && !viewer.covered()
+                {
+                    viewer.weapon_state.select(&viewer.scene.inventory, weapon);
+                }
+            }
+            KeyCode::ControlLeft | KeyCode::ControlRight => {
+                if let Some(viewer) = &mut self.viewer
+                    && !viewer.covered()
+                {
+                    viewer.weapon_state.queue_fire();
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -2295,14 +2401,30 @@ impl ApplicationHandler for App {
                 }
             },
             WindowEvent::MouseInput {
-                state: ElementState::Pressed,
+                state,
                 button: MouseButton::Left,
                 ..
-            } => self.set_looking(true),
+            } => match state {
+                ElementState::Pressed => {
+                    if !self.looking {
+                        self.set_looking(true);
+                    } else if let Some(viewer) = &mut self.viewer
+                        && !viewer.covered()
+                    {
+                        self.mouse_fire = true;
+                        viewer.weapon_state.queue_fire();
+                    }
+                }
+                ElementState::Released => self.mouse_fire = false,
+            },
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 if !focused {
                     self.keys.clear();
+                    self.pad_fire = false;
+                    if let Some(viewer) = &mut self.viewer {
+                        viewer.weapon_state.clear_queued_fire();
+                    }
                     self.set_looking(false);
                 }
             }

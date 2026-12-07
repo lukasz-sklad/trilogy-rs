@@ -2,8 +2,8 @@
 //! what the keys do. Any number of pads may be connected; they all count.
 //!
 //! A: open a door, send a lift (flying: up); B: down when flying; Y: fly or walk; LB / RB: the level before or the
-//! next; right stick pressed: shoulder lamp or night-vision goggles; left trigger or the left stick pressed: faster;
-//! Back / Select: the screen where games are saved and loaded;
+//! next; right trigger: fire weapon; right stick pressed: shoulder lamp or night-vision goggles; left trigger or the
+//! left stick pressed: faster; Back / Select: the screen where games are saved and loaded;
 //! Start (☰): the menu, where another copy of the game is chosen (in the browser: full screen). The D-pad works as
 //! the arrow keys: up and down move, left and right turn (as a Steam controller's D-pad does where it types arrows,
 //! without Steam). In the menu the D-pad or the left stick chooses, A opens, B goes up a folder and ☰ goes back to
@@ -51,6 +51,8 @@ pub struct PadInput {
     pub looking: [f32; 2],
     /// Moving faster.
     pub fast: bool,
+    /// Firing the weapon in hand.
+    pub fire: bool,
     /// Flying up and down.
     pub up: bool,
     pub down: bool,
@@ -121,6 +123,7 @@ impl Pads {
                 looking[i] += right[i];
             }
             input.fast |= pad.is_pressed(Button::LeftTrigger2) || pad.is_pressed(Button::LeftThumb);
+            input.fire |= pad.is_pressed(Button::RightTrigger2);
             input.up |= pad.is_pressed(Button::South);
             input.down |= pad.is_pressed(Button::East);
             input.forward |= pad.is_pressed(Button::DPadUp);

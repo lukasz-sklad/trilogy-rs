@@ -12,6 +12,7 @@ pub mod palette;
 pub mod psxt;
 pub mod save;
 pub mod sound;
+pub mod sprite;
 pub mod tables;
 pub mod text;
 

@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use trilogy_formats::level::{self, Face, Grid, Map, Model};
+use trilogy_formats::level::{self, CELL_SIZE, Face, Grid, Map, Model};
 
 use crate::animation::Animations;
 use crate::campaign;
@@ -154,6 +154,145 @@ impl Scene {
         }
         let (logic, mut world) = self.world();
         logic.walk_into(action, &mut world)
+    }
+
+    /// Fires a shot from `origin` along `direction`: flashes the level lights, traverses every grid cell on the
+    /// ray via 2D DDA triggering any `BY_SHOT` cell actions, and stops at the first solid wall, diagonal wall,
+    /// floor or ceiling.
+    pub fn shoot(&mut self, origin: [f32; 3], direction: [f32; 3]) -> Vec<Said> {
+        self.lights.flash();
+        let dir = Vec3::from(direction).normalize_or_zero();
+        if dir.length_squared() == 0.0 {
+            return Vec::new();
+        }
+        const RANGE: f32 = 12_288.0;
+        let cell_size = CELL_SIZE as f32;
+        let half_w = f32::from(self.grid.width) * (cell_size * 0.5);
+        let half_d = f32::from(self.grid.depth) * (cell_size * 0.5);
+        let ox = origin[0] + half_w;
+        let oz = origin[2] + half_d;
+
+        let mut col = (ox / cell_size).floor() as i32;
+        let mut row = (oz / cell_size).floor() as i32;
+
+        let (step_x, t_delta_x, mut t_max_x) = if dir.x > 0.0 {
+            (
+                1i32,
+                cell_size / dir.x,
+                ((col as f32 + 1.0) * cell_size - ox) / dir.x,
+            )
+        } else if dir.x < 0.0 {
+            (
+                -1i32,
+                -cell_size / dir.x,
+                (col as f32 * cell_size - ox) / dir.x,
+            )
+        } else {
+            (0, f32::INFINITY, f32::INFINITY)
+        };
+        let (step_z, t_delta_z, mut t_max_z) = if dir.z > 0.0 {
+            (
+                1i32,
+                cell_size / dir.z,
+                ((row as f32 + 1.0) * cell_size - oz) / dir.z,
+            )
+        } else if dir.z < 0.0 {
+            (
+                -1i32,
+                -cell_size / dir.z,
+                (row as f32 * cell_size - oz) / dir.z,
+            )
+        } else {
+            (0, f32::INFINITY, f32::INFINITY)
+        };
+
+        let mut said = Vec::new();
+        let mut t_enter = 0.0f32;
+        while t_enter <= RANGE {
+            let (Ok(ux), Ok(uz)) = (u16::try_from(col), u16::try_from(row)) else {
+                break;
+            };
+            let Some(&cell) = self.grid.cell(ux, uz) else {
+                break;
+            };
+            let t_exit = t_max_x.min(t_max_z).min(RANGE);
+            let action = cell.action();
+            if action != 0 {
+                let (logic, mut world) = self.world();
+                said.extend(logic.shot_into(action, &mut world));
+                if said.contains(&Said::Exit) {
+                    break;
+                }
+            }
+            if cell.face().is_none() || cell.solid() {
+                break;
+            }
+            let cell_x0 = f32::from(ux) * cell_size - half_w;
+            let cell_z0 = f32::from(uz) * cell_size - half_d;
+            let local = |t: f32| {
+                (
+                    ((origin[0] + dir.x * t) - cell_x0)
+                        .round()
+                        .clamp(0.0, 511.0) as i32,
+                    ((origin[2] + dir.z * t) - cell_z0)
+                        .round()
+                        .clamp(0.0, 511.0) as i32,
+                )
+            };
+            let (lx0, lz0) = local(t_enter);
+            let (lx1, lz1) = local(t_exit);
+            if crate::walk::in_diagonal_wall(cell.kind(), lx0, lz0)
+                || crate::walk::in_diagonal_wall(cell.kind(), lx1, lz1)
+            {
+                break;
+            }
+            let ceil = cell.ceiling() as f32;
+            let y0 = origin[1] + dir.y * t_enter;
+            let y1 = origin[1] + dir.y * t_exit;
+            if y0 >= ceil || y1 >= ceil {
+                break;
+            }
+            let x_min = cell_x0.round() as i32;
+            let z_min = cell_z0.round() as i32;
+            let half_seam = match cell.kind() {
+                45 | 48 if dir.z.abs() > 1e-6 => Some((cell_z0 + 256.5 - origin[2]) / dir.z),
+                46 | 47 if dir.x.abs() > 1e-6 => Some((cell_x0 + 256.5 - origin[0]) / dir.x),
+                _ => None,
+            }
+            .filter(|&t| t > t_enter && t < t_exit);
+            let mut hit_floor =
+                half_seam.is_some_and(|t| (origin[1] + dir.y * t) <= (cell.floor() + 128) as f32);
+            if !hit_floor {
+                for t in [t_enter, (t_enter + t_exit) * 0.5, t_exit] {
+                    let px = ((origin[0] + dir.x * t).round() as i32).clamp(x_min, x_min + 511);
+                    let pz = ((origin[2] + dir.z * t).round() as i32).clamp(z_min, z_min + 511);
+                    let Some(floor) = self.grid.floor_at(px, pz) else {
+                        hit_floor = true;
+                        break;
+                    };
+                    if (origin[1] + dir.y * t) <= floor as f32 {
+                        hit_floor = true;
+                        break;
+                    }
+                }
+            }
+            if hit_floor {
+                break;
+            }
+            if t_exit >= RANGE {
+                break;
+            }
+            if t_max_x <= t_max_z {
+                t_enter = t_max_x;
+                t_max_x += t_delta_x;
+                col += step_x;
+            } else {
+                t_enter = t_max_z;
+                t_max_z += t_delta_z;
+                row += step_z;
+            }
+        }
+        said
     }
 
     /// What the mission assessment shows when the level's exit is reached, in percent (`TRILOGY.EXE` at 0x3c430):
@@ -1351,5 +1490,168 @@ mod tests {
         }
         assert!(!scene.update(1.0 / 30.0).lights);
         assert_eq!(scene.lights.colours()[8], [0.5, 0.5, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn shooting_flashes_lights_triggers_by_shot_actions_and_stops_at_walls() {
+        // 4×1 strip: cell 0 open, cell 1 solid wall, cell 2 has BY_SHOT action 1 -> pickup 0, cell 3 open.
+        let mut data = build::map(&[[0, 0, 0]], &[], 4, 1);
+        build::all(
+            &mut data,
+            &build::Tables {
+                pickups: &[[3, 0, kind::BATTERY, 1, 1, 0, 1, 0]],
+                actions: &[[0; 4], [level::BY_SHOT, 0, 1, 0]],
+                commands: &[[level::Command::PICKUP, 255, 1, 0]],
+                lights: &[[0; 28], [0; 28], {
+                    let mut l = [0u8; 28];
+                    l[4..7].fill(64);
+                    l[25] = 1;
+                    l
+                }],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        // Give every cell a floor face so shots travel through open space, then put wall at cell 1, action 1 at cell 2.
+        for x in 0..4 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        map.grid.cell_mut(1, 0).unwrap().0[10] = 20;
+        map.grid.cell_mut(2, 0).unwrap().0[15] = 1;
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        // Shot from cell 0 (-768, 512, 0) along +x hits the wall at cell 1 and does not reach cell 2.
+        assert!(
+            scene
+                .shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0])
+                .is_empty()
+        );
+        assert!(scene.update(1.0 / 30.0).lights);
+        assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
+
+        // Remove the wall: shot reaches cell 2 and triggers pickup 0.
+        scene.grid.cell_mut(1, 0).unwrap().0[10] = 0;
+        scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0]);
+        assert!(scene.pickups.items[0].as_ref().unwrap().lying());
+    }
+
+    #[test]
+    fn dda_raycast_catches_wall_corners_and_diagonal_walls() {
+        // 3×3 grid: cell (1, 1) solid, (0, 1) and (1, 0) open, (1, 0) carries BY_SHOT action 1 -> pickup 0.
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 3);
+        build::all(
+            &mut data,
+            &build::Tables {
+                pickups: &[[2, 0, kind::BATTERY, 1, 1, 0, 1, 0]],
+                actions: &[[0; 4], [level::BY_SHOT, 0, 1, 0]],
+                commands: &[[level::Command::PICKUP, 255, 1, 0]],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for z in 0..3 {
+            for x in 0..3 {
+                map.grid.cell_mut(x, z).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+            }
+        }
+        map.grid.cell_mut(1, 1).unwrap().0[10] = 20;
+        map.grid.cell_mut(1, 0).unwrap().0[15] = 1;
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        // Corner-grazing shot from [-448, 640, -54] along [1, 0, -1] clips (1, 1) and must not reach (1, 0).
+        scene.shoot([-448.0, 640.0, -54.0], [1.0, 0.0, -1.0]);
+        assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
+
+        // Replace (1, 1) with diagonal wall kind 28 (solid where lx + lz >= 511):
+        // shooting from cell (1, 2) through the solid half stops in (1, 1) and never reaches (1, 0).
+        scene.grid.cell_mut(1, 1).unwrap().0[10] = 28;
+        scene.shoot([100.0, 640.0, 300.0], [0.0, 0.0, -1.0]);
+        assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
+
+        // From [-250, 640, -250] inside cell (1, 1) (lx=6, lz=6, open half) along [0, 0, -1] reaches (1, 0).
+        scene.shoot([-250.0, 640.0, -250.0], [0.0, 0.0, -1.0]);
+        assert!(scene.pickups.items[0].as_ref().unwrap().lying());
+    }
+
+    #[test]
+    fn half_step_riser_stops_angled_shot_before_next_cell() {
+        // 3×1 strip: cell 0 open, cell 1 half step kind 47 (floor 704 -> step 832 at lx > 256), cell 2 BY_SHOT.
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
+        build::all(
+            &mut data,
+            &build::Tables {
+                pickups: &[[2, 0, kind::BATTERY, 1, 1, 0, 1, 0]],
+                actions: &[[0; 4], [level::BY_SHOT, 0, 1, 0]],
+                commands: &[[level::Command::PICKUP, 255, 1, 0]],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..3 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        let step_cell = map.grid.cell_mut(1, 0).unwrap();
+        step_cell.0[10] = 47;
+        step_cell.0[11] = 22; // 22 * 32 = 704
+        map.grid.cell_mut(2, 0).unwrap().0[15] = 1;
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        // Shot clears both entry (716.8 > 704) and exit (870.1 > 832), yet intersects the riser at lx=256 (793.75 <= 832).
+        scene.shoot([-512.0, 640.0, 0.0], [1.0, 0.3, 0.0]);
+        assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
+
+        // Ramp kind 51 (rises +lx/4 up to +127): clears entry (704.10 > 704) and exit (831.10 > 831) yet hits midpoint step (767.60 <= 768).
+        scene.grid.cell_mut(1, 0).unwrap().0[10] = 51;
+        scene.shoot([-512.0, 640.6, 0.0], [1.0, 127.0 / 512.0, 0.0]);
+        assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
+    }
+
+    #[test]
+    fn shot_stops_at_exit_and_released_shot_only_tag_counts_once() {
+        // 3×1 strip: cell 0 BY_SHOT pickup 0 (shot_only tag), cell 1 BY_SHOT exit, cell 2 BY_SHOT pickup 2.
+        // Pickup 1 is an uncollected normal tag in cell 2 so 1 of 2 tags reads 50%, never double-counted to 100%.
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
+        build::all(
+            &mut data,
+            &build::Tables {
+                pickups: &[
+                    [0, 0, kind::TAG, 1, 1, 0, 1, 0],
+                    [2, 0, kind::TAG, 1, 0, 0, 0, 0],
+                    [2, 0, kind::BATTERY, 1, 1, 0, 1, 0],
+                ],
+                actions: &[
+                    [0; 4],
+                    [level::BY_SHOT, 0, 1, 0],
+                    [level::BY_SHOT, 1, 1, 0],
+                    [level::BY_SHOT, 2, 1, 0],
+                ],
+                commands: &[
+                    [level::Command::PICKUP, 255, 1, 0],
+                    [level::Command::EXIT, 255, 0, 0],
+                    [level::Command::PICKUP, 255, 1, 2],
+                ],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..3 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        map.grid.cell_mut(0, 0).unwrap().0[15] = 1;
+        map.grid.cell_mut(1, 0).unwrap().0[15] = 2;
+        map.grid.cell_mut(2, 0).unwrap().0[15] = 3;
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        assert_eq!(scene.objectives(&[campaign::TAGS]), 50);
+        let said = scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0]);
+        assert!(said.contains(&Said::Exit));
+        // Cell 2's action behind the EXIT cell must not run.
+        assert!(!scene.pickups.items[2].as_ref().unwrap().lying());
+
+        // Picking up the released tag counts it once (50%, not double-counted to 100%).
+        scene.pick_up([-512.0, 0.0, 0.0]);
+        assert_eq!(scene.inventory.tags, 1);
+        assert_eq!(scene.objectives(&[campaign::TAGS]), 50);
+        assert!(!scene.pickups.items[0].as_ref().unwrap().shot_only);
     }
 }
