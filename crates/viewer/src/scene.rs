@@ -956,9 +956,10 @@ pub fn build_with_enemies(
         &mut scene.vertices,
         &mut scene.indices,
     );
-    let spawn_supply = scene
-        .logic
-        .enemy_spawn_supply(&scene.grid, &scene.panels, &scene.doors);
+    let spawn_supply =
+        scene
+            .logic
+            .enemy_spawn_supply(&scene.grid, &scene.panels, &scene.doors, &scene.pickups);
     scene.enemies.mark_attainable(&spawn_supply);
     for enemy in scene
         .enemies
