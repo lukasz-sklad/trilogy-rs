@@ -173,6 +173,7 @@ impl Logic {
         doors: &[Door],
     ) -> HashMap<usize, u8> {
         let mut reachable = vec![false; self.actions.len()];
+        let mut reusable = vec![false; self.actions.len()];
         for cell in &grid.cells {
             let action = usize::from(cell.action());
             if action > 0 && action < reachable.len() {
@@ -184,6 +185,9 @@ impl Logic {
                 && action < reachable.len()
             {
                 reachable[action] = true;
+                if panel.takes_a_battery() {
+                    reusable[action] = true;
+                }
             }
         }
         for door in doors {
@@ -205,13 +209,34 @@ impl Logic {
             }
             let mut seen = [false; 256];
             let mut at = action.first;
-            while at != 255 && !seen[usize::from(at)] {
+            let mut chain = Vec::new();
+            let clean_end = loop {
+                if at == 255 {
+                    break true;
+                }
+                if seen[usize::from(at)] {
+                    break false;
+                }
                 seen[usize::from(at)] = true;
                 let Some(&command) = self.commands.get(usize::from(at)) else {
-                    break;
+                    break false;
                 };
+                chain.push(command);
+                at = command.next;
+            };
+            for (pos, &command) in chain.iter().enumerate() {
                 if command.op == Command::ENEMY && command.delta > 0 {
-                    let add = if action.runs == 255 {
+                    let later_can_refuse = !clean_end
+                        || chain[pos + 1..].iter().any(|c| {
+                            !matches!(
+                                c.op,
+                                Command::NOTHING
+                                    | Command::LIGHT
+                                    | Command::ANIMATION
+                                    | Command::EXIT
+                            )
+                        });
+                    let add = if action.runs == 255 || reusable[idx] || later_can_refuse {
                         u8::MAX
                     } else {
                         action.runs.saturating_mul(command.delta)
@@ -221,7 +246,6 @@ impl Logic {
                         .and_modify(|v| *v = v.saturating_add(add))
                         .or_insert(add);
                 }
-                at = command.next;
             }
         }
         supply
@@ -1101,5 +1125,49 @@ mod tests {
             level.enemies.items[0].as_ref().unwrap().state,
             crate::enemies::State::Idle
         );
+    }
+
+    #[test]
+    fn enemy_spawn_supply_treats_repeatable_battery_and_refusable_chains_as_unbounded() {
+        let mut level = Level::new();
+        let next = level.logic.commands.len() as u8;
+        // Cell action (runs = 1): plain ENEMY(target=1, delta=1) -> exact supply 1.
+        level.logic.actions.push(action(1, next, 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, 1, 1, 255));
+        let plain_action = (level.logic.actions.len() - 1) as u8;
+
+        // Cell action (runs = 1): ENEMY(target=2, delta=1) -> OPEN_DOOR (can refuse and preserve runs) -> unbounded.
+        let door_cmd = level.logic.commands.len() as u8;
+        level.logic.actions.push(action(1, door_cmd, 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, 1, 2, door_cmd + 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::OPEN_DOOR, 1, 0, 255));
+        let refusable_action = (level.logic.actions.len() - 1) as u8;
+
+        // Battery switch 5 (action 8, runs = 1): SWITCH(target=5) -> ENEMY(target=3, delta=1) -> unbounded.
+        let bat_cmd = level.logic.commands.len() as u8;
+        level.logic.commands[10].next = bat_cmd;
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, 1, 3, 255));
+
+        level.grid.cell_mut(0, 0).unwrap().0[15] = plain_action;
+        level.grid.cell_mut(1, 0).unwrap().0[15] = refusable_action;
+
+        let supply = level
+            .logic
+            .enemy_spawn_supply(&level.grid, &level.panels, &level.doors);
+        assert_eq!(supply.get(&1), Some(&1));
+        assert_eq!(supply.get(&2), Some(&u8::MAX));
+        assert_eq!(supply.get(&3), Some(&u8::MAX));
     }
 }

@@ -2,8 +2,9 @@
 //! delayed spawning (`Command::ENEMY`), line-of-sight AI, movement, attacks, pain/death and kill counting.
 //!
 //! Because `.B16` sprite banks on disc store headerless LZSS pixel streams without embedded frame dimensions or
-//! playback durations, the layout tables below describe only the binary container geometry and timing rules
-//! needed to decode the player's own game copy; no game artwork, pixels, or palettes live in this repository.
+//! playback durations, [`LAYOUTS`] and [`WORLD_SCALES`] document container geometry, tick timings, and Q8 world
+//! scales observed from `TRILOGY.EXE` descriptors and format behavior (much like `campaign.rs` and `weapons.rs`),
+//! not data copied or exported from the disc image; no game artwork, pixels, or palettes live in this repository.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -49,7 +50,7 @@ pub fn file_path(kind: u8) -> Option<&'static str> {
         .and_then(|i| FILES.get(usize::from(i)).copied())
 }
 
-/// World units per sprite texel (`Q8` scale factor / 256) by `kind - 1`.
+/// World units per sprite texel (`Q8` scale factor / 256) by `kind - 1`, from `TRILOGY.EXE` enemy descriptors.
 const WORLD_SCALES: [f32; KINDS] = [
     0xa00 as f32 / 256.0,
     0x600 as f32 / 256.0,
@@ -102,7 +103,7 @@ const fn anim_raw_tail(chunk: usize, ticks: u8, frames: &'static [(u32, u32)]) -
 }
 
 /// Headerless `.B16` chunk indices, frame durations (at 30 Hz), and `(width, height)` frame geometry for all 14
-/// enemy kinds (`walk`, `attack`, `pain`, `death`).
+/// enemy kinds (`walk`, `attack`, `pain`, `death`), from `TRILOGY.EXE` animation descriptors and `.B16` container inspection.
 const LAYOUTS: [KindLayout; KINDS] = [
     // 1: EGGS
     KindLayout {
