@@ -579,6 +579,48 @@ pub struct Enemy {
     pub bytes: [u8; 20],
 }
 
+impl Enemy {
+    /// Grid cell `(x, z)` where this enemy is placed.
+    pub fn cell(&self) -> (u8, u8) {
+        (self.bytes[1], self.bytes[2])
+    }
+
+    /// Initial octant facing (`0..8`, 512 angle units per step).
+    pub fn facing(&self) -> u8 {
+        self.bytes[4]
+    }
+
+    /// Base health factor from the map record.
+    pub fn health_base(&self) -> u8 {
+        self.bytes[5]
+    }
+
+    /// Spawn count already accumulated when the level starts.
+    pub fn counted(&self) -> u8 {
+        self.bytes[7]
+    }
+
+    /// Total spawn counts required to activate this enemy (`counted == needs` spawns immediately).
+    pub fn needs(&self) -> u8 {
+        self.bytes[8]
+    }
+
+    /// Horizontal detection distance in world units.
+    pub fn detect_range(&self) -> u16 {
+        u16::from_le_bytes([self.bytes[12], self.bytes[13]])
+    }
+
+    /// Walking step speed parameter from the map record.
+    pub fn speed(&self) -> u16 {
+        u16::from_le_bytes([self.bytes[14], self.bytes[15]])
+    }
+
+    /// Preferred engagement / attack range in world units.
+    pub fn attack_range(&self) -> u16 {
+        u16::from_le_bytes([self.bytes[18], self.bytes[19]])
+    }
+}
+
 /// Who runs an action ([`Action::by`]): the player, walking into a cell that names it or using a switch.
 pub const BY_PLAYER: u8 = 1;
 /// A shot flying into a cell that names it.

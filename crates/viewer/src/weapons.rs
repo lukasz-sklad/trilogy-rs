@@ -23,6 +23,12 @@ pub const FILES: [&str; WEAPONS] = [
 /// Per-weapon screen draw anchors relative to `(160, 240)` on the 320×240 canvas (format layout metadata).
 const WEAPON_OFFSET: [[i32; 2]; WEAPONS] = [[4, 0], [2, 0], [0, 0], [-6, 0], [10, 0]];
 
+/// Damage dealt by a single shot from `weapon` (`MM9`, `SHOTGUN`, `PULSE`, `FLAME`, `SMART`).
+pub fn damage(weapon: usize) -> i32 {
+    const DAMAGE: [i32; WEAPONS] = [16, 80, 96, 16, 160];
+    DAMAGE.get(weapon).copied().unwrap_or(16)
+}
+
 /// How far a weapon lowers when switching out and raises when switching in (`128` pixels at `16` per tick).
 const SWITCH_DROP: i32 = 128;
 const SWITCH_STEP: i32 = 16;

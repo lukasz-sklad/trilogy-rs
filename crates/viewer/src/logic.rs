@@ -10,6 +10,7 @@ use trilogy_formats::level::{self, Command, Grid};
 
 use crate::animation::Animations;
 use crate::doors::{Door, Unlock};
+use crate::enemies::Enemies;
 use crate::inventory::{Inventory, kind};
 use crate::lifts::Lift;
 use crate::lighting::Lights;
@@ -94,6 +95,7 @@ pub struct World<'a> {
     pub animations: &'a mut Animations,
     pub panels: &'a mut Panels,
     pub pickups: &'a mut Pickups,
+    pub enemies: &'a mut Enemies,
     pub inventory: &'a mut Inventory,
 }
 
@@ -388,9 +390,8 @@ impl Logic {
                     return false;
                 }
             }
-            // Enemies come in a later step: what brings them out does nothing yet.
             Command::ENEMY => {
-                if run.again {
+                if run.again || !world.enemies.count(target, command.delta, world.grid) {
                     return false;
                 }
             }
@@ -608,6 +609,7 @@ mod tests {
         animations: Animations,
         panels: Panels,
         pickups: Pickups,
+        enemies: Enemies,
         inventory: Inventory,
         logic: Logic,
     }
@@ -634,7 +636,7 @@ mod tests {
             let lifts = vec![Lift::new(0, &lift, &grid, 0..0, Vec::new()).unwrap()];
             let mut light = Light([0; 28]);
             light.0[27] = 2;
-            let mut vertices = Vec::new();
+            let vertices = Vec::new();
             let looks = || std::array::from_fn::<_, LOOKS, _>(|_| 0..0);
             let switches = vec![
                 Panel::new(
@@ -699,6 +701,24 @@ mod tests {
                 0..0,
                 Vec::new(),
             );
+            let mut enemy_bytes = [0u8; 20];
+            enemy_bytes[0] = 2;
+            enemy_bytes[1] = 1;
+            enemy_bytes[2] = 1;
+            enemy_bytes[5] = 1;
+            enemy_bytes[8] = 1;
+            let enemy_rec = level::Enemy {
+                kind: 2,
+                bytes: enemy_bytes,
+            };
+            let mut vertices = vertices;
+            let enemies = Enemies::new(
+                &[enemy_rec],
+                &grid,
+                Default::default(),
+                &mut vertices,
+                &mut Vec::new(),
+            );
             let pickups = Pickups::new(vec![Some(battery)], 0..0, &grid, &mut []);
             Self {
                 panels: Panels::new(switches, &mut vertices),
@@ -708,6 +728,7 @@ mod tests {
                 lights: Lights::new(&[light]),
                 animations: Animations::default(),
                 pickups,
+                enemies,
                 inventory: Inventory {
                     batteries: 1,
                     ..Inventory::default()
@@ -727,6 +748,7 @@ mod tests {
                     animations: &mut self.animations,
                     panels: &mut self.panels,
                     pickups: &mut self.pickups,
+                    enemies: &mut self.enemies,
                     inventory: &mut self.inventory,
                 },
             )
@@ -986,6 +1008,7 @@ mod tests {
                 animations: &mut level.animations,
                 panels: &mut level.panels,
                 pickups: &mut level.pickups,
+                enemies: &mut level.enemies,
                 inventory: &mut level.inventory,
             };
             level.logic.shot_into(action, &mut world)
@@ -998,5 +1021,21 @@ mod tests {
         assert!(level.doors[1].unlocked());
         // Runs once (runs = 1): second shot does nothing.
         assert_eq!(shot(&mut level, 4), NOTHING);
+
+        // Action referencing ENEMY command spawns the waiting enemy.
+        level.logic.actions.push(action(1, 14, 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, 1, 0, 255));
+        assert_eq!(
+            level.enemies.items[0].as_ref().unwrap().state,
+            crate::enemies::State::Waiting
+        );
+        level.walk_into(11);
+        assert_eq!(
+            level.enemies.items[0].as_ref().unwrap().state,
+            crate::enemies::State::Idle
+        );
     }
 }

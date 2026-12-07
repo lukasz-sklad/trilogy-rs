@@ -256,6 +256,7 @@ mod desktop {
                 let standing_floor = camera.standing_floor(&scene.grid);
                 scene.update_player(tick, standing_floor);
                 scene.update(tick);
+                scene.update_enemies(tick, camera.position.to_array(), camera.right());
                 hud.update(tick);
                 if !scene.inventory.dead {
                     exited = where_they_are(scene, &camera, hud, &mut told);
@@ -313,6 +314,7 @@ mod desktop {
                 }
             }
         }
+        scene.place_enemies(camera.right());
         scene.sort_see_through(camera.position.to_array());
         let mut renderer = Renderer::new(&offscreen.device, FORMAT);
         renderer.load(&offscreen.device, &offscreen.queue, scene)?;
