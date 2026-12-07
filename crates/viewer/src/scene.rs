@@ -11,8 +11,9 @@ use trilogy_formats::level::{self, Face, Grid, Map, Model};
 
 use crate::animation::Animations;
 use crate::campaign;
+use crate::clock::Clock;
 use crate::doors::Door;
-use crate::inventory::{Inventory, kind};
+use crate::inventory::{Inventory, Lit, kind};
 use crate::lifts::Lift;
 use crate::lighting::Lights;
 pub use crate::logic::Said;
@@ -57,6 +58,8 @@ pub struct Scene {
     /// The things to pick up, their models among `vertices`, and what the player carries.
     pub pickups: Pickups,
     pub inventory: Inventory,
+    /// Clock running the player's timers and floor damage at 30 ticks a second.
+    player_clock: Clock,
     /// How many there are of each kind of thing only shooting does for a mission ([`campaign::objectives`]): the
     /// enemies and the vents (kinds 1 to 19, the enemies' table) and the objects to destroy (kinds 20, 21, 23, 25
     /// and 28 to 31, among the map objects).
@@ -251,6 +254,28 @@ impl Scene {
                 inventory,
             },
         )
+    }
+
+    /// Switches on a shoulder lamp, or night-vision goggles when carrying no lamp, updating the lights.
+    pub fn use_light(&mut self) -> Option<Lit> {
+        let lit = self.inventory.use_light()?;
+        match lit {
+            Lit::Lamp => self.lights.start_lamp(),
+            Lit::Goggles => self.lights.start_goggles(),
+        }
+        Some(lit)
+    }
+
+    /// Runs the player's timers and standing-floor damage on by `seconds` (30 ticks a second).
+    pub fn update_player(&mut self, seconds: f32, standing_floor: Option<u8>) {
+        for _ in 0..self.player_clock.run(seconds) {
+            if self.inventory.tick() {
+                self.lights.fade_light();
+            }
+            if let Some(kind) = standing_floor {
+                self.inventory.floor_damage(kind);
+            }
+        }
     }
 
     /// Runs the lights, animated textures, switches and pickups on by `seconds`.
@@ -1291,5 +1316,30 @@ mod tests {
         assert_eq!(yaw, -std::f32::consts::FRAC_PI_2);
         // That yaw looks along +x.
         assert!((-yaw.sin() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn player_update_ticks_lights_and_applies_floor_damage_when_standing() {
+        let mut data = build::map(&[[0, 0, 0]], &[], 1, 1);
+        build::tables(&mut data, &[], &[], &[[0; 28]; 3], &[], &[]);
+        let map = level::parse_map(&data).unwrap();
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        scene.inventory.take(kind::LAMP, 1, 1);
+        assert_eq!(scene.use_light(), Some(Lit::Lamp));
+        assert!(scene.update(1.0 / 30.0).lights);
+
+        // Not standing on a floor (falling or flying): no floor damage.
+        scene.update_player(1.0 / 30.0, None);
+        assert_eq!(scene.inventory.health, 100);
+        // Standing on floor kind 8: hurts by 10.
+        scene.update_player(1.0 / 30.0, Some(8));
+        assert_eq!(scene.inventory.health, 90);
+
+        // Running out the lamp triggers fade-out on lights.
+        scene.inventory.lamp_ticks = 1;
+        scene.update_player(1.0 / 30.0, None);
+        assert_eq!(scene.inventory.lamp_ticks, 0);
+        assert!(scene.update(1.0 / 30.0).lights);
     }
 }

@@ -75,6 +75,20 @@ const FULL_HEALTH: u16 = 100;
 const MOST_HEALTH: u16 = 200;
 /// The fuel in a can, whatever the level says.
 const FUEL_CAN: u16 = 100;
+/// Item durations and post-hit invulnerability, in game ticks (30 a second, `TRILOGY.EXE` at 0x605f2, 0x605ac,
+/// 0x6c8dd, 0x6c91f, 0x65f6d).
+pub const HYPO_TICKS: u16 = 900;
+pub const BOOTS_PER_UNIT: u16 = 30;
+pub const LAMP_TICKS: u16 = 1800;
+pub const GOGGLES_TICKS: u16 = 2700;
+pub const HURT_PAUSE: u16 = 30;
+
+/// Which light item was switched on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lit {
+    Lamp,
+    Goggles,
+}
 
 /// Whether weapon `weapon` takes clips.
 fn takes_clips(weapon: usize) -> bool {
@@ -86,8 +100,7 @@ fn add(count: &mut u16, more: u16, most: u16) {
     *count = count.saturating_add(more).min(most);
 }
 
-/// What the player carries. A new level starts them as a new game does; what a hypo and boots do over time, and
-/// carrying things on to the next level, come later.
+/// What the player carries, along with active item timers and health state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inventory {
     pub health: u16,
@@ -107,6 +120,18 @@ pub struct Inventory {
     pub tags: u16,
     /// Whether the player has the map of the level.
     pub mapper: bool,
+    /// Ticks of hypo protection left (`TRILOGY.EXE` at 0x10a44).
+    pub hypo: u16,
+    /// Ticks of protective boots left (`TRILOGY.EXE` at 0x10a1c).
+    pub boots: u16,
+    /// Ticks the shoulder lamp stays lit (`TRILOGY.EXE` at 0x10a36).
+    pub lamp_ticks: u16,
+    /// Ticks the night-vision goggles stay on (`TRILOGY.EXE` at 0x10a3a).
+    pub goggles_ticks: u16,
+    /// Ticks after a hit before the next can hurt (`TRILOGY.EXE` at 0x10a90).
+    pub hurt_pause: u16,
+    /// Set when damage kills the player (`TRILOGY.EXE` at 0x10bf8 bit 0x20).
+    pub dead: bool,
 }
 
 impl Default for Inventory {
@@ -126,6 +151,12 @@ impl Default for Inventory {
             lamps: 0,
             tags: 0,
             mapper: false,
+            hypo: 0,
+            boots: 0,
+            lamp_ticks: 0,
+            goggles_ticks: 0,
+            hurt_pause: 0,
+            dead: false,
         };
         inventory.weapons[0] = true;
         inventory.rounds[0] = MOST_ROUNDS[0];
@@ -185,7 +216,10 @@ impl Inventory {
                 }
                 self.mapper = true;
             }
-            kind::HYPO => self.health = self.health.max(FULL_HEALTH),
+            kind::HYPO => {
+                self.health = self.health.max(FULL_HEALTH);
+                self.hypo = HYPO_TICKS;
+            }
             kind::LIGHT_ARMOUR | kind::HEAVY_ARMOUR => {
                 if self.armour >= amount {
                     return false;
@@ -199,7 +233,11 @@ impl Inventory {
                 add(&mut self.health, amount, FULL_HEALTH);
             }
             kind::PATCH | kind::PATCH_TOO => self.health = self.health.saturating_add(amount),
-            kind::BOOTS => {}
+            kind::BOOTS => {
+                self.boots = self
+                    .boots
+                    .saturating_add(amount.saturating_mul(BOOTS_PER_UNIT));
+            }
             kind::ADRENALINE => {
                 if self.health >= MOST_HEALTH {
                     return false;
@@ -212,13 +250,105 @@ impl Inventory {
     }
 
     /// What the player takes on to the next level: all but what belongs to the level they leave (batteries,
-    /// goggles, lamps, identity tags, its map).
+    /// goggles, lamps, identity tags, its map) and active level-scoped timers (`TRILOGY.EXE` at 0x68102).
     pub fn next_level(&mut self) {
         self.batteries = 0;
         self.goggles = 0;
         self.lamps = 0;
         self.tags = 0;
         self.mapper = false;
+        self.hypo = 0;
+        self.boots = 0;
+        self.lamp_ticks = 0;
+        self.goggles_ticks = 0;
+        self.hurt_pause = 0;
+        self.dead = false;
+    }
+
+    /// Seconds shown on the HUD for a timer in ticks: `0` when inactive, else `ticks / 30` rounded down but at
+    /// least `1` while any tick remains (`TRILOGY.EXE` at 0x61772, 0x618fd).
+    pub fn timer_seconds(ticks: u16) -> u16 {
+        if ticks == 0 { 0 } else { (ticks / 30).max(1) }
+    }
+
+    /// Switches on a shoulder lamp, or night-vision goggles when carrying no lamp, provided neither is already lit
+    /// (`TRILOGY.EXE` at 0x6c893).
+    pub fn use_light(&mut self) -> Option<Lit> {
+        if self.lamp_ticks > 0 || self.goggles_ticks > 0 {
+            return None;
+        }
+        if self.lamps > 0 {
+            self.lamps -= 1;
+            self.lamp_ticks = LAMP_TICKS;
+            Some(Lit::Lamp)
+        } else if self.goggles > 0 {
+            self.goggles -= 1;
+            self.goggles_ticks = GOGGLES_TICKS;
+            Some(Lit::Goggles)
+        } else {
+            None
+        }
+    }
+
+    /// Applies `damage` to the player (`TRILOGY.EXE` at 0x65fa0), returning whether it took effect. No hit lands
+    /// while dead, during `hurt_pause`, or while hypo protection is active; armour absorbs the hit without spilling
+    /// over into health.
+    pub fn hurt(&mut self, damage: u16) -> bool {
+        if self.dead || self.hurt_pause > 0 || self.hypo > 0 {
+            return false;
+        }
+        if self.armour > 0 {
+            self.armour = self.armour.saturating_sub(damage);
+        } else {
+            self.health = self.health.saturating_sub(damage);
+            if self.health == 0 {
+                self.dead = true;
+            }
+        }
+        self.hurt_pause = HURT_PAUSE;
+        true
+    }
+
+    /// Kills the player outright, as a deadly floor does (`TRILOGY.EXE` at 0x65e54, 0x65ed0).
+    pub fn kill(&mut self) {
+        self.hurt_pause = 0;
+        self.hypo = 0;
+        self.health = 0;
+        self.dead = true;
+    }
+
+    /// Applies floor damage for cell kind `cell_kind` when standing on the floor (`TRILOGY.EXE` at 0x65ddc).
+    pub fn floor_damage(&mut self, cell_kind: u8) {
+        match cell_kind {
+            10 => self.kill(),
+            7 | 8 | 12 if self.boots == 0 && self.hypo == 0 => {
+                let damage = match cell_kind {
+                    7 => 5,
+                    8 => 10,
+                    _ => 1,
+                };
+                self.hurt(damage);
+            }
+            _ => {}
+        }
+    }
+
+    /// Runs the item and post-hit timers on by one game tick (`TRILOGY.EXE` at 0x661a0). Returns whether a lamp or
+    /// goggles just went out.
+    pub fn tick(&mut self) -> bool {
+        self.hypo = self.hypo.saturating_sub(1);
+        self.hurt_pause = self.hurt_pause.saturating_sub(1);
+        self.boots = self.boots.saturating_sub(1);
+        let mut went_out = false;
+        if self.lamp_ticks > 0 {
+            self.lamp_ticks -= 1;
+            went_out |= self.lamp_ticks == 0;
+        }
+        if self.goggles_ticks > 0 {
+            self.goggles_ticks -= 1;
+            went_out |= self.goggles_ticks == 0;
+        }
+        went_out
     }
 
     /// Takes weapon `weapon` in hand, if it is carried. Returns whether it was.
@@ -365,6 +495,12 @@ mod tests {
             assert!(inventory.take(kind, amount, 1), "{kind}");
         }
         inventory.select(2);
+        inventory.hypo = HYPO_TICKS;
+        inventory.boots = 30 * BOOTS_PER_UNIT;
+        inventory.lamp_ticks = LAMP_TICKS;
+        inventory.goggles_ticks = GOGGLES_TICKS;
+        inventory.hurt_pause = HURT_PAUSE;
+        inventory.dead = true;
         let mut next = inventory.clone();
         next.next_level();
         assert_eq!(
@@ -373,15 +509,27 @@ mod tests {
                 next.goggles,
                 next.lamps,
                 next.tags,
-                next.mapper
+                next.mapper,
+                next.hypo,
+                next.boots,
+                next.lamp_ticks,
+                next.goggles_ticks,
+                next.hurt_pause,
+                next.dead,
             ),
-            (0, 0, 0, 0, false)
+            (0, 0, 0, 0, false, 0, 0, 0, 0, 0, false)
         );
         next.batteries = inventory.batteries;
         next.goggles = inventory.goggles;
         next.lamps = inventory.lamps;
         next.tags = inventory.tags;
         next.mapper = inventory.mapper;
+        next.hypo = inventory.hypo;
+        next.boots = inventory.boots;
+        next.lamp_ticks = inventory.lamp_ticks;
+        next.goggles_ticks = inventory.goggles_ticks;
+        next.hurt_pause = inventory.hurt_pause;
+        next.dead = inventory.dead;
         assert_eq!(next, inventory);
         assert_eq!((next.health, next.armour, next.weapon), (110, 200, 2));
     }
@@ -396,5 +544,153 @@ mod tests {
         assert!(!inventory.take(kind::MAPPER, 1, 1));
         // Kind 5 is nothing.
         assert!(!inventory.take(5, 1, 1));
+    }
+
+    #[test]
+    fn hypo_heals_to_100_gives_30s_protection_and_resets_rather_than_stacks() {
+        let mut inventory = Inventory {
+            health: 40,
+            ..Default::default()
+        };
+        assert!(inventory.take(kind::HYPO, 1, 1));
+        assert_eq!(inventory.health, 100);
+        assert_eq!(inventory.hypo, HYPO_TICKS);
+        assert!(!inventory.hurt(50));
+        assert_eq!(inventory.health, 100);
+        // Taking another hypo resets the timer to 900 ticks (does not add), and keeps health above 100.
+        for _ in 0..100 {
+            inventory.tick();
+        }
+        assert_eq!(inventory.hypo, HYPO_TICKS - 100);
+        inventory.health = 150;
+        assert!(inventory.take(kind::HYPO, 1, 1));
+        assert_eq!(inventory.health, 150);
+        assert_eq!(inventory.hypo, HYPO_TICKS);
+    }
+
+    #[test]
+    fn boots_stack_and_shield_harmful_floors_but_not_hits_or_deadly_floors() {
+        let mut inventory = Inventory::default();
+        assert!(inventory.take(kind::BOOTS, 30, 1));
+        assert_eq!(inventory.boots, 900);
+        assert!(inventory.take(kind::BOOTS, 30, 1));
+        assert_eq!(inventory.boots, 1800);
+
+        for kind in [7, 8, 12] {
+            inventory.floor_damage(kind);
+            assert_eq!(inventory.health, 100);
+            assert_eq!(inventory.hurt_pause, 0);
+        }
+        // Boots do not protect against plain hits.
+        assert!(inventory.hurt(10));
+        assert_eq!(inventory.health, 90);
+        assert_eq!(inventory.hurt_pause, HURT_PAUSE);
+
+        // Once boots and pause run out, floor kinds 7, 8, 12 hurt by 5, 10, 1 with a 30-tick pause.
+        inventory.boots = 0;
+        inventory.hurt_pause = 0;
+        inventory.floor_damage(7);
+        assert_eq!(inventory.health, 85);
+        assert_eq!(inventory.hurt_pause, HURT_PAUSE);
+        // Pause blocks the next hit until 30 ticks pass.
+        inventory.floor_damage(8);
+        assert_eq!(inventory.health, 85);
+        for _ in 0..HURT_PAUSE {
+            inventory.tick();
+        }
+        inventory.floor_damage(8);
+        assert_eq!(inventory.health, 75);
+        for _ in 0..HURT_PAUSE {
+            inventory.tick();
+        }
+        inventory.floor_damage(12);
+        assert_eq!(inventory.health, 74);
+        // Plain floors do nothing.
+        for _ in 0..HURT_PAUSE {
+            inventory.tick();
+        }
+        inventory.floor_damage(0);
+        assert_eq!(inventory.health, 74);
+    }
+
+    #[test]
+    fn deadly_floor_kills_even_through_boots_hypo_armour_and_pause() {
+        let mut inventory = Inventory {
+            armour: 200,
+            boots: 900,
+            hypo: 900,
+            hurt_pause: 30,
+            ..Default::default()
+        };
+        inventory.floor_damage(10);
+        assert!(inventory.dead);
+        assert_eq!(inventory.health, 0);
+        assert_eq!(inventory.hypo, 0);
+        assert_eq!(inventory.hurt_pause, 0);
+        assert!(!inventory.hurt(10));
+    }
+
+    #[test]
+    fn armour_absorbs_full_hit_without_spilling_into_health_and_lethal_hit_kills() {
+        let mut inventory = Inventory {
+            armour: 3,
+            ..Default::default()
+        };
+        assert!(inventory.hurt(10));
+        assert_eq!(inventory.armour, 0);
+        assert_eq!(inventory.health, 100);
+        assert!(!inventory.dead);
+
+        for _ in 0..HURT_PAUSE {
+            inventory.tick();
+        }
+        assert!(inventory.hurt(120));
+        assert_eq!(inventory.health, 0);
+        assert!(inventory.dead);
+    }
+
+    #[test]
+    fn use_light_prefers_lamp_blocks_while_lit_and_tick_reports_expiry() {
+        let mut inventory = Inventory::default();
+        assert_eq!(inventory.use_light(), None);
+        inventory.take(kind::GOGGLES, 1, 1);
+        inventory.take(kind::LAMP, 1, 1);
+
+        // Lamp is used before goggles.
+        assert_eq!(inventory.use_light(), Some(Lit::Lamp));
+        assert_eq!(inventory.lamps, 0);
+        assert_eq!(inventory.lamp_ticks, LAMP_TICKS);
+        assert_eq!(inventory.goggles, 1);
+
+        // Cannot switch on goggles while lamp is lit.
+        assert_eq!(inventory.use_light(), None);
+        for _ in 0..LAMP_TICKS - 1 {
+            assert!(!inventory.tick());
+        }
+        assert_eq!(inventory.lamp_ticks, 1);
+        assert!(inventory.tick());
+        assert_eq!(inventory.lamp_ticks, 0);
+
+        // Now goggles can be switched on.
+        assert_eq!(inventory.use_light(), Some(Lit::Goggles));
+        assert_eq!(inventory.goggles, 0);
+        assert_eq!(inventory.goggles_ticks, GOGGLES_TICKS);
+        assert_eq!(inventory.use_light(), None);
+        for _ in 0..GOGGLES_TICKS - 1 {
+            assert!(!inventory.tick());
+        }
+        assert!(inventory.tick());
+        assert_eq!(inventory.goggles_ticks, 0);
+    }
+
+    #[test]
+    fn timer_seconds_rounds_down_with_one_second_minimum() {
+        assert_eq!(Inventory::timer_seconds(0), 0);
+        assert_eq!(Inventory::timer_seconds(1), 1);
+        assert_eq!(Inventory::timer_seconds(29), 1);
+        assert_eq!(Inventory::timer_seconds(30), 1);
+        assert_eq!(Inventory::timer_seconds(59), 1);
+        assert_eq!(Inventory::timer_seconds(60), 2);
+        assert_eq!(Inventory::timer_seconds(900), 30);
     }
 }

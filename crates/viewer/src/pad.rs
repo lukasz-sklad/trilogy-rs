@@ -2,7 +2,8 @@
 //! what the keys do. Any number of pads may be connected; they all count.
 //!
 //! A: open a door, send a lift (flying: up); B: down when flying; Y: fly or walk; LB / RB: the level before or the
-//! next; left trigger or the left stick pressed: faster; Back / Select: the screen where games are saved and loaded;
+//! next; right stick pressed: shoulder lamp or night-vision goggles; left trigger or the left stick pressed: faster;
+//! Back / Select: the screen where games are saved and loaded;
 //! Start (☰): the menu, where another copy of the game is chosen (in the browser: full screen). The D-pad works as
 //! the arrow keys: up and down move, left and right turn (as a Steam controller's D-pad does where it types arrows,
 //! without Steam). In the menu the D-pad or the left stick chooses, A opens, B goes up a folder and ☰ goes back to
@@ -26,6 +27,8 @@ pub enum Action {
     Use,
     /// Take the next weapon carried in hand.
     NextWeapon,
+    /// Switch on a shoulder lamp, or night-vision goggles when carrying no lamp.
+    Light,
     ToggleFlying,
     NextLevel,
     PreviousLevel,
@@ -160,6 +163,7 @@ pub fn action(button: Button) -> Option<Action> {
         Button::South => Some(Action::Use),
         Button::North => Some(Action::ToggleFlying),
         Button::West => Some(Action::NextWeapon),
+        Button::RightThumb => Some(Action::Light),
         Button::RightTrigger => Some(Action::NextLevel),
         Button::LeftTrigger => Some(Action::PreviousLevel),
         Button::Select => Some(Action::Save),
@@ -254,6 +258,7 @@ mod tests {
         assert_eq!(action(Button::South), Some(Action::Use));
         assert_eq!(action(Button::North), Some(Action::ToggleFlying));
         assert_eq!(action(Button::West), Some(Action::NextWeapon));
+        assert_eq!(action(Button::RightThumb), Some(Action::Light));
         assert_eq!(action(Button::RightTrigger), Some(Action::NextLevel));
         assert_eq!(action(Button::LeftTrigger), Some(Action::PreviousLevel));
         assert_eq!(action(Button::Select), Some(Action::Save));
