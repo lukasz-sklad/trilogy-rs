@@ -22,6 +22,17 @@ pub const STEP: i32 = 256;
 /// The longest move checked at once: well under a cell, so that no wall is stepped over.
 const LONGEST: f32 = 64.0;
 
+/// Whether local coordinates `(lx, lz)` inside a diagonal-wall cell of kind `kind` fall inside the solid half.
+pub(crate) fn in_diagonal_wall(kind: u8, lx: i32, lz: i32) -> bool {
+    match kind {
+        25 => lx + lz <= 511,
+        26 => lx >= lz,
+        27 => lx <= lz,
+        28 => lx + lz >= 511,
+        _ => false,
+    }
+}
+
 /// Whether the point (x, z) can be inside a player standing at height `floor`.
 pub fn open(grid: &Grid, x: i32, z: i32, floor: i32) -> bool {
     let Some((cell, lx, lz)) = grid.cell_at(x, z) else {
@@ -32,14 +43,7 @@ pub fn open(grid: &Grid, x: i32, z: i32, floor: i32) -> bool {
     }
     let kind = cell.kind();
     // A diagonal wall fills one triangle of its cell.
-    let in_wall = match kind {
-        25 => lx + lz <= 511,
-        26 => lx >= lz,
-        27 => lx <= lz,
-        28 => lx + lz >= 511,
-        _ => false,
-    };
-    if in_wall {
+    if in_diagonal_wall(kind, lx, lz) {
         return false;
     }
     // Half steps and ramps (45 and above) are made to be walked over: their heights are not checked.

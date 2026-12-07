@@ -156,6 +156,54 @@ impl Scene {
         logic.walk_into(action, &mut world)
     }
 
+    /// Fires a shot from `origin` along `direction`: flashes the level lights, triggers any `BY_SHOT` cell actions
+    /// along the ray, and stops at the first solid wall, floor or ceiling.
+    pub fn shoot(&mut self, origin: [f32; 3], direction: [f32; 3]) -> Vec<Said> {
+        self.lights.flash();
+        let dir = Vec3::from(direction).normalize_or_zero();
+        if dir.length_squared() == 0.0 {
+            return Vec::new();
+        }
+        const STEP: f32 = 64.0;
+        const RANGE: f32 = 12_288.0;
+        let mut said = Vec::new();
+        let mut last_cell = None;
+        let steps = (RANGE / STEP) as usize;
+        for step in 0..=steps {
+            let at = Vec3::from(origin) + dir * (step as f32 * STEP);
+            let (px, py, pz) = (
+                at.x.round() as i32,
+                at.y.round() as i32,
+                at.z.round() as i32,
+            );
+            let coords = self.grid.locate(px, pz);
+            let Some((&cell, lx, lz)) = self.grid.cell_at(px, pz) else {
+                break;
+            };
+            if coords != last_cell {
+                last_cell = coords;
+                let action = cell.action();
+                if action != 0 {
+                    let (logic, mut world) = self.world();
+                    said.extend(logic.shot_into(action, &mut world));
+                }
+            }
+            if cell.face().is_none()
+                || cell.solid()
+                || crate::walk::in_diagonal_wall(cell.kind(), lx, lz)
+            {
+                break;
+            }
+            let Some(floor) = self.grid.floor_at(px, pz) else {
+                break;
+            };
+            if py <= floor || py >= cell.ceiling() {
+                break;
+            }
+        }
+        said
+    }
+
     /// What the mission assessment shows when the level's exit is reached, in percent (`TRILOGY.EXE` at 0x3c430):
     /// the aliens killed (of kinds 1 to 14), the secret areas found, and what the mission asks done (`kinds`,
     /// [`Scene::objectives`]). As in the game, none killed is none of them (there is no shooting yet), and a level
@@ -1351,5 +1399,48 @@ mod tests {
         }
         assert!(!scene.update(1.0 / 30.0).lights);
         assert_eq!(scene.lights.colours()[8], [0.5, 0.5, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn shooting_flashes_lights_triggers_by_shot_actions_and_stops_at_walls() {
+        // 4×1 strip: cell 0 open, cell 1 solid wall, cell 2 has BY_SHOT action 1 -> pickup 0, cell 3 open.
+        let mut data = build::map(&[[0, 0, 0]], &[], 4, 1);
+        build::all(
+            &mut data,
+            &build::Tables {
+                pickups: &[[3, 0, kind::BATTERY, 1, 1, 0, 1, 0]],
+                actions: &[[0; 4], [level::BY_SHOT, 0, 1, 0]],
+                commands: &[[level::Command::PICKUP, 255, 1, 0]],
+                lights: &[[0; 28], [0; 28], {
+                    let mut l = [0u8; 28];
+                    l[4..7].fill(64);
+                    l[25] = 1;
+                    l
+                }],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        // Give every cell a floor face so shots travel through open space, then put wall at cell 1, action 1 at cell 2.
+        for x in 0..4 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        map.grid.cell_mut(1, 0).unwrap().0[10] = 20;
+        map.grid.cell_mut(2, 0).unwrap().0[15] = 1;
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        // Shot from cell 0 (-768, 512, 0) along +x hits the wall at cell 1 and does not reach cell 2.
+        assert!(
+            scene
+                .shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0])
+                .is_empty()
+        );
+        assert!(scene.update(1.0 / 30.0).lights);
+        assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
+
+        // Remove the wall: shot reaches cell 2 and triggers pickup 0.
+        scene.grid.cell_mut(1, 0).unwrap().0[10] = 0;
+        scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0]);
+        assert!(scene.pickups.items[0].as_ref().unwrap().lying());
     }
 }

@@ -28,5 +28,6 @@ pub mod render;
 pub mod saves;
 pub mod scene;
 mod walk;
+pub mod weapons;
 #[cfg(target_arch = "wasm32")]
 mod web;

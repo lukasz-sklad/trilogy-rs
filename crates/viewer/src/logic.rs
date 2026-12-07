@@ -174,9 +174,24 @@ impl Logic {
             on_again: false,
         };
         self.said.clear();
-        if self.run(action, run, world) {
+        if self.run(action, level::BY_PLAYER, run, world) {
             self.walked = action;
         }
+        std::mem::take(&mut self.said)
+    }
+
+    /// A shot entered a cell whose action is `action` (0: none). It runs if shots may trigger it.
+    pub fn shot_into(&mut self, action: u8, world: &mut World) -> Vec<Said> {
+        if action == 0 {
+            return Vec::new();
+        }
+        let run = Run {
+            used: false,
+            again: false,
+            on_again: false,
+        };
+        self.said.clear();
+        self.run(action, level::BY_SHOT, run, world);
         std::mem::take(&mut self.said)
     }
 
@@ -269,7 +284,7 @@ impl Logic {
         // Only the switches this action turns on: not those an earlier battery switch's run turned on, even when
         // this action is refused before its chain starts.
         self.switched.clear();
-        let done = self.run(index, run, world);
+        let done = self.run(index, level::BY_PLAYER, run, world);
         self.settle(action, done, world);
         done
     }
@@ -294,13 +309,14 @@ impl Logic {
         }
     }
 
-    /// Runs action `action`, if the player may and it has runs left. Returns whether it was done.
-    fn run(&mut self, action: u8, run: Run, world: &mut World) -> bool {
+    /// Runs action `action`, if `who` (`BY_PLAYER` or `BY_SHOT`) may run it and it has runs left. Returns whether
+    /// it was done.
+    fn run(&mut self, action: u8, who: u8, run: Run, world: &mut World) -> bool {
         let index = usize::from(action);
         let Some(record) = self.actions.get(index).copied() else {
             return false;
         };
-        if index == 0 || record.runs == 0 || record.by & level::BY_PLAYER == 0 {
+        if index == 0 || record.runs == 0 || record.by & who == 0 {
             return false;
         }
         let done = self.chain(record.first, run, world);
@@ -956,5 +972,31 @@ mod tests {
         assert_eq!(level.walk_into(6), [Said::Unknown]);
         assert_eq!(level.walk_into(7), [Said::Unknown]);
         assert_eq!(level.walk_into(200), NOTHING);
+    }
+
+    #[test]
+    fn shots_run_by_shot_actions_only() {
+        let mut level = Level::new();
+        let shot = |level: &mut Level, action| {
+            let mut world = World {
+                grid: &level.grid,
+                doors: &mut level.doors,
+                lifts: &mut level.lifts,
+                lights: &mut level.lights,
+                animations: &mut level.animations,
+                panels: &mut level.panels,
+                pickups: &mut level.pickups,
+                inventory: &mut level.inventory,
+            };
+            level.logic.shot_into(action, &mut world)
+        };
+        // Action 3 is BY_PLAYER only: shot_into ignores it.
+        assert_eq!(shot(&mut level, 3), NOTHING);
+        assert_eq!(level.lights.presses(0), Some(0));
+        // Action 4 is BY_SHOT: unlocks door 1.
+        assert_eq!(shot(&mut level, 4), [Said::DoorOpened]);
+        assert!(level.doors[1].unlocked());
+        // Runs once (runs = 1): second shot does nothing.
+        assert_eq!(shot(&mut level, 4), NOTHING);
     }
 }

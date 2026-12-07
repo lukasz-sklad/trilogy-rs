@@ -11,19 +11,21 @@ pub const LIGHTS: usize = 128;
 /// Light colour multiplier tables from `TRILOGY.EXE` (0xbf9c, 0x515ae, 0x76560): normal light scales by 0xf00 /
 /// 0xc00 = 1.25 (so byte 128 becomes 160, our neutral 1.0).
 const NORMAL_MULT: [i32; 3] = [0x0f00; 3];
+const FLASH_MULT: [i32; 3] = [0x2000; 3];
 const MULT_DIVISOR: f32 = 0x0c00 as f32;
 const NEUTRAL_SCALED: f32 = 160.0;
 const RAMP_FULL: i32 = 0x1000;
 const RAMP_UP: i32 = 0x80;
 const RAMP_DOWN: i32 = 0x40;
 
-/// Lamp and night-vision goggles brightness ramp (`TRILOGY.EXE` at 0x10bf9 and 0x1a6a5a).
+/// Lamp, night-vision goggles, and muzzle flash brightness ramp (`TRILOGY.EXE` at 0x10bf9 and 0x1a6a5a).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Boost {
     lamp: bool,
     goggles: bool,
     rising: bool,
     falling: bool,
+    flash: u8,
     ramp: i32,
 }
 
@@ -33,12 +35,15 @@ impl Boost {
             [self.ramp + 0x1400, self.ramp + 0x1400, 0x1000]
         } else if self.goggles {
             [0x1000, self.ramp + 0x1200, (3 * self.ramp) / 2 + 0x1400]
+        } else if self.flash > 0 {
+            FLASH_MULT
         } else {
             NORMAL_MULT
         }
     }
 
     fn tick(&mut self) {
+        self.flash = self.flash.saturating_sub(1);
         if !(self.lamp || self.goggles) {
             return;
         }
@@ -123,6 +128,13 @@ impl Lights {
     /// Begins fading down the active lamp or goggles boost (over 64 ticks).
     pub fn fade_light(&mut self) {
         self.boost.falling = true;
+    }
+
+    /// Triggers a brief muzzle flash (`TRILOGY.EXE` at 0x10bf9 bit 0x04 and 0xba7ac).
+    pub fn flash(&mut self) {
+        // Two ticks so a shot fired right before `update` stays lit for this frame and clears on the next tick.
+        self.boost.flash = 2;
+        self.boost_dirty = true;
     }
 
     fn random(&mut self) -> u32 {
@@ -438,5 +450,28 @@ mod tests {
         }
         let c = lights.colours()[8];
         assert!(c[2] > c[1] && c[1] > c[0], "{c:?}");
+    }
+
+    #[test]
+    fn flash_brightens_briefly_when_no_light_item_is_active() {
+        let steady = light(0, 64, 0, true, 0, 0, [0, 0]);
+        let mut lights = Lights::new(&[steady, steady, steady]);
+        lights.flash();
+        assert!(lights.update(1.0 / 30.0));
+        let flashed = lights.colours()[8];
+        let expected = (64.0 * 0x2000 as f32 / MULT_DIVISOR) / NEUTRAL_SCALED;
+        assert!((flashed[0] - expected).abs() < 1e-5);
+        assert!(lights.update(1.0 / 30.0));
+        assert_eq!(lights.colours()[8], [0.5, 0.5, 0.5, 0.0]);
+        assert!(!lights.update(1.0 / 30.0));
+
+        // Lamp takes priority over muzzle flash.
+        lights.start_lamp();
+        for _ in 0..32 {
+            lights.tick();
+        }
+        let before = lights.colours()[8];
+        lights.flash();
+        assert_eq!(lights.colours()[8], before);
     }
 }

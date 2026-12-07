@@ -1,0 +1,160 @@
+//! Compressed sprites (`GFX/*.B16` and `NME/*.B16`): LZSS-compressed indexed pixel frames and 256-colour 15-bit
+//! palettes (`C000`).
+
+use crate::psxt;
+use crate::{Error, Result, u16le};
+
+/// Largest frame accepted when decoding a stream of unknown size (256 × 256 pixels).
+const MAX_FRAME: usize = 256 * 256;
+
+/// Decodes one LZSS stream from `data` starting at `start`, returning the decompressed bytes and the byte offset
+/// immediately after the end-of-stream marker.
+fn decode_lzss(data: &[u8], start: usize, limit: usize) -> Result<(Vec<u8>, usize)> {
+    let mut out = Vec::with_capacity(limit.min(8192));
+    let mut p = start;
+    let mut mask = 0u32;
+    let next_byte = |p: &mut usize| -> Result<u8> {
+        let b = *data
+            .get(*p)
+            .ok_or_else(|| Error::new("truncated sprite stream"))?;
+        *p += 1;
+        Ok(b)
+    };
+    loop {
+        mask >>= 1;
+        if (mask & 0xff00) == 0 {
+            mask = 0xff00 | u32::from(next_byte(&mut p)?);
+        }
+        if (mask & 1) == 0 {
+            if out.len() >= limit {
+                return Err(Error::new("sprite stream exceeds expected size"));
+            }
+            out.push(next_byte(&mut p)?);
+            continue;
+        }
+        let code = next_byte(&mut p)?;
+        let (distance, count) = if code >= 96 {
+            (256 - usize::from(code), 2)
+        } else {
+            let low = usize::from(next_byte(&mut p)?);
+            let distance = ((usize::from(code) & 15) << 8) | low;
+            if distance == 0 {
+                break;
+            }
+            let kind = code >> 4;
+            let count = if kind == 5 {
+                usize::from(next_byte(&mut p)?) + 8
+            } else {
+                usize::from(kind) + 3
+            };
+            (distance, count)
+        };
+        if distance == 0 || distance > out.len() {
+            return Err(Error::new("invalid back-reference in sprite stream"));
+        }
+        if out.len() + count > limit {
+            return Err(Error::new("sprite stream exceeds expected size"));
+        }
+        for _ in 0..count {
+            let b = out[out.len() - distance];
+            out.push(b);
+        }
+    }
+    Ok((out, p))
+}
+
+/// Decodes a sprite frame of `expected` pixels starting at `start` in `data` (or takes raw pixels directly when an
+/// uncompressed tail frame has exact length `expected`).
+pub fn decode_frame(data: &[u8], start: usize, expected: usize) -> Result<Vec<u8>> {
+    if data.len().checked_sub(start) == Some(expected) {
+        return Ok(data[start..].to_vec());
+    }
+    let (out, _) = decode_lzss(data, start, expected)?;
+    if out.len() != expected {
+        return Err(Error::new(format!(
+            "sprite frame decoded to {} bytes, expected {expected}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+/// Decodes all back-to-back 4-byte-aligned LZSS streams inside a sprite chunk (`Fnnn`).
+pub fn decode_streams(data: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut frames = Vec::new();
+    let mut p = 0;
+    while p < data.len() {
+        let (frame, end) = decode_lzss(data, p, MAX_FRAME)?;
+        frames.push(frame);
+        p = (end + 3) & !3;
+    }
+    Ok(frames)
+}
+
+/// Parses a `.B16` sprite palette chunk (`C000`: 256 little-endian 15-bit colours) into RGBA pixels, with index 0
+/// transparent.
+pub fn parse_palette_16(data: &[u8]) -> Result<Vec<[u8; 4]>> {
+    if data.len() != 512 {
+        return Err(Error::new(format!(
+            "sprite palette is {} bytes, expected 512",
+            data.len()
+        )));
+    }
+    let mut colours = Vec::with_capacity(256);
+    for i in 0..256 {
+        let c = u16le(data, i * 2)?;
+        colours.push(if i == 0 { [0, 0, 0, 0] } else { psxt::rgba(c) });
+    }
+    Ok(colours)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_literals_short_long_and_extended_matches() {
+        // Stream:
+        // 1-2: literals 'A', 'B'
+        // 3: short match distance 2 (code = 256 - 2 = 254 >= 96), count 2 -> "ABAB"
+        // 4: long match (kind 1 => count 4, dist 4 -> code = 0x10, low = 4) -> "ABABABAB"
+        // 5: extended match (kind 5 => count = 0 + 8 = 8, dist 2 -> code = 0x50, low = 2, ext = 0) -> "AB" * 8 (16 bytes)
+        // 6: end marker (code = 0x00, low = 0x00)
+        // mask bits (LSB first): 0, 0, 1, 1, 1, 1 -> 0b0011_1100 = 0x3c
+        let stream = [0x3c, b'A', b'B', 254, 0x10, 4, 0x50, 2, 0, 0x00, 0x00];
+        assert_eq!(decode_frame(&stream, 0, 16).unwrap(), b"ABABABABABABABAB");
+    }
+
+    #[test]
+    fn decodes_back_to_back_aligned_streams_and_uncompressed_tail() {
+        // Two streams: "XY" (mask=0b100 = 0x04, end=0,0 => 5 bytes -> aligned to 8) and "Z" (4 bytes).
+        let data = [
+            0x04, b'X', b'Y', 0x00, 0x00, 0, 0, 0, // stream 0 + 3 padding bytes
+            0x02, b'Z', 0x00, 0x00, // stream 1
+        ];
+        let streams = decode_streams(&data).unwrap();
+        assert_eq!(streams, vec![b"XY".to_vec(), b"Z".to_vec()]);
+
+        // Uncompressed exact-size tail frame.
+        assert_eq!(decode_frame(&[1, 2, 3, 4], 1, 3).unwrap(), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn rejects_invalid_streams_and_palettes() {
+        // Distance past output start.
+        assert!(decode_frame(&[0x01, 254, 0, 0], 0, 2).is_err());
+        // Truncated stream.
+        assert!(decode_frame(&[0x00, 1], 0, 4).is_err());
+        // Decoded size mismatch.
+        assert!(decode_frame(&[0x02, b'A', 0, 0], 0, 2).is_err());
+        // Wrong palette size.
+        assert!(parse_palette_16(&[0; 510]).is_err());
+
+        let mut pal = vec![0u8; 512];
+        pal[0..2].copy_from_slice(&0x7fffu16.to_le_bytes()); // index 0 stays clear
+        pal[2..4].copy_from_slice(&0x001fu16.to_le_bytes()); // index 1 red
+        let parsed = parse_palette_16(&pal).unwrap();
+        assert_eq!(parsed[0], [0, 0, 0, 0]);
+        assert_eq!(parsed[1], [255, 0, 0, 255]);
+    }
+}

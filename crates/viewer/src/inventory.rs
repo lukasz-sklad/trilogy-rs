@@ -379,6 +379,54 @@ impl Inventory {
         (rounds, all)
     }
 
+    /// Consumes rounds for one shot from the weapon in hand (up to 3 for a pulse-rifle burst, 1 otherwise),
+    /// returning the rounds fired (0 if the magazine is empty).
+    pub fn fire_round(&mut self) -> u16 {
+        let rounds = &mut self.rounds[self.weapon];
+        if *rounds == 0 {
+            return 0;
+        }
+        let burst = if self.weapon == usize::from(kind::PULSE_RIFLE) {
+            (*rounds).min(3)
+        } else {
+            1
+        };
+        *rounds -= burst;
+        burst
+    }
+
+    /// Whether weapon `weapon` is carried and has rounds loaded or a spare clip (`TRILOGY.EXE` at 0x60630).
+    pub fn has_ammo(&self, weapon: usize) -> bool {
+        self.weapons.get(weapon).copied().unwrap_or(false)
+            && (self.rounds[weapon] > 0 || (takes_clips(weapon) && self.clips[weapon] > 0))
+    }
+
+    /// Another carried weapon that still has rounds or spare clips, if any.
+    pub fn weapon_with_ammo(&self) -> Option<usize> {
+        (1..WEAPONS)
+            .map(|step| (self.weapon + step) % WEAPONS)
+            .find(|&w| self.has_ammo(w))
+    }
+
+    /// Reloads the weapon in hand when its magazine is empty (`TRILOGY.EXE` at 0x6779f): consumes a spare clip, or
+    /// grants a single emergency pistol round when every other carried weapon is out of ammunition.
+    pub fn reload(&mut self) -> bool {
+        let w = self.weapon;
+        if self.rounds[w] > 0 || !takes_clips(w) {
+            return false;
+        }
+        if self.clips[w] > 0 {
+            self.clips[w] -= 1;
+            self.rounds[w] = MOST_ROUNDS[w];
+            true
+        } else if w == 0 && self.weapon_with_ammo().is_none() {
+            self.rounds[0] = 1;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Adds `rounds` and `clips` to weapon `weapon`'s, as far as they go.
     /// Carries weapon `weapon` with `rounds` and `clips` more, to no more than it holds (as a saved game gives it,
     /// `TRILOGY.EXE` at 0x60170).
@@ -692,5 +740,37 @@ mod tests {
         assert_eq!(Inventory::timer_seconds(59), 1);
         assert_eq!(Inventory::timer_seconds(60), 2);
         assert_eq!(Inventory::timer_seconds(900), 30);
+    }
+
+    #[test]
+    fn firing_and_reloading_follow_weapon_rules() {
+        let mut inventory = Inventory::default();
+        assert_eq!(inventory.fire_round(), 1);
+        assert_eq!(inventory.rounds[0], 14);
+        // Empty pistol reloads from spare clips.
+        inventory.rounds[0] = 0;
+        assert!(inventory.reload());
+        assert_eq!((inventory.rounds[0], inventory.clips[0]), (15, 5));
+
+        // Out of clips with no other loaded weapon: pistol gets one emergency round.
+        inventory.rounds[0] = 0;
+        inventory.clips[0] = 0;
+        assert!(inventory.reload());
+        assert_eq!(inventory.rounds[0], 1);
+
+        // With another loaded weapon carried, empty pistol points to it instead of giving an emergency round.
+        inventory.rounds[0] = 0;
+        inventory.take(kind::SHOTGUN, 10, 0);
+        assert!(!inventory.reload());
+        assert_eq!(inventory.weapon_with_ammo(), Some(1));
+
+        // Pulse rifle fires bursts of up to 3 rounds.
+        inventory.take(kind::PULSE_RIFLE, 4, 1);
+        assert!(inventory.select(2));
+        assert_eq!(inventory.fire_round(), 3);
+        assert_eq!(inventory.fire_round(), 1);
+        assert_eq!(inventory.fire_round(), 0);
+        assert!(inventory.reload());
+        assert_eq!((inventory.rounds[2], inventory.clips[2]), (100, 0));
     }
 }

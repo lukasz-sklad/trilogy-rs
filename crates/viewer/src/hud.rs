@@ -14,6 +14,7 @@ use trilogy_formats::psxt;
 use crate::clock::{Clock, TICKS};
 use crate::inventory::{Inventory, kind};
 use crate::logic::Said;
+use crate::weapons::{DrawnWeapon, Sprite, WeaponKey};
 
 /// The screen the game was made for.
 pub const WIDTH: u32 = 320;
@@ -268,6 +269,18 @@ impl Picture {
         self.tinted(art, rect, at, UNTINTED)
     }
 
+    /// Draws an RGBA sprite (such as a weapon frame) with its corner at `[x, y]`, skipping clear pixels.
+    fn sprite_rgba(&mut self, sprite: &Sprite, [x, y]: [i32; 2]) {
+        for dy in 0..sprite.height {
+            for dx in 0..sprite.width {
+                let colour = sprite.pixels[(dy * sprite.width + dx) as usize];
+                if colour[3] != 0 {
+                    self.put(x + dx as i32, y + dy as i32, colour);
+                }
+            }
+        }
+    }
+
     /// Draws rectangle `rect` as [`Picture::sprite`] does, tinted by `ink` (128 for each leaves it as it is).
     fn tinted(&mut self, art: &Art, rect: usize, [x, y]: [i32; 2], ink: [u8; 3]) -> i32 {
         let Some(r) = art.rects.get(rect) else {
@@ -360,10 +373,12 @@ pub struct Hud {
     drawn: Option<Drawn>,
 }
 
-/// What a picture shows: the panels' status, the message, a bonus mission's countdown, and for what window.
+/// What a picture shows: the panels' status, the weapon sprite, the message, a bonus mission's countdown, and
+/// for what window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Drawn {
     status: Option<Status>,
+    weapon: Option<WeaponKey>,
     message: Option<String>,
     countdown: Option<Countdown>,
     size: (u32, u32),
@@ -447,16 +462,18 @@ impl Hud {
         }
     }
 
-    /// The picture for a window of `size`, with the panels showing `status` (none: no panels, as while flying) and
-    /// a bonus mission's `countdown`, unless it would be the one drawn last.
+    /// The picture for a window of `size`, with the panels showing `status` (none: no panels, as while flying),
+    /// the `weapon` in hand behind them, and a bonus mission's `countdown`, unless it would be the one drawn last.
     pub fn draw(
         &mut self,
         status: Option<Status>,
+        weapon: Option<DrawnWeapon<'_>>,
         countdown: Option<Countdown>,
         size: (u32, u32),
     ) -> Option<Picture> {
         let drawn = Drawn {
             status,
+            weapon: weapon.filter(|_| status.is_some()).map(|w| w.key),
             message: self.message().map(str::to_owned),
             countdown,
             size,
@@ -465,6 +482,15 @@ impl Hud {
             return None;
         }
         let mut picture = Picture::new(size);
+        if status.is_some()
+            && let Some(weapon) = weapon
+        {
+            let at = [
+                picture.width as i32 / 2 + weapon.offset[0] + weapon.sprite.left,
+                picture.height as i32 + weapon.offset[1] + weapon.sprite.top,
+            ];
+            picture.sprite_rgba(weapon.sprite, at);
+        }
         if let Some(art) = &self.art {
             if let Some(status) = status {
                 panels(&mut picture, art, status);
@@ -796,7 +822,7 @@ mod tests {
         inventory.rounds[0] = 2;
         inventory.health = 7;
         let picture = hud
-            .draw(Some(Status::of(&inventory)), None, (320, 240))
+            .draw(Some(Status::of(&inventory)), None, None, (320, 240))
             .unwrap();
         // Two rounds: the first two lights lit, the third not.
         let [x, y] = AMMUNITION_AT.map(|v| v as u32);
@@ -810,15 +836,15 @@ mod tests {
         assert_eq!(pixel(&picture, x + 3, y + 2), UNLIT);
         // The same again: nothing new to draw; a bigger window: drawn anew.
         assert!(
-            hud.draw(Some(Status::of(&inventory)), None, (320, 240))
+            hud.draw(Some(Status::of(&inventory)), None, None, (320, 240))
                 .is_none()
         );
         assert!(
-            hud.draw(Some(Status::of(&inventory)), None, (640, 480))
+            hud.draw(Some(Status::of(&inventory)), None, None, (640, 480))
                 .is_some()
         );
         // Without panels: clear.
-        let picture = hud.draw(None, None, (320, 240)).unwrap();
+        let picture = hud.draw(None, None, None, (320, 240)).unwrap();
         assert!(picture.pixels.iter().all(|&byte| byte == 0));
     }
 
@@ -863,7 +889,7 @@ mod tests {
         lines[line::BATTERY_REQUIRED] = "Ab 1".into();
         let mut hud = Hud::new(Some(art()), lines);
         hud.say(Said::NeedsBattery);
-        let picture = hud.draw(None, None, (320, 240)).unwrap();
+        let picture = hud.draw(None, None, None, (320, 240)).unwrap();
         let [x, y] = MESSAGE_AT.map(|v| v as u32);
         // A, b (1 apart: they overlap by a pixel), a space of 4, then 1.
         let written: Vec<u32> = (x..x + 12)
@@ -899,7 +925,7 @@ mod tests {
     fn the_countdown_is_written_in_the_small_font_at_the_top_left() {
         let mut hud = Hud::new(Some(art()), Vec::new());
         let picture = hud
-            .draw(None, Some(Countdown::new(1800)), (320, 240))
+            .draw(None, None, Some(Countdown::new(1800)), (320, 240))
             .unwrap();
         let [x, y] = COUNTDOWN_AT.map(|v| v as u32);
         // Two digits a pixel apart (they overlap by one), white ones tinted green.
@@ -908,8 +934,14 @@ mod tests {
         assert_eq!(pixel(&picture, x + 3, y)[3], 0);
         // The same second is not drawn again; the next one is.
         let size = (320, 240);
-        assert!(hud.draw(None, Some(Countdown::new(1790)), size).is_none());
-        assert!(hud.draw(None, Some(Countdown::new(1770)), size).is_some());
+        assert!(
+            hud.draw(None, None, Some(Countdown::new(1790)), size)
+                .is_none()
+        );
+        assert!(
+            hud.draw(None, None, Some(Countdown::new(1770)), size)
+                .is_some()
+        );
     }
 
     #[test]
@@ -944,7 +976,7 @@ mod tests {
             ..Default::default()
         };
         let picture = hud
-            .draw(Some(Status::of(&inventory)), None, (320, 240))
+            .draw(Some(Status::of(&inventory)), None, None, (320, 240))
             .unwrap();
         // Armour at row 0 (y = 57), boots at row 1 (y = 72), hypo at row 2 (y = 87).
         let x = ROWS_AT[0] as u32;
@@ -958,9 +990,46 @@ mod tests {
         inventory.boots = 0;
         inventory.hypo = 0;
         let picture = hud
-            .draw(Some(Status::of(&inventory)), None, (320, 240))
+            .draw(Some(Status::of(&inventory)), None, None, (320, 240))
             .unwrap();
         assert_ne!(pixel(&picture, x, ROWS_AT[1] as u32)[3], 0);
         assert_eq!(pixel(&picture, x, (ROWS_AT[1] + ROW_STEP) as u32)[3], 0);
+    }
+
+    #[test]
+    fn weapon_sprite_is_drawn_and_invalidates_cache_when_changed() {
+        let mut hud = Hud::default();
+        let inventory = Inventory::default();
+        let sprite = Sprite {
+            left: -2,
+            top: -4,
+            width: 4,
+            height: 4,
+            pixels: vec![[200, 100, 50, 255]; 16],
+        };
+        let drawn = DrawnWeapon {
+            sprite: &sprite,
+            offset: [0, 0],
+            key: (0, crate::weapons::Mode::Idle, 0, 0, 0),
+        };
+        let picture = hud
+            .draw(Some(Status::of(&inventory)), Some(drawn), None, (320, 240))
+            .unwrap();
+        assert_eq!(pixel(&picture, 158, 236), [200, 100, 50, 255]);
+        // Same weapon key: nothing new to draw.
+        assert!(
+            hud.draw(Some(Status::of(&inventory)), Some(drawn), None, (320, 240))
+                .is_none()
+        );
+        // Changed offset: drawn anew.
+        let moved = DrawnWeapon {
+            offset: [0, 1],
+            key: (0, crate::weapons::Mode::Idle, 0, 0, 1),
+            ..drawn
+        };
+        assert!(
+            hud.draw(Some(Status::of(&inventory)), Some(moved), None, (320, 240))
+                .is_some()
+        );
     }
 }

@@ -62,7 +62,8 @@ gry na SteamOS, gdzie systemowe okno wyboru pliku się nie pojawia. Ten sam ekra
 i w prawo między miejscami a folderem); Enter albo A: otwórz; Backspace albo B: folder wyżej; Esc albo ☰: powrót do
 gry. Teksty menu są po polsku, gdy system jest po polsku, a po angielsku w pozostałych przypadkach.
 
-Sterowanie: kliknięcie w okno włącza rozglądanie myszą (Esc je wyłącza, drugi Esc zamyka okno); W A S D albo
+Sterowanie: kliknięcie w okno włącza rozglądanie myszą, a lewy przycisk myszy (gdy rozglądanie jest włączone)
+albo Ctrl strzela (Esc wyłącza rozglądanie, drugi Esc zamyka okno); W A S D albo
 strzałki: ruch (strzałki w lewo i w prawo obracają, gdy mysz nie jest przechwycona); Shift: szybciej; Spacja:
 użycie przełącznika albo drzwi przed sobą; L: lampa na ramię albo gogle noktowizyjne; F: latanie przez
 ściany i z powrotem do chodzenia (w locie Spacja / E: w górę, C / Q: w dół); N / Page Down: następny poziom,
@@ -71,7 +72,7 @@ smartgun, jeśli ją masz); F5: zapis gry, F9: wczytanie zapisanej; O: menu z wy
 pełny ekran.
 
 Pad (także w przeglądarce): lewa gałka: ruch (jak mocno wychylona, tak szybko); prawa gałka: rozglądanie (wciśnięta:
-lampa / gogle); A: przełączniki
+lampa / gogle); prawy spust: strzał; A: przełączniki
 i drzwi (w locie: w górę); B: w locie w dół; X: następna broń; Y: latanie i chodzenie; LB / RB: poprzedni / następny
 poziom; lewy spust
 albo wciśnięta lewa gałka: szybciej; Back / Select: zapis i wczytanie gry; ☰ (Start): menu z wyborem kopii gry (w
@@ -143,6 +144,12 @@ zawsze — po śmierci misja zaczyna się od nowa z ekwipunkiem z jej początku.
 włącza lampę na ramię (60 s żółtego światła) albo gogle noktowizyjne (90 s niebiesko-zielonego światła; jak w oryginale,
 po zgaśnięciu zostawiają lekki odcień do końca poziomu). Poziom wybrany z listy (N i P, `--level`) gracz zaczyna jak w
 nowej grze: pełne zdrowie i pistolet z zapasowymi magazynkami.
+
+Broń w ręku (sprite'y z `GFX/MM9.B16`, `SHOTGUN.B16`, `PULSE.B16`, `FLAME.B16`, `SMART.B16`) widać na dole ekranu za
+panelami: strzela lewym przyciskiem myszy (przy rozglądaniu), klawiszem Ctrl albo prawym spustem pada, zużywa amunicję
+(karabin pulsacyjny strzela serią po 3 pociski), wywołuje krótki błysk wystrzału, automatycznie przeładowuje z zapasowych
+magazynków albo przełącza się na kolejną załadowaną broń (gdy skończy się cała amunicja, pistolet dostaje ostatni
+awaryjny nabój), a trafienie w komórkę z akcją wyzwalaną strzałem (`BY_SHOT`) ją uruchamia.
 
 Nad poziomem są panele gry (z `LANGUAGE/PNL0GFX?.BND`, w trzeciej sekcji `PNL1`): u góry po prawej zdrowie, pod
 nim ładunki (z karabinem pulsacyjnym w ręku: granaty), pancerz oraz pozostałe sekundy butów i hipo, na dole po lewej

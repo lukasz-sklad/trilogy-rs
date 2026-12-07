@@ -20,6 +20,7 @@ mod desktop {
     use trilogy_viewer::overlay::Overlay;
     use trilogy_viewer::render::Renderer;
     use trilogy_viewer::scene::Said;
+    use trilogy_viewer::weapons::WeaponState;
 
     /// What pictures without a window are drawn as.
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -381,8 +382,11 @@ mod desktop {
                 let countdown = mission
                     .and_then(campaign::time)
                     .map(|seconds| hud::Countdown::seconds(seconds - steps_on_level as f32 / 60.0));
+                let weapons = app::read_weapons(game);
+                let state = WeaponState::default();
                 hud.draw(
                     Some(hud::Status::of(&scene.inventory)),
+                    state.drawn(&weapons, scene.inventory.weapon),
                     countdown,
                     args.size,
                 )
