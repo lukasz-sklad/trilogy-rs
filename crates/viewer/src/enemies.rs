@@ -16,12 +16,16 @@ use trilogy_formats::psxt::PAGE_SIZE;
 use trilogy_formats::{bank, sprite};
 
 use crate::clock::Clock;
+use crate::hud::Blip;
 use crate::inventory::Inventory;
 use crate::scene::Vertex;
 use crate::walk;
 
 /// Enemy kinds are numbered `1..=14` (`16..=19` are steam/flame vents).
 pub const KINDS: usize = 14;
+
+/// Maximum detection range of the HUD motion tracker in world units (`0x3000 = 24` cells, `TRILOGY.EXE` at 0x61b41).
+pub const TRACKER_RANGE: f32 = 12_288.0;
 
 /// Maximum input size accepted for a single enemy `.B16` bank before indexing FORM chunks.
 const MAX_ENEMY_BANK: usize = 2 * 1024 * 1024;
@@ -1094,6 +1098,38 @@ impl Enemies {
             .count()
     }
 
+    /// Projects nearby living enemies onto the HUD motion tracker relative to `player` and camera axes
+    /// `ahead` (horizontal forward) and `right` (horizontal right). Dormant alien eggs (`kind == 1` in
+    /// `State::Idle`) are omitted as on the original engine (`TRILOGY.EXE` at 0x61ae8..0x61be0).
+    pub fn tracker_blips(&self, player: [f32; 3], ahead: [f32; 3], right: [f32; 3]) -> Vec<Blip> {
+        let mut blips: Vec<Blip> = Vec::new();
+        for enemy in self.items.iter().flatten() {
+            if !enemy.alive() || (enemy.kind == 1 && enemy.state == State::Idle) {
+                continue;
+            }
+            let dx = enemy.position[0] - player[0];
+            let dz = enemy.position[2] - player[2];
+            if dx.abs() > TRACKER_RANGE || dz.abs() > TRACKER_RANGE {
+                continue;
+            }
+            let fwd = dx * ahead[0] + dz * ahead[2];
+            let side = dx * right[0] + dz * right[2];
+            let nx = side / TRACKER_RANGE;
+            let ny = -fwd / TRACKER_RANGE;
+            if nx * nx + ny * ny > 1.0 {
+                continue;
+            }
+            let x = (nx * 36.0).round().clamp(-36.0, 36.0) as i8;
+            let y = (ny * 29.0).round().clamp(-29.0, 29.0) as i8;
+            let active = enemy.kind == 10
+                || matches!(enemy.state, State::Chase | State::Attack | State::Pain);
+            blips.push(Blip { x, y, active });
+        }
+        blips.sort_by_key(|b| (b.x, b.y, !b.active));
+        blips.dedup_by(|a, b| a.x == b.x && a.y == b.y);
+        blips
+    }
+
     /// Synchronizes grounded non-waiting enemies with the current floor height (such as active lifts).
     fn sync_floors(&mut self, grid: &Grid) -> bool {
         let mut changed = false;
@@ -1752,5 +1788,60 @@ mod tests {
         assert_eq!(enemies.items[0].as_ref().unwrap().position[1], 128.0);
         assert_eq!(vertices[0].position[1], 128.0);
         assert_eq!(vertices[2].position[1], 128.0 + 512.0);
+    }
+
+    #[test]
+    fn tracker_blips_projects_relative_contacts_and_filters_inactive_eggs() {
+        let grid = open_grid(64, 1);
+        let mut records = [
+            enemy_record(6, 32, 0, 1, 0),  // 0: active warrior
+            enemy_record(6, 32, 0, 1, 0),  // 1: active warrior to the right
+            enemy_record(1, 32, 0, 1, 0),  // 2: dormant egg (hidden in Idle)
+            enemy_record(10, 32, 0, 1, 0), // 3: colonist (always active on tracker)
+            enemy_record(6, 32, 0, 1, 1),  // 4: waiting enemy (hidden)
+            enemy_record(6, 32, 0, 1, 0),  // 5: dead enemy (hidden)
+            enemy_record(6, 63, 0, 1, 0),  // 6: beyond TRACKER_RANGE (hidden)
+        ];
+        records[6].bytes[1] = 63;
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut enemies = Enemies::new(
+            &records,
+            &grid,
+            EnemyAtlas::default(),
+            &mut vertices,
+            &mut indices,
+        );
+        // Position each test subject explicitly relative to origin player looking along +z (`ahead=[0,0,1], right=[-1,0,0]`).
+        enemies.items[0].as_mut().unwrap().position = [0.0, 0.0, 4096.0];
+        enemies.items[0].as_mut().unwrap().state = State::Chase;
+        enemies.items[1].as_mut().unwrap().position = [-4096.0, 0.0, 0.0];
+        enemies.items[2].as_mut().unwrap().position = [0.0, 0.0, 1024.0];
+        enemies.items[3].as_mut().unwrap().position = [0.0, 0.0, -4096.0];
+        enemies.items[5].as_mut().unwrap().position = [0.0, 0.0, 1024.0];
+        enemies.items[5].as_mut().unwrap().state = State::Dead;
+        enemies.items[6].as_mut().unwrap().position = [0.0, 0.0, TRACKER_RANGE + 512.0];
+
+        let blips = enemies.tracker_blips([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]);
+        assert_eq!(
+            blips,
+            vec![
+                Blip {
+                    x: 0,
+                    y: -10,
+                    active: true
+                },
+                Blip {
+                    x: 0,
+                    y: 10,
+                    active: true
+                },
+                Blip {
+                    x: 12,
+                    y: 0,
+                    active: false
+                },
+            ]
+        );
     }
 }
