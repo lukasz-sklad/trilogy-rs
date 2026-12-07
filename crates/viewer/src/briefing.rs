@@ -121,9 +121,9 @@ impl Briefing {
     pub fn run(&mut self, seconds: f32) {
         for _ in 0..self.clock.run(seconds) {
             self.phase = match self.phase {
-                Phase::Coming(ticks) if ticks + 1 >= DARK + COMING => Phase::Loading,
+                Phase::Coming(ticks) if up(ticks) => Phase::Loading,
                 Phase::Coming(ticks) => Phase::Coming(ticks + 1),
-                Phase::Going(ticks) if ticks + 1 >= GOING => Phase::Over,
+                Phase::Going(ticks) if gone(ticks) => Phase::Over,
                 Phase::Going(ticks) => Phase::Going(ticks + 1),
                 phase => phase,
             };
@@ -157,12 +157,8 @@ impl Briefing {
     /// [`GOING`].
     fn brightness(&self) -> f32 {
         match self.phase {
-            Phase::Coming(ticks) => {
-                ticks.saturating_sub(DARK - 1).min(COMING) as f32 / COMING as f32
-            }
-            Phase::Going(ticks) => (0..=ticks.min(GOING - 1))
-                .map(|step| (GOING - step) as f32 / GOING as f32)
-                .product(),
+            Phase::Coming(ticks) => coming(ticks),
+            Phase::Going(ticks) => going(ticks),
             Phase::Over => 0.0,
             Phase::Loading | Phase::Waiting => 1.0,
         }
@@ -198,15 +194,43 @@ impl Briefing {
                 writer.write(line(line::CONTINUE), CONTINUE_AT, Ink::Untinted);
             }
         }
-        let brightness = self.brightness();
-        if brightness < 1.0 {
-            for pixel in picture.pixels.as_chunks_mut::<4>().0 {
-                for value in &mut pixel[..3] {
-                    *value = (f32::from(*value) * brightness) as u8;
-                }
+        dim(&mut picture, self.brightness());
+        Some(picture)
+    }
+}
+
+/// How bright a screen of the game is `ticks` into coming up out of black (0x76700): dark for two frames, then up
+/// in five steps.
+pub(crate) fn coming(ticks: u32) -> f32 {
+    ticks.saturating_sub(DARK - 1).min(COMING) as f32 / COMING as f32
+}
+
+/// Whether a screen coming up out of black is up `ticks` into it.
+pub(crate) fn up(ticks: u32) -> bool {
+    ticks + 1 >= DARK + COMING
+}
+
+/// How bright a screen of the game is `ticks` into going to black (0x76740): 25 steps, each taking its share of
+/// what is left.
+pub(crate) fn going(ticks: u32) -> f32 {
+    (0..=ticks.min(GOING - 1))
+        .map(|step| (GOING - step) as f32 / GOING as f32)
+        .product()
+}
+
+/// Whether a screen going to black is black `ticks` into it.
+pub(crate) fn gone(ticks: u32) -> bool {
+    ticks + 1 >= GOING
+}
+
+/// Makes `picture` as bright as `brightness` says (1: as it is).
+pub(crate) fn dim(picture: &mut Picture, brightness: f32) {
+    if brightness < 1.0 {
+        for pixel in picture.pixels.as_chunks_mut::<4>().0 {
+            for value in &mut pixel[..3] {
+                *value = (f32::from(*value) * brightness) as u8;
             }
         }
-        Some(picture)
     }
 }
 
@@ -245,12 +269,13 @@ pub fn picture_file(mission: usize) -> &'static str {
     }
 }
 
-/// A chapter's picture as 320×240 RGBA: the first rectangle of each of its pages, side by side.
-pub fn picture(file: &psxt::TextureFile) -> Vec<[u8; 4]> {
+/// A picture over the whole screen as 320×240 RGBA: the first rectangle of each of `pages`, side by side (a
+/// chapter's picture: all the pages of its file).
+pub fn picture(pages: &[psxt::Page]) -> Vec<[u8; 4]> {
     let (width, height) = (hud::WIDTH as usize, hud::HEIGHT as usize);
     let mut pixels = vec![[0, 0, 0, 255]; width * height];
     let mut left = 0;
-    for page in &file.pages {
+    for page in pages {
         let Some(rect) = page.rects.first() else {
             continue;
         };
@@ -582,7 +607,7 @@ pub(crate) mod tests {
                 ),
             ],
         };
-        let pixels = picture(&file);
+        let pixels = picture(&file.pages);
         assert_eq!(pixels.len(), (hud::WIDTH * hud::HEIGHT) as usize);
         assert_eq!(
             &pixels[..5],

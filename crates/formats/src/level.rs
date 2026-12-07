@@ -128,6 +128,11 @@ impl Cell {
         .ok()
     }
 
+    /// The secret area the cell is part of, numbered from 1; 0 for none.
+    pub fn secret(&self) -> u8 {
+        self.0[5]
+    }
+
     /// The floor's height in world units.
     pub fn floor(&self) -> i32 {
         i32::from(self.0[11]) * 32

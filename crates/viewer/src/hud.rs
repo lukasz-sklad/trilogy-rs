@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use bytemuck::{Pod, Zeroable};
 use trilogy_formats::psxt;
 
-use crate::clock::Clock;
+use crate::clock::{Clock, TICKS};
 use crate::inventory::{Inventory, kind};
 use crate::logic::Said;
 
@@ -46,6 +46,8 @@ const ROWS_AT: [i32; 2] = [221, 57];
 const ROW_NUMBER_X: i32 = 281;
 const ROW_STEP: i32 = 15;
 const MESSAGE_AT: [i32; 2] = [16, 58];
+/// A bonus mission's countdown, in the small font (`TRILOGY.EXE` at 0x62d60).
+const COUNTDOWN_AT: [i32; 2] = [16, 19];
 
 /// The lights in the panels: one for each round in the weapon (to 22), one for each 5 of health (to 20).
 const HEALTH_A_LIGHT: u16 = 5;
@@ -54,6 +56,15 @@ const LIT: [u8; 4] = [32, 255, 32, 255];
 const UNLIT: [u8; 4] = [0, 0, 0, 255];
 /// The largest number shown: three digits.
 const MOST_SHOWN: u32 = 999;
+
+/// The countdown's inks (128 leaves a colour as it is): green, and with few seconds left red and yellow in turn,
+/// eight ticks each. The game takes their strength from its table of lights, as in full light.
+const COUNTDOWN_GREEN: [u8; 3] = [0, 0x80, 0];
+const COUNTDOWN_RED: [u8; 3] = [0x80, 0, 0];
+const COUNTDOWN_YELLOW: [u8; 3] = [0x80, 0x80, 0];
+const UNTINTED: [u8; 3] = [0x80; 3];
+const FEW_SECONDS: u32 = 17;
+const FLASH_TICKS: u32 = 8;
 
 /// The game's messages queued at most, the first shown, each for as many ticks as it has letters and this many
 /// more.
@@ -247,7 +258,12 @@ impl Picture {
 
     /// Draws rectangle `rect` of the art with its corner at `at`, its clear pixels left as they are. Returns how
     /// wide it is (0 when there is no such rectangle).
-    fn sprite(&mut self, art: &Art, rect: usize, [x, y]: [i32; 2]) -> i32 {
+    fn sprite(&mut self, art: &Art, rect: usize, at: [i32; 2]) -> i32 {
+        self.tinted(art, rect, at, UNTINTED)
+    }
+
+    /// Draws rectangle `rect` as [`Picture::sprite`] does, tinted by `ink` (128 for each leaves it as it is).
+    fn tinted(&mut self, art: &Art, rect: usize, [x, y]: [i32; 2], ink: [u8; 3]) -> i32 {
         let Some(r) = art.rects.get(rect) else {
             return 0;
         };
@@ -258,6 +274,11 @@ impl Picture {
                     usize::from(r.y) + usize::from(dy),
                 );
                 if colour[3] != 0 {
+                    let [r, g, b, a] = colour;
+                    let tint = |value: u8, by: u8| {
+                        (u16::from(value) * u16::from(by) / 0x80).min(255) as u8
+                    };
+                    let colour = [tint(r, ink[0]), tint(g, ink[1]), tint(b, ink[2]), a];
                     self.put(x + i32::from(dx), y + i32::from(dy), colour);
                 }
             }
@@ -274,16 +295,16 @@ impl Picture {
         }
     }
 
-    /// Writes `text` in the small font from `at`. Letters it does not have are written without their accents, or
-    /// left as a space.
-    fn text(&mut self, art: &Art, text: &str, [mut x, y]: [i32; 2]) {
+    /// Writes `text` in the small font from `at`, tinted by `ink`. Letters it does not have are written without
+    /// their accents, or left as a space.
+    fn text(&mut self, art: &Art, text: &str, [mut x, y]: [i32; 2], ink: [u8; 3]) {
         for letter in text.chars().map(plain) {
             let rect = FONT
                 .contains(&letter)
                 .then(|| FONT_FIRST_RECT + (letter as usize - *FONT.start() as usize))
                 .filter(|&rect| rect < art.rects.len());
             x += match rect {
-                Some(rect) => self.sprite(art, rect, [x, y]) - 1,
+                Some(rect) => self.tinted(art, rect, [x, y], ink) - 1,
                 None => SPACE,
             };
         }
@@ -333,12 +354,44 @@ pub struct Hud {
     drawn: Option<Drawn>,
 }
 
-/// What a picture shows: the panels' status, the message, and for what window.
+/// What a picture shows: the panels' status, the message, a bonus mission's countdown, and for what window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Drawn {
     status: Option<Status>,
     message: Option<String>,
+    countdown: Option<Countdown>,
     size: (u32, u32),
+}
+
+/// What a bonus mission's countdown shows (`TRILOGY.EXE` at 0x62d60): the seconds left in two digits, a second
+/// going once it is over; green, then from 17 seconds on red and yellow in turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Countdown {
+    digits: [u8; 2],
+    ink: [u8; 3],
+}
+
+impl Countdown {
+    /// With `ticks` of the game left.
+    pub fn new(ticks: u32) -> Self {
+        let seconds = ticks.div_ceil(TICKS as u32).min(99);
+        let ink = if seconds > FEW_SECONDS {
+            COUNTDOWN_GREEN
+        } else if ticks / FLASH_TICKS % 2 == 1 {
+            COUNTDOWN_YELLOW
+        } else {
+            COUNTDOWN_RED
+        };
+        Self {
+            digits: [b'0' + (seconds / 10) as u8, b'0' + (seconds % 10) as u8],
+            ink,
+        }
+    }
+
+    /// With `seconds` left.
+    pub fn seconds(seconds: f32) -> Self {
+        Self::new((seconds.max(0.0) * TICKS).ceil() as u32)
+    }
 }
 
 impl Hud {
@@ -388,12 +441,18 @@ impl Hud {
         }
     }
 
-    /// The picture for a window of `size`, with the panels showing `status` (none: no panels, as while flying),
-    /// unless it would be the one drawn last.
-    pub fn draw(&mut self, status: Option<Status>, size: (u32, u32)) -> Option<Picture> {
+    /// The picture for a window of `size`, with the panels showing `status` (none: no panels, as while flying) and
+    /// a bonus mission's `countdown`, unless it would be the one drawn last.
+    pub fn draw(
+        &mut self,
+        status: Option<Status>,
+        countdown: Option<Countdown>,
+        size: (u32, u32),
+    ) -> Option<Picture> {
         let drawn = Drawn {
             status,
             message: self.message().map(str::to_owned),
+            countdown,
             size,
         };
         if self.drawn.as_ref() == Some(&drawn) {
@@ -406,7 +465,12 @@ impl Hud {
             }
             if let Some(message) = &drawn.message {
                 let at = picture.at(MESSAGE_AT, false, false);
-                picture.text(art, message, at);
+                picture.text(art, message, at, UNTINTED);
+            }
+            if let Some(countdown) = countdown {
+                let at = picture.at(COUNTDOWN_AT, false, false);
+                let digits = String::from_utf8_lossy(&countdown.digits);
+                picture.text(art, &digits, at, countdown.ink);
             }
         }
         self.drawn = Some(drawn);
@@ -720,7 +784,9 @@ mod tests {
         let mut inventory = Inventory::default();
         inventory.rounds[0] = 2;
         inventory.health = 7;
-        let picture = hud.draw(Some(Status::of(&inventory)), (320, 240)).unwrap();
+        let picture = hud
+            .draw(Some(Status::of(&inventory)), None, (320, 240))
+            .unwrap();
         // Two rounds: the first two lights lit, the third not.
         let [x, y] = AMMUNITION_AT.map(|v| v as u32);
         assert_eq!(pixel(&picture, x + 1, y + 2), LIT);
@@ -732,10 +798,16 @@ mod tests {
         assert_eq!(pixel(&picture, x + 1, y + 2), LIT);
         assert_eq!(pixel(&picture, x + 3, y + 2), UNLIT);
         // The same again: nothing new to draw; a bigger window: drawn anew.
-        assert!(hud.draw(Some(Status::of(&inventory)), (320, 240)).is_none());
-        assert!(hud.draw(Some(Status::of(&inventory)), (640, 480)).is_some());
+        assert!(
+            hud.draw(Some(Status::of(&inventory)), None, (320, 240))
+                .is_none()
+        );
+        assert!(
+            hud.draw(Some(Status::of(&inventory)), None, (640, 480))
+                .is_some()
+        );
         // Without panels: clear.
-        let picture = hud.draw(None, (320, 240)).unwrap();
+        let picture = hud.draw(None, None, (320, 240)).unwrap();
         assert!(picture.pixels.iter().all(|&byte| byte == 0));
     }
 
@@ -780,13 +852,53 @@ mod tests {
         lines[line::BATTERY_REQUIRED] = "Ab 1".into();
         let mut hud = Hud::new(Some(art()), lines);
         hud.say(Said::NeedsBattery);
-        let picture = hud.draw(None, (320, 240)).unwrap();
+        let picture = hud.draw(None, None, (320, 240)).unwrap();
         let [x, y] = MESSAGE_AT.map(|v| v as u32);
         // A, b (1 apart: they overlap by a pixel), a space of 4, then 1.
         let written: Vec<u32> = (x..x + 12)
             .filter(|&column| pixel(&picture, column, y)[3] != 0)
             .collect();
         assert_eq!(written, [x, x + 1, x + 2, x + 6, x + 7]);
+    }
+
+    #[test]
+    fn a_bonus_mission_counts_down_in_green_then_in_red_and_yellow() {
+        // A second goes once it is over.
+        let digits = |ticks| Countdown::new(ticks).digits;
+        assert_eq!(digits(1800), *b"60");
+        assert_eq!(digits(1771), *b"60");
+        assert_eq!(digits(1770), *b"59");
+        assert_eq!(digits(1), *b"01");
+        assert_eq!(digits(0), *b"00");
+        assert_eq!(Countdown::seconds(9.5).digits, *b"10");
+        // From 17 seconds on, red and yellow in turn, eight ticks each.
+        let inks = [511, 510, 503, 495].map(|ticks| Countdown::new(ticks).ink);
+        assert_eq!(
+            inks,
+            [
+                COUNTDOWN_GREEN,
+                COUNTDOWN_YELLOW,
+                COUNTDOWN_RED,
+                COUNTDOWN_YELLOW
+            ]
+        );
+    }
+
+    #[test]
+    fn the_countdown_is_written_in_the_small_font_at_the_top_left() {
+        let mut hud = Hud::new(Some(art()), Vec::new());
+        let picture = hud
+            .draw(None, Some(Countdown::new(1800)), (320, 240))
+            .unwrap();
+        let [x, y] = COUNTDOWN_AT.map(|v| v as u32);
+        // Two digits a pixel apart (they overlap by one), white ones tinted green.
+        assert_eq!(pixel(&picture, x, y), [0, 255, 0, 255]);
+        assert_eq!(pixel(&picture, x + 2, y), [0, 255, 0, 255]);
+        assert_eq!(pixel(&picture, x + 3, y)[3], 0);
+        // The same second is not drawn again; the next one is.
+        let size = (320, 240);
+        assert!(hud.draw(None, Some(Countdown::new(1790)), size).is_none());
+        assert!(hud.draw(None, Some(Countdown::new(1770)), size).is_some());
     }
 
     #[test]
