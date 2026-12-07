@@ -2288,9 +2288,15 @@ impl App {
                             .drawn(&viewer.weapons_art, viewer.scene.inventory.weapon)
                     })
                     .flatten();
+                let blips = viewer.scene.enemies.tracker_blips(
+                    viewer.camera.position.to_array(),
+                    viewer.camera.ahead().to_array(),
+                    viewer.camera.right(),
+                );
                 viewer.hud.draw(
                     Some(hud::Status::of(&viewer.scene.inventory)),
                     weapon,
+                    Some(&blips),
                     countdown,
                     size,
                 )

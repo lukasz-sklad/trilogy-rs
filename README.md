@@ -160,13 +160,14 @@ zera — animację śmierci i doliczenie zabójstwa do wyniku oraz celów misji.
 
 Nad poziomem są panele gry (z `LANGUAGE/PNL0GFX?.BND`, w trzeciej sekcji `PNL1`): u góry po prawej zdrowie, pod
 nim ładunki (z karabinem pulsacyjnym w ręku: granaty), pancerz oraz pozostałe sekundy butów i hipo, na dole po lewej
-amunicja broni w ręku (z
-zapasowymi magazynkami). Obraz ma rozmiar ekranu gry, 320×240, powiększony o całe piksele tyle razy, ile mieści
+amunicja broni w ręku (z zapasowymi magazynkami), a na dole po prawej wykrywacz ruchu z falą skanowania i pobliskimi
+żywymi wrogami (jaśniejsze punkty dla poruszających się przeciwników i kolonistów, cichsze dla stojących; uśpione jaja
+nie dają sygnału). Obraz ma rozmiar ekranu gry, 320×240, powiększony o całe piksele tyle razy, ile mieści
 wysokość okna; to, co z lewej, trzyma się lewej krawędzi, a to, co z prawej, prawej. Komunikaty, które gra pokazuje
 (co się podniosło, że przełącznik potrzebuje baterii, że zamek drzwi dostał naciśnięcie albo drzwi się otwierają),
 są na ekranie jej słowami i jej czcionką, w języku plików kopii (systemu, jeśli kopia go ma, inaczej po angielsku),
 po kolei, do czterech naraz. Resztę (np. że drzwi otwiera tylko przełącznik) przeglądarka pisze po angielsku do
-terminala albo konsoli przeglądarki. Kolor świateł w panelach jest na razie nasz. Wykrywacz ruchu przyjdzie z wrogami.
+terminala albo konsoli przeglądarki. Kolor świateł w panelach jest na razie nasz.
 
 Ściany mają światła z tablicy poziomu: kolor, w jakim gra cieniuje teksturę (128 zostawia ją bez zmian, 255 prawie
 podwaja), w trybie 4 osobny dla każdego narożnika. Część świateł miga: na przemian w zapisanych odstępach, losowo

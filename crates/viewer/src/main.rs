@@ -386,9 +386,15 @@ mod desktop {
                     .map(|seconds| hud::Countdown::seconds(seconds - steps_on_level as f32 / 60.0));
                 let weapons = app::read_weapon(game, scene.inventory.weapon);
                 let state = WeaponState::default();
+                let blips = scene.enemies.tracker_blips(
+                    camera.position.to_array(),
+                    camera.ahead().to_array(),
+                    camera.right(),
+                );
                 hud.draw(
                     Some(hud::Status::of(&scene.inventory)),
                     state.drawn(&weapons, scene.inventory.weapon),
+                    Some(&blips),
                     countdown,
                     args.size,
                 )

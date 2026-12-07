@@ -29,6 +29,8 @@ const ARMOUR_NAME: usize = 176;
 const HYPO_NAME: usize = 177;
 const GRENADES_NAME: usize = 201;
 const BOOTS_NAME: usize = 202;
+const TRACKER_BAR: usize = 203;
+const TRACKER_FIRST: usize = 205;
 const SMALL_DIGITS: usize = 39;
 const LARGE_DIGITS: usize = 130;
 /// The small font: character `c` is rectangle `c - 9`, from `!` to `z`. A space is 4 wide; letters overlap by a
@@ -51,6 +53,16 @@ const ROW_STEP: i32 = 15;
 const MESSAGE_AT: [i32; 2] = [16, 58];
 /// A bonus mission's countdown, in the small font (`TRILOGY.EXE` at 0x62d60).
 const COUNTDOWN_AT: [i32; 2] = [16, 19];
+/// The motion tracker on the bottom right (`TRILOGY.EXE` at 0x61ca3..0x620ad): top/bottom bezel bars and
+/// four mirrored 40×32 quadrants centred at `(264, 192)`.
+const TRACKER_TOP_BAR_AT: [i32; 2] = [223, 155];
+const TRACKER_AT: [i32; 2] = [224, 160];
+const TRACKER_BOTTOM_BAR_AT: [i32; 2] = [223, 224];
+const TRACKER_HALF_W: i32 = 40;
+const TRACKER_HALF_H: i32 = 32;
+const TRACKER_PAUSE: u8 = 32;
+const BLIP_ACTIVE: [u8; 4] = [232, 255, 232, 255];
+const BLIP_IDLE: [u8; 4] = [96, 236, 96, 255];
 
 /// The lights in the panels: one for each round in the weapon (to 22), one for each 5 of health (to 20).
 const HEALTH_A_LIGHT: u16 = 5;
@@ -269,6 +281,35 @@ impl Picture {
         self.tinted(art, rect, at, UNTINTED)
     }
 
+    /// Draws rectangle `rect` with optional horizontal (`flip_x`) and vertical (`flip_y`) mirroring.
+    fn sprite_flipped(
+        &mut self,
+        art: &Art,
+        rect: usize,
+        [x, y]: [i32; 2],
+        flip_x: bool,
+        flip_y: bool,
+    ) {
+        let Some(r) = art.rects.get(rect) else {
+            return;
+        };
+        let w = i32::from(r.width);
+        let h = i32::from(r.height);
+        for dy in 0..h {
+            let sy = if flip_y { h - 1 - dy } else { dy };
+            for dx in 0..w {
+                let sx = if flip_x { w - 1 - dx } else { dx };
+                let colour = art.colour(
+                    usize::from(r.x) + sx as usize,
+                    usize::from(r.y) + sy as usize,
+                );
+                if colour[3] != 0 {
+                    self.put(x + dx, y + dy, colour);
+                }
+            }
+        }
+    }
+
     /// Draws an RGBA sprite (such as a weapon frame) with its corner at `[x, y]`, skipping clear pixels.
     fn sprite_rgba(&mut self, sprite: &Sprite, [x, y]: [i32; 2]) {
         for dy in 0..sprite.height {
@@ -361,6 +402,53 @@ fn plain(letter: char) -> char {
     }
 }
 
+/// One enemy contact on the motion tracker, in pixels relative to the tracker's centre (`(0, 0)`):
+/// `+x` right, `+y` down (`-y` straight ahead), and `active` when moving/alerted (or a colonist).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blip {
+    pub x: i8,
+    pub y: i8,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackerKey {
+    frame: u8,
+    blips: Vec<Blip>,
+}
+
+/// Motion tracker sweep wave state machine (`TRILOGY.EXE` at 0x619d0..0x61a4a): stepped every 15 Hz across
+/// 8 expansion frames with a short inter-frame hold and a 32-step pause between sweeps.
+#[derive(Debug, Clone, Copy, Default)]
+struct TrackerSweep {
+    odd: bool,
+    frame: u8,
+    hold: u8,
+    pause: u8,
+}
+
+impl TrackerSweep {
+    fn step(&mut self) {
+        self.odd = !self.odd;
+        if !self.odd {
+            return;
+        }
+        if self.pause > 0 {
+            self.pause -= 1;
+            return;
+        }
+        if self.hold > 0 {
+            self.hold -= 1;
+            return;
+        }
+        self.frame = (self.frame + 1) & 7;
+        self.hold = 1;
+        if self.frame == 0 {
+            self.pause = TRACKER_PAUSE;
+        }
+    }
+}
+
 /// The panels and the game's messages.
 #[derive(Debug, Clone, Default)]
 pub struct Hud {
@@ -368,17 +456,19 @@ pub struct Hud {
     /// The game's string table, in the language of the copy's files.
     lines: Vec<String>,
     messages: VecDeque<Message>,
+    sweep: TrackerSweep,
     clock: Clock,
     /// What the last picture showed, and for what window.
     drawn: Option<Drawn>,
 }
 
-/// What a picture shows: the panels' status, the weapon sprite, the message, a bonus mission's countdown, and
-/// for what window.
+/// What a picture shows: the panels' status, the weapon sprite, the motion tracker, the message, a bonus
+/// mission's countdown, and for what window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Drawn {
     status: Option<Status>,
     weapon: Option<WeaponKey>,
+    tracker: Option<TrackerKey>,
     message: Option<String>,
     countdown: Option<Countdown>,
     size: (u32, u32),
@@ -449,11 +539,12 @@ impl Hud {
         self.messages.front().map(|message| message.text.as_str())
     }
 
-    /// Runs the messages on by `seconds`: the one shown goes once its time is up, and the next is shown.
+    /// Runs the messages and motion tracker sweep on by `seconds`.
     pub fn update(&mut self, seconds: f32) {
         for _ in 0..self.clock.run(seconds) {
+            self.sweep.step();
             let Some(shown) = self.messages.front_mut() else {
-                return;
+                continue;
             };
             shown.ticks += 1;
             if shown.ticks >= shown.text.chars().count() as u32 + MESSAGE_TICKS {
@@ -463,17 +554,24 @@ impl Hud {
     }
 
     /// The picture for a window of `size`, with the panels showing `status` (none: no panels, as while flying),
-    /// the `weapon` in hand behind them, and a bonus mission's `countdown`, unless it would be the one drawn last.
+    /// the `weapon` in hand behind them, optional motion tracker `blips`, and a bonus mission's `countdown`,
+    /// unless it would be the one drawn last.
     pub fn draw(
         &mut self,
         status: Option<Status>,
         weapon: Option<DrawnWeapon<'_>>,
+        tracker: Option<&[Blip]>,
         countdown: Option<Countdown>,
         size: (u32, u32),
     ) -> Option<Picture> {
+        let tracker_key = status.and(tracker).map(|blips| TrackerKey {
+            frame: self.sweep.frame,
+            blips: blips.to_vec(),
+        });
         let drawn = Drawn {
             status,
             weapon: weapon.filter(|_| status.is_some()).map(|w| w.key),
+            tracker: tracker_key,
             message: self.message().map(str::to_owned),
             countdown,
             size,
@@ -494,6 +592,9 @@ impl Hud {
         if let Some(art) = &self.art {
             if let Some(status) = status {
                 panels(&mut picture, art, status);
+            }
+            if let Some(tracker) = &drawn.tracker {
+                draw_tracker(&mut picture, art, tracker.frame, &tracker.blips);
             }
             if let Some(message) = &drawn.message {
                 let at = picture.at(MESSAGE_AT, false, false);
@@ -540,6 +641,49 @@ fn panels(picture: &mut Picture, art: &Art, status: Status) {
         let at = picture.at([ROW_NUMBER_X, row], true, false);
         picture.number(art, SMALL_DIGITS, u32::from(count), at);
         row += ROW_STEP;
+    }
+}
+
+/// Draws the motion tracker bezel, 4-quadrant sweep wave, and enemy blips on the bottom right.
+fn draw_tracker(picture: &mut Picture, art: &Art, frame: u8, blips: &[Blip]) {
+    let rect = TRACKER_FIRST + usize::from(frame & 7);
+    if rect >= art.rects.len() || TRACKER_BAR >= art.rects.len() {
+        return;
+    }
+    let top_bar = picture.at(TRACKER_TOP_BAR_AT, true, true);
+    picture.sprite_flipped(art, TRACKER_BAR, top_bar, false, true);
+    let bottom_bar = picture.at(TRACKER_BOTTOM_BAR_AT, true, true);
+    picture.sprite_flipped(art, TRACKER_BAR, bottom_bar, false, false);
+
+    let [x0, y0] = picture.at(TRACKER_AT, true, true);
+    picture.sprite_flipped(art, rect, [x0, y0], false, false);
+    picture.sprite_flipped(art, rect, [x0 + TRACKER_HALF_W, y0], true, false);
+    picture.sprite_flipped(art, rect, [x0, y0 + TRACKER_HALF_H], false, true);
+    picture.sprite_flipped(
+        art,
+        rect,
+        [x0 + TRACKER_HALF_W, y0 + TRACKER_HALF_H],
+        true,
+        true,
+    );
+
+    let cx = x0 + TRACKER_HALF_W;
+    let cy = y0 + TRACKER_HALF_H;
+    let max_x = x0 + TRACKER_HALF_W * 2;
+    let max_y = y0 + TRACKER_HALF_H * 2;
+    for blip in blips {
+        let colour = if blip.active { BLIP_ACTIVE } else { BLIP_IDLE };
+        let bx = cx + i32::from(blip.x) - 1;
+        let by = cy + i32::from(blip.y) - 1;
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let px = bx + dx;
+                let py = by + dy;
+                if (x0..max_x).contains(&px) && (y0..max_y).contains(&py) {
+                    picture.put(px, py, colour);
+                }
+            }
+        }
     }
 }
 
@@ -822,7 +966,7 @@ mod tests {
         inventory.rounds[0] = 2;
         inventory.health = 7;
         let picture = hud
-            .draw(Some(Status::of(&inventory)), None, None, (320, 240))
+            .draw(Some(Status::of(&inventory)), None, None, None, (320, 240))
             .unwrap();
         // Two rounds: the first two lights lit, the third not.
         let [x, y] = AMMUNITION_AT.map(|v| v as u32);
@@ -836,15 +980,15 @@ mod tests {
         assert_eq!(pixel(&picture, x + 3, y + 2), UNLIT);
         // The same again: nothing new to draw; a bigger window: drawn anew.
         assert!(
-            hud.draw(Some(Status::of(&inventory)), None, None, (320, 240))
+            hud.draw(Some(Status::of(&inventory)), None, None, None, (320, 240))
                 .is_none()
         );
         assert!(
-            hud.draw(Some(Status::of(&inventory)), None, None, (640, 480))
+            hud.draw(Some(Status::of(&inventory)), None, None, None, (640, 480))
                 .is_some()
         );
         // Without panels: clear.
-        let picture = hud.draw(None, None, None, (320, 240)).unwrap();
+        let picture = hud.draw(None, None, None, None, (320, 240)).unwrap();
         assert!(picture.pixels.iter().all(|&byte| byte == 0));
     }
 
@@ -889,7 +1033,7 @@ mod tests {
         lines[line::BATTERY_REQUIRED] = "Ab 1".into();
         let mut hud = Hud::new(Some(art()), lines);
         hud.say(Said::NeedsBattery);
-        let picture = hud.draw(None, None, None, (320, 240)).unwrap();
+        let picture = hud.draw(None, None, None, None, (320, 240)).unwrap();
         let [x, y] = MESSAGE_AT.map(|v| v as u32);
         // A, b (1 apart: they overlap by a pixel), a space of 4, then 1.
         let written: Vec<u32> = (x..x + 12)
@@ -925,7 +1069,7 @@ mod tests {
     fn the_countdown_is_written_in_the_small_font_at_the_top_left() {
         let mut hud = Hud::new(Some(art()), Vec::new());
         let picture = hud
-            .draw(None, None, Some(Countdown::new(1800)), (320, 240))
+            .draw(None, None, None, Some(Countdown::new(1800)), (320, 240))
             .unwrap();
         let [x, y] = COUNTDOWN_AT.map(|v| v as u32);
         // Two digits a pixel apart (they overlap by one), white ones tinted green.
@@ -935,11 +1079,11 @@ mod tests {
         // The same second is not drawn again; the next one is.
         let size = (320, 240);
         assert!(
-            hud.draw(None, None, Some(Countdown::new(1790)), size)
+            hud.draw(None, None, None, Some(Countdown::new(1790)), size)
                 .is_none()
         );
         assert!(
-            hud.draw(None, None, Some(Countdown::new(1770)), size)
+            hud.draw(None, None, None, Some(Countdown::new(1770)), size)
                 .is_some()
         );
     }
@@ -976,7 +1120,7 @@ mod tests {
             ..Default::default()
         };
         let picture = hud
-            .draw(Some(Status::of(&inventory)), None, None, (320, 240))
+            .draw(Some(Status::of(&inventory)), None, None, None, (320, 240))
             .unwrap();
         // Armour at row 0 (y = 57), boots at row 1 (y = 72), hypo at row 2 (y = 87).
         let x = ROWS_AT[0] as u32;
@@ -990,7 +1134,7 @@ mod tests {
         inventory.boots = 0;
         inventory.hypo = 0;
         let picture = hud
-            .draw(Some(Status::of(&inventory)), None, None, (320, 240))
+            .draw(Some(Status::of(&inventory)), None, None, None, (320, 240))
             .unwrap();
         assert_ne!(pixel(&picture, x, ROWS_AT[1] as u32)[3], 0);
         assert_eq!(pixel(&picture, x, (ROWS_AT[1] + ROW_STEP) as u32)[3], 0);
@@ -1013,13 +1157,25 @@ mod tests {
             key: (0, crate::weapons::Mode::Idle, 0, 0, 0),
         };
         let picture = hud
-            .draw(Some(Status::of(&inventory)), Some(drawn), None, (320, 240))
+            .draw(
+                Some(Status::of(&inventory)),
+                Some(drawn),
+                None,
+                None,
+                (320, 240),
+            )
             .unwrap();
         assert_eq!(pixel(&picture, 158, 236), [200, 100, 50, 255]);
         // Same weapon key: nothing new to draw.
         assert!(
-            hud.draw(Some(Status::of(&inventory)), Some(drawn), None, (320, 240))
-                .is_none()
+            hud.draw(
+                Some(Status::of(&inventory)),
+                Some(drawn),
+                None,
+                None,
+                (320, 240),
+            )
+            .is_none()
         );
         // Changed offset: drawn anew.
         let moved = DrawnWeapon {
@@ -1028,8 +1184,86 @@ mod tests {
             ..drawn
         };
         assert!(
-            hud.draw(Some(Status::of(&inventory)), Some(moved), None, (320, 240))
-                .is_some()
+            hud.draw(
+                Some(Status::of(&inventory)),
+                Some(moved),
+                None,
+                None,
+                (320, 240),
+            )
+            .is_some()
         );
+    }
+
+    #[test]
+    fn motion_tracker_draws_quadrants_bezels_blips_and_advances_sweep() {
+        let mut base = art();
+        // Mark bezel bar (82×5 at (30, 0), bottom row bright only in column 1 so flip_y is observable)
+        // and quadrant frame templates at (0..10, 40..44) inside a 256×256 page.
+        base.rects[TRACKER_BAR] = psxt::Rect {
+            x: 30,
+            y: 0,
+            width: 82,
+            height: 5,
+            palette: 0,
+        };
+        base.pixels[4 * psxt::PAGE_SIZE + 31] = [10, 200, 10, 255];
+
+        // Put a distinct corner pixel at (0, 0) of each tracker quadrant rect so mirroring across all 4 quadrants is verified.
+        for frame in 0..8u8 {
+            let x = 40 + (frame as usize % 4) * 42;
+            let y = 10 + (frame as usize / 4) * 34;
+            base.pixels[y * psxt::PAGE_SIZE + x] = [0, 40 + frame * 10, 0, 255];
+            let idx = TRACKER_FIRST + usize::from(frame);
+            base.rects[idx] = psxt::Rect {
+                x: x as u8,
+                y: y as u8,
+                width: TRACKER_HALF_W as u16,
+                height: TRACKER_HALF_H as u16,
+                palette: 0,
+            };
+        }
+
+        let mut hud = Hud::new(Some(base), Vec::new());
+        let status = Some(Status::of(&Inventory::default()));
+        let blips = [
+            Blip {
+                x: 0,
+                y: -10,
+                active: true,
+            },
+            Blip {
+                x: 10,
+                y: 0,
+                active: false,
+            },
+        ];
+
+        let picture = hud
+            .draw(status, None, Some(&blips), None, (320, 240))
+            .unwrap();
+        // Top bezel is flipped vertically (row 4 maps to y=155); bottom bezel is unflipped (row 4 maps to y=228).
+        assert_eq!(pixel(&picture, 224, 155), [10, 200, 10, 255]);
+        assert_eq!(pixel(&picture, 224, 228), [10, 200, 10, 255]);
+        // Mirrored quadrant outer corners all sample local (0, 0) of frame 0 ([0, 40, 0, 255]).
+        assert_eq!(pixel(&picture, 224, 160), [0, 40, 0, 255]);
+        assert_eq!(pixel(&picture, 303, 160), [0, 40, 0, 255]);
+        assert_eq!(pixel(&picture, 224, 223), [0, 40, 0, 255]);
+        assert_eq!(pixel(&picture, 303, 223), [0, 40, 0, 255]);
+        // Blips around tracker centre (264, 192).
+        assert_eq!(pixel(&picture, 263, 181), BLIP_ACTIVE);
+        assert_eq!(pixel(&picture, 264, 182), BLIP_ACTIVE);
+        assert_eq!(pixel(&picture, 273, 191), BLIP_IDLE);
+        // Same state does not redraw.
+        assert!(
+            hud.draw(status, None, Some(&blips), None, (320, 240))
+                .is_none()
+        );
+        // Stepping 1/15 s (2 ticks at 30 Hz) updates the sweep frame (frame 0 -> frame 1) even without queued messages.
+        hud.update(1.0 / 15.0);
+        let next = hud
+            .draw(status, None, Some(&blips), None, (320, 240))
+            .unwrap();
+        assert_eq!(pixel(&next, 224, 160), [0, 50, 0, 255]);
     }
 }
