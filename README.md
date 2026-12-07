@@ -113,14 +113,14 @@ identyfikatory, które wypadają tylko ze skrzyń i z wrogów), liczą się jako
 Po misji gra pokazuje ocenę, jak na PC: na tle menu (`GFX/LOGOSGFX.BND`) trzy wiersze, czyli zabici obcy, odkryte
 sekretne miejsca i wykonana część misji, każdy z procentem liczonym w górę i paskiem w barwach od czerwieni do
 zieleni (czcionka i ramka paska z `GFX/FONT1GFX.BND`, barwy z `PALS/NEWFONT.PAL`, napisy z tabeli tekstów gry).
-Gdy wszystko się doliczy, dowolny klawisz albo przycisk pada prowadzi dalej. Sekretne miejsce odkrywa się, wchodząc
-na nie. Dopóki nie ma strzelania, obcych jest 0%. Po misjach dodatkowych i kilku innych, po których gra nie
-ocenia, oceny nie ma.
+Gdy wszystko się doliczy, dowolny klawisz albo przycisk pada prowadzi dalej (poza Esc, F11, Alt+Enter i ☰, które
+robią to, co zwykle). Sekretne miejsce odkrywa się, wchodząc na nie. Dopóki nie ma strzelania, obcych jest 0%. Po
+misjach dodatkowych i kilku innych, po których gra nie ocenia, oceny nie ma.
 
 Przed każdą misją kampanii jest odprawa, jak w grze na PC: obraz rozdziału (`GFX/COLONY.BND`, `PRISHOLD.BND`,
 `BONESHIP.BND`), nagłówki z tabeli tekstów gry i tekst misji z `LANGUAGE/MISSION?.TXT` w języku paneli, pisany ich
-małą czcionką. Poziom wczytuje się pod odprawą; potem dowolny klawisz albo przycisk pada zaczyna misję. Odprawy nie
-ma przy przełączaniu poziomów (N/P) ani przy starcie od razu w wybranej komórce.
+małą czcionką. Poziom wczytuje się pod odprawą; potem dowolny klawisz albo przycisk pada (poza tymi samymi) zaczyna
+misję. Odprawy nie ma przy przełączaniu poziomów (N/P) ani przy starcie od razu w wybranej komórce.
 
 Grę zapisuje się jak na PC, w dziesięciu miejscach (F5 albo Back / Select na padzie; F9 od razu do wczytywania).
 Zapis zachowuje misję, w której jesteś, i to, co niesiesz (zdrowie, pancerz, broń z amunicją, granaty, ładunki); po

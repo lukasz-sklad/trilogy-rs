@@ -247,8 +247,10 @@ mod desktop {
                     hud.say(said);
                 }
             };
-            // Steps of a 60th: a part step at the end is left out.
+            // Steps of a 60th: a part step at the end is left out. As in the window, each moves the player first,
+            // then runs what is where they are now (so the last step's cell counts too).
             for _ in 0..(seconds.clamp(0.0, 600.0) * 60.0) as usize {
+                camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
                 scene.update(tick);
                 hud.update(tick);
                 // What the player is told, once each time it changes.
@@ -296,10 +298,7 @@ mod desktop {
                     break;
                 }
                 camera.move_doors_and_lifts(scene, tick, |_, _| {});
-                camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
             }
-            // Where the last step ended too (on the level the walk ended on).
-            tell(scene.pick_up(camera.feet()), hud);
         }
         scene.sort_see_through(camera.position.to_array());
         let mut renderer = Renderer::new(&offscreen.device, FORMAT);
