@@ -79,6 +79,18 @@ fn config_folder() -> Option<PathBuf> {
         .or_else(|| home().map(|home| home.join(".config")));
 }
 
+/// Where programs keep what they make for their user (saved games): the application data folder on Windows, else
+/// `$XDG_DATA_HOME` or `~/.local/share`.
+pub fn data_folder() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    return std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home().map(|home| home.join(".local").join("share")));
+}
+
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))

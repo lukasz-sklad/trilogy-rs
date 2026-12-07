@@ -2,10 +2,11 @@
 //! what the keys do. Any number of pads may be connected; they all count.
 //!
 //! A: open a door, send a lift (flying: up); B: down when flying; Y: fly or walk; LB / RB: the level before or the
-//! next; left trigger or the left stick pressed: faster; Back / Select: back to the start; Start (☰): the menu, where
-//! another copy of the game is chosen (in the browser: full screen). The D-pad works as the arrow keys: up and down
-//! move, left and right turn (as a Steam controller's D-pad does where it types arrows, without Steam). In the menu
-//! the D-pad or the left stick chooses, A opens, B goes up a folder and ☰ goes back to the game.
+//! next; left trigger or the left stick pressed: faster; Back / Select: the screen where games are saved and loaded;
+//! Start (☰): the menu, where another copy of the game is chosen (in the browser: full screen). The D-pad works as
+//! the arrow keys: up and down move, left and right turn (as a Steam controller's D-pad does where it types arrows,
+//! without Steam). In the menu the D-pad or the left stick chooses, A opens, B goes up a folder and ☰ goes back to
+//! the game; on the screen where games are saved the D-pad chooses, A saves or loads and B or Back / Select closes.
 
 use gilrs::{Axis, Button, EventType, Gamepad, Gilrs};
 
@@ -30,6 +31,9 @@ pub enum Action {
     PreviousLevel,
     /// Back to the level's start.
     Reset,
+    /// The screen where the game is saved, or where a saved one is loaded.
+    Save,
+    Load,
     Fullscreen,
     /// The menu, where a copy of the game is chosen.
     Menu,
@@ -158,7 +162,7 @@ pub fn action(button: Button) -> Option<Action> {
         Button::West => Some(Action::NextWeapon),
         Button::RightTrigger => Some(Action::NextLevel),
         Button::LeftTrigger => Some(Action::PreviousLevel),
-        Button::Select => Some(Action::Reset),
+        Button::Select => Some(Action::Save),
         Button::Start => Some(Action::Menu),
         _ => None,
     }
@@ -252,7 +256,7 @@ mod tests {
         assert_eq!(action(Button::West), Some(Action::NextWeapon));
         assert_eq!(action(Button::RightTrigger), Some(Action::NextLevel));
         assert_eq!(action(Button::LeftTrigger), Some(Action::PreviousLevel));
-        assert_eq!(action(Button::Select), Some(Action::Reset));
+        assert_eq!(action(Button::Select), Some(Action::Save));
         assert_eq!(action(Button::Start), Some(Action::Menu));
         // Held, not pressed once: B (down), the triggers (faster), the D-pad; and the Guide button belongs to Steam.
         assert_eq!(action(Button::East), None);

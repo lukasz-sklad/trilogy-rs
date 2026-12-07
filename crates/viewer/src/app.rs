@@ -35,6 +35,7 @@ use crate::logic::Said;
 use crate::overlay::Overlay;
 use crate::pad::{Action, PadInput, Pads};
 use crate::render::Renderer;
+use crate::saves::{self, Chosen};
 use crate::scene::{self, Scene};
 use crate::walk;
 
@@ -389,6 +390,19 @@ pub fn read_briefing(game: &mut GameData, campaign: &Campaign, path: &str) -> Op
     Some(Briefing::new(art, picture, text, lines))
 }
 
+/// The screen where games are saved (else loaded) at level `path` ([`crate::saves`]): in the panels' small font,
+/// with the game's lines. `None` when the copy has no font to write it with.
+pub fn read_saves(game: &mut GameData, path: &str, saving: bool) -> Option<saves::Screen> {
+    let Some((Some(art), letter)) = read_panels(game, path) else {
+        note("no font for the saved games");
+        return None;
+    };
+    let lines = read_strings(game, letter)
+        .map(|data| data.split(|&b| b == 0).map(<[u8]>::to_vec).collect())
+        .unwrap_or_default();
+    Some(saves::Screen::new(art, lines, saves::names(), saving))
+}
+
 /// The missions in order, from the headings of the copy's briefings (`LANGUAGE/MISSION?.TXT`): those in the
 /// system's language, else in English, else in another language (the French ones have no headings), the first with
 /// all the missions (a mission's place says what it asks); without, the one with the most. Without any, exits lead
@@ -646,6 +660,14 @@ async fn connect(window: Arc<Window>) -> Result<Gpu> {
     })
 }
 
+/// A mission about to start: its level, what the player carries into it, and the game's settings a loaded game
+/// brings (taken once the level is open).
+struct Next {
+    index: usize,
+    inventory: Inventory,
+    settings: Option<u8>,
+}
+
 /// A copy of the game, and the level of it shown.
 struct Viewer {
     game: GameData,
@@ -680,8 +702,12 @@ struct Viewer {
     begun: bool,
     /// The briefing of the mission about to begin, while it is shown: the level waits for it.
     briefing: Option<Briefing>,
-    /// The level the briefing is before, and what the player has in it, while it is still to be loaded.
-    next: Option<(usize, Option<Inventory>)>,
+    /// The mission the briefing is before, while its level is still to be loaded.
+    next: Option<Next>,
+    /// The screen where games are saved and loaded, while it is open: the level waits behind it.
+    saves: Option<saves::Screen>,
+    /// The game's settings, as a saved game brings them, for the games saved after it.
+    settings: u8,
 }
 
 impl Viewer {
@@ -711,6 +737,8 @@ impl Viewer {
             begun: false,
             briefing: None,
             next: None,
+            saves: None,
+            settings: saves::NEW_SETTINGS,
         };
         viewer.begin();
         // A mission of the campaign starts with its briefing, the level already loaded.
@@ -749,15 +777,134 @@ impl Viewer {
             (&self.levels, self.current),
             &self.entry,
         );
-        let Some((index, inventory)) = after else {
-            return;
-        };
-        self.briefing = read_briefing(&mut self.game, &self.campaign, &self.levels[index]);
+        if let Some((index, inventory)) = after {
+            let next = Next {
+                index,
+                inventory,
+                settings: None,
+            };
+            self.start_mission(next, gpu);
+        }
+    }
+
+    /// Starts mission `next`: its level loads under its briefing ([`Viewer::run_briefing`]), or at once when it has
+    /// none.
+    fn start_mission(&mut self, next: Next, gpu: Option<&mut Gpu>) {
+        self.briefing = read_briefing(&mut self.game, &self.campaign, &self.levels[next.index]);
         if self.briefing.is_some() {
-            self.next = Some((index, Some(inventory)));
-        } else if let Err(error) = self.open_level(index, gpu, Some(inventory)) {
+            self.next = Some(next);
+        } else if let Err(error) = self.enter(next, gpu) {
             note(&format!("{error:#}"));
         }
+    }
+
+    /// Opens the level of mission `next`, the player carrying what they carry into it, and takes the settings it
+    /// brings; if it cannot be opened, nothing changes.
+    fn enter(&mut self, next: Next, gpu: Option<&mut Gpu>) -> Result<()> {
+        self.open_level(next.index, gpu, Some(next.inventory))?;
+        if let Some(settings) = next.settings {
+            self.settings = settings;
+        }
+        Ok(())
+    }
+
+    /// Opens the screen where games are saved (else loaded), not over a briefing. Returns whether it opened.
+    fn open_saves(&mut self, saving: bool) -> bool {
+        if self.briefing.is_none() && self.saves.is_none() {
+            self.saves = read_saves(&mut self.game, &self.levels[self.current], saving);
+        }
+        self.saves.is_some()
+    }
+
+    /// Closes the screen where games are saved: the level goes on, its panels drawn anew.
+    fn close_saves(&mut self) {
+        self.saves = None;
+        self.hud.forget();
+    }
+
+    /// Does what was chosen on the screen where games are saved: saves the mission the player is in, with what they
+    /// carry now, in its slot (as the game's menu does); or loads the game in its slot: its mission from the start
+    /// (under its briefing) with what it carries. What cannot be done is said on the screen, which stays.
+    fn saved_or_loaded(&mut self, chosen: Chosen, gpu: Option<&mut Gpu>) {
+        let failed = match chosen {
+            Chosen::Save { slot, name } => match self.save(slot, &name) {
+                Ok(()) => return self.close_saves(),
+                Err(error) => {
+                    note(&format!("the game was not saved: {error:#}"));
+                    saves::line::NOT_WRITTEN
+                }
+            },
+            Chosen::Load { slot } => match self.load(slot) {
+                Ok(next) => {
+                    self.close_saves();
+                    return self.start_mission(next, gpu);
+                }
+                Err(error) => {
+                    note(&format!(
+                        "the game in slot {slot} was not loaded: {error:#}"
+                    ));
+                    saves::line::INVALID
+                }
+            },
+        };
+        if let Some(screen) = &mut self.saves {
+            screen.failed(failed);
+        }
+    }
+
+    /// Whether the copy's briefings name all the missions: a saved game's mission is its place among them, so
+    /// with one missing those after it would be taken for others.
+    fn all_missions(&self) -> Result<()> {
+        if self.campaign.len() != campaign::MISSIONS {
+            bail!(
+                "the copy's briefings name {} of the {} missions: a saved game's could be taken for another",
+                self.campaign.len(),
+                campaign::MISSIONS
+            );
+        }
+        Ok(())
+    }
+
+    /// Saves the mission the player is in, with what they carry now, in slot `slot` named `name`.
+    fn save(&self, slot: usize, name: &[u8]) -> Result<()> {
+        self.all_missions()?;
+        let code = code(&self.levels[self.current]);
+        let mission = self
+            .campaign
+            .mission(code)
+            .with_context(|| format!("level {code} is not one of the game's missions"))?;
+        let saved = saves::saved(mission as u8, &self.scene.inventory, self.settings);
+        saves::write(slot, &saves::file(name, saved))?;
+        note(&format!(
+            "saved in slot {slot} ({}): mission {}",
+            saves::file_name(slot),
+            dotted(code)
+        ));
+        Ok(())
+    }
+
+    /// The game saved in slot `slot`: the level of its mission, what the player carries into it and the settings it
+    /// brings.
+    fn load(&self, slot: usize) -> Result<Next> {
+        self.all_missions()?;
+        let file = saves::read(slot).with_context(|| format!("no {}", saves::file_name(slot)))?;
+        let saved = trilogy_formats::save::read(&file)?.saved;
+        let mission = usize::from(saved.mission);
+        let code = self
+            .campaign
+            .code(mission)
+            .with_context(|| format!("there is no mission {}", mission + 1))?;
+        let index = self
+            .levels
+            .iter()
+            .position(|path| self::code(path) == code)
+            .with_context(|| format!("the copy has no level {code}"))?;
+        note(&format!("loading slot {slot}: mission {}", dotted(code)));
+        Ok(Next {
+            index,
+            inventory: saves::inventory(&saved),
+            settings: Some(saves::settings(saved.settings, self.settings)),
+        })
     }
 
     /// Runs the briefing on by `elapsed` seconds, a key or a button `pressed` or not: the level loads once the
@@ -772,11 +919,11 @@ impl Viewer {
         }
         let loading = briefing.loading();
         let mut loaded = false;
-        if loading && let Some((index, inventory)) = self.next.take() {
+        if loading && let Some(next) = self.next.take() {
             loaded = true;
             // One that cannot be opened leaves the player where they are, in the mission as it was (not begun
             // again): the briefing goes at once.
-            if let Err(error) = self.open_level(index, gpu, inventory) {
+            if let Err(error) = self.enter(next, gpu) {
                 note(&format!("{error:#}"));
                 self.briefing = None;
                 self.hud.forget();
@@ -853,6 +1000,7 @@ impl Viewer {
     /// straight to a cell, they skip the briefing.
     fn go_to(&mut self, cell: (u16, u16)) {
         self.briefing = None;
+        self.saves = None;
         let Some(camera) = Camera::at_cell(&self.scene, cell) else {
             note(&format!(
                 "level {} has no cell {},{} (it has {}×{}): at the start",
@@ -1262,8 +1410,8 @@ impl App {
         let Some(viewer) = &mut self.viewer else {
             return;
         };
-        // A briefing waits for a key, and nothing else.
-        if viewer.briefing.is_some() {
+        // A briefing waits for a key, and the screen where games are saved for its own.
+        if viewer.briefing.is_some() || viewer.saves.is_some() {
             return;
         }
         match action {
@@ -1277,9 +1425,73 @@ impl App {
                 self.last_frame = Instant::now();
             }
             Action::Reset => viewer.reset(),
+            Action::Save | Action::Load if viewer.open_saves(action == Action::Save) => {
+                self.set_looking(false);
+            }
             _ => {}
         }
         self.show_title();
+    }
+
+    /// A key pressed (`text` what it types, `repeat` held down) on the screen where games are saved: the arrows
+    /// choose, Enter names a slot and saves it or loads it, Esc stops naming or closes the screen.
+    fn key_in_saves(&mut self, key: KeyCode, text: Option<&str>, repeat: bool) {
+        let alt = [KeyCode::AltLeft, KeyCode::AltRight]
+            .iter()
+            .any(|k| self.keys.contains(k));
+        let enter = matches!(key, KeyCode::Enter | KeyCode::NumpadEnter);
+        if !repeat && (key == KeyCode::F11 || (alt && enter)) {
+            return self.act(Action::Fullscreen);
+        }
+        let Some(viewer) = &mut self.viewer else {
+            return;
+        };
+        let new_name = dotted(code(&viewer.levels[viewer.current]));
+        let Some(screen) = &mut viewer.saves else {
+            return;
+        };
+        let mut chosen = None;
+        match key {
+            KeyCode::ArrowUp => screen.up(),
+            KeyCode::ArrowDown => screen.down(),
+            KeyCode::ArrowLeft | KeyCode::ArrowRight if !repeat => screen.switch(),
+            KeyCode::F5 if !repeat && !screen.saving => screen.switch(),
+            KeyCode::F9 if !repeat && screen.saving => screen.switch(),
+            KeyCode::Backspace => screen.back(),
+            KeyCode::Escape if !repeat => {
+                if screen.cancel() {
+                    viewer.close_saves();
+                }
+            }
+            _ if enter && !repeat => chosen = screen.confirm(new_name.as_bytes()),
+            _ => {
+                for letter in text.unwrap_or_default().chars() {
+                    screen.typed(letter);
+                }
+            }
+        }
+        if let Some(chosen) = chosen {
+            viewer.saved_or_loaded(chosen, self.gpu.as_mut());
+            // The time a level took to load is not the player's.
+            self.last_frame = Instant::now();
+            self.show_title();
+        }
+    }
+
+    /// A gamepad's button pressed on the screen where games are saved: the D-pad as the arrows, A as Enter, B and
+    /// Back / Select as Esc.
+    fn button_in_saves(&mut self, button: gilrs::Button) {
+        use gilrs::Button;
+        let key = match button {
+            Button::DPadUp => KeyCode::ArrowUp,
+            Button::DPadDown => KeyCode::ArrowDown,
+            Button::DPadLeft => KeyCode::ArrowLeft,
+            Button::DPadRight => KeyCode::ArrowRight,
+            Button::South => KeyCode::Enter,
+            Button::East | Button::Select => KeyCode::Escape,
+            _ => return,
+        };
+        self.key_in_saves(key, None, false);
     }
 
     /// Opens the menu where a copy of the game is chosen, in the folder of the one shown.
@@ -1635,14 +1847,26 @@ impl App {
             }
             return;
         }
+        // The buttons go to the screen where games are saved if it was open before them (not the one that opens it).
+        let in_saves = self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.saves.is_some());
         for &action in &pad.actions {
             self.act(action);
+        }
+        if in_saves {
+            for &button in &pad.buttons {
+                self.button_in_saves(button);
+            }
         }
         let Some(viewer) = &mut self.viewer else {
             return;
         };
         let (cell, current) = (viewer.cell, viewer.current);
-        if viewer.briefing.is_some() {
+        if viewer.saves.is_some() {
+            // The level waits.
+        } else if viewer.briefing.is_some() {
             // Any button but those that open the menu or go full screen.
             let pressed = pad.buttons.iter().any(|&button| {
                 !matches!(
@@ -1705,10 +1929,11 @@ impl App {
                 viewer.camera.view_projection(size),
                 viewer.camera.position.to_array(),
             );
-            // A briefing covers the level and its panels.
-            let picture = match &mut viewer.briefing {
-                Some(briefing) => briefing.draw(size),
-                None => viewer
+            // The screen where games are saved, or a briefing, covers the level and its panels.
+            let picture = match (&mut viewer.saves, &mut viewer.briefing) {
+                (Some(screen), _) => screen.draw(size),
+                (None, Some(briefing)) => briefing.draw(size),
+                (None, None) => viewer
                     .hud
                     .draw(Some(hud::Status::of(&viewer.scene.inventory)), size),
             };
@@ -1773,6 +1998,8 @@ impl App {
             KeyCode::KeyN | KeyCode::PageDown => self.act(Action::NextLevel),
             KeyCode::KeyP | KeyCode::PageUp => self.act(Action::PreviousLevel),
             KeyCode::KeyR => self.act(Action::Reset),
+            KeyCode::F5 => self.act(Action::Save),
+            KeyCode::F9 => self.act(Action::Load),
             KeyCode::KeyF => self.act(Action::ToggleFlying),
             KeyCode::Space => self.act(Action::Use),
             KeyCode::Digit1
@@ -1855,6 +2082,7 @@ impl ApplicationHandler for App {
                         physical_key: PhysicalKey::Code(key),
                         state,
                         repeat,
+                        text,
                         ..
                     },
                 ..
@@ -1864,6 +2092,13 @@ impl ApplicationHandler for App {
                     #[cfg(not(target_arch = "wasm32"))]
                     if self.chooser.is_some() {
                         return self.key_in_menu(event_loop, key, repeat);
+                    }
+                    if self
+                        .viewer
+                        .as_ref()
+                        .is_some_and(|viewer| viewer.saves.is_some())
+                    {
+                        return self.key_in_saves(key, text.as_deref(), repeat);
                     }
                     if !repeat {
                         self.pressed(event_loop, key);
@@ -1916,8 +2151,9 @@ impl ApplicationHandler for App {
         if let DeviceEvent::MouseMotion { delta } = event
             && self.looking
             && let Some(viewer) = &mut self.viewer
-            // The level waits behind a briefing as it begins.
+            // The level waits behind a briefing as it begins, and behind the screen where games are saved.
             && viewer.briefing.is_none()
+            && viewer.saves.is_none()
         {
             viewer.camera.yaw += delta.0 as f32 * 0.003;
             viewer.camera.pitch = (viewer.camera.pitch - delta.1 as f32 * 0.003).clamp(-1.5, 1.5);

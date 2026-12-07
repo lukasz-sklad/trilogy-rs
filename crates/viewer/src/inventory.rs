@@ -250,6 +250,13 @@ impl Inventory {
     }
 
     /// Adds `rounds` and `clips` to weapon `weapon`'s, as far as they go.
+    /// Carries weapon `weapon` with `rounds` and `clips` more, to no more than it holds (as a saved game gives it,
+    /// `TRILOGY.EXE` at 0x60170).
+    pub fn carry(&mut self, weapon: usize, rounds: u16, clips: u16) {
+        self.weapons[weapon] = true;
+        self.refill(weapon, rounds, clips);
+    }
+
     fn refill(&mut self, weapon: usize, rounds: u16, clips: u16) {
         add(&mut self.rounds[weapon], rounds, MOST_ROUNDS[weapon]);
         if takes_clips(weapon) {

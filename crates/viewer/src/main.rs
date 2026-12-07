@@ -58,6 +58,9 @@ mod desktop {
         /// mission the walk ended on)
         #[arg(long)]
         briefing: bool,
+        /// With --screenshot, draw the screen where games are saved, with the slots saved on this computer
+        #[arg(long)]
+        saves: bool,
         /// Open full screen (F11 or Alt+Enter switches)
         #[arg(long)]
         fullscreen: bool,
@@ -316,15 +319,20 @@ mod desktop {
         } else {
             None
         };
-        let picture = match briefing {
+        let saves = args
+            .saves
+            .then(|| app::read_saves(game, &levels[here], true))
+            .flatten();
+        let picture = match (saves, briefing) {
+            (Some(mut screen), _) => screen.draw(args.size),
             // Up, and the level loaded: a key awaited.
-            Some(mut briefing) => {
+            (None, Some(mut briefing)) => {
                 briefing.run(1.0);
                 briefing.draw(args.size);
                 briefing.loaded();
                 briefing.draw(args.size)
             }
-            None => hud.draw(Some(hud::Status::of(&scene.inventory)), args.size),
+            (None, None) => hud.draw(Some(hud::Status::of(&scene.inventory)), args.size),
         };
         if let Some(picture) = picture {
             layer.write(&offscreen.device, &offscreen.queue, &picture);
