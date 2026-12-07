@@ -74,6 +74,12 @@ pub fn inventory(saved: &Saved) -> Inventory {
         lamps: 0,
         tags: 0,
         mapper: false,
+        hypo: 0,
+        boots: 0,
+        lamp_ticks: 0,
+        goggles_ticks: 0,
+        hurt_pause: 0,
+        dead: false,
     };
     let carried: [(u16, u16); WEAPONS] = [
         (saved.pistol_rounds.into(), saved.pistol_clips.into()),

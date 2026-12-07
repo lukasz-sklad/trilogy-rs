@@ -3,7 +3,9 @@
 //! where messages go, differ.
 //!
 //! Mouse: click to look around (Esc lets go). W A S D or the arrows: move; Shift faster; Space: use the switch or
-//! the door ahead (the level's logic says what it does, [`crate::logic`]). F: fly through walls and back (Space / E up, C / Q down when flying). N / Page Down: next level, P / Page Up:
+//! the door ahead (the level's logic says what it does, [`crate::logic`]). L: switch on a shoulder lamp or
+//! night-vision goggles. F: fly through walls and back (Space / E up, C / Q down when flying). N / Page Down: next
+//! level, P / Page Up:
 //! the one before; R: back to the start. F11 or Alt+Enter: full screen. O: the menu, where another copy of the game
 //! is chosen (on the desktop, see [`crate::choose`]; it also opens when no copy was found). A gamepad works too (see
 //! [`crate::pad`]).
@@ -30,7 +32,7 @@ use crate::campaign::{self, After, Campaign};
 use crate::choose::{Choice, Chooser};
 use crate::clock::{Clock, TICKS};
 use crate::hud::{self, Hud};
-use crate::inventory::Inventory;
+use crate::inventory::{Inventory, Lit};
 use crate::logic::Said;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::overlay::Overlay;
@@ -568,6 +570,17 @@ impl Camera {
         (self.position - Vec3::Y * scene::EYE_HEIGHT).to_array()
     }
 
+    /// The cell kind under the player when standing on the floor rather than falling (`TRILOGY.EXE` at 0x65dd3).
+    pub fn standing_floor(&self, grid: &level::Grid) -> Option<u8> {
+        let at = [self.position.x, self.position.z];
+        let floor = walk::floor(grid, at)?;
+        if self.position.y - (floor as f32 + scene::EYE_HEIGHT) >= 16.0 {
+            return None;
+        }
+        let (cell, _, _) = grid.cell_at(at[0].round() as i32, at[1].round() as i32)?;
+        Some(cell.kind())
+    }
+
     /// Where the camera looks, level with the floor.
     pub fn ahead(&self) -> Vec3 {
         Vec3::new(-self.yaw.sin(), 0.0, self.yaw.cos())
@@ -757,6 +770,8 @@ struct Viewer {
     clock: Clock,
     /// The level is done (its exit reached, its time up): what comes next is up to [`Viewer::finish`].
     finished: bool,
+    /// The player died on this frame: what comes next is up to [`Viewer::died`].
+    died: bool,
     /// The level has just begun: the time of the frame it began in was before it.
     begun: bool,
     /// The briefing of the mission about to begin, while it is shown: the level waits for it.
@@ -797,6 +812,7 @@ impl Viewer {
             time_left: None,
             clock: Clock::default(),
             finished: false,
+            died: false,
             begun: false,
             briefing: None,
             next: None,
@@ -821,6 +837,7 @@ impl Viewer {
         self.entry = self.scene.inventory.clone();
         self.told.clear();
         self.finished = false;
+        self.died = false;
         let mission = self.campaign.mission(code(&self.levels[self.current]));
         let seconds = mission.and_then(campaign::time);
         if let Some(seconds) = seconds {
@@ -859,6 +876,23 @@ impl Viewer {
         } else if let Some(next) = next {
             self.start_mission(next, gpu);
         }
+    }
+
+    /// When the player dies: restarts the current mission from its beginning with what they carried at its entry.
+    fn died(&mut self, gpu: Option<&mut Gpu>) {
+        self.died = false;
+        self.finished = false;
+        self.time_left = None;
+        note(&format!(
+            "level {}: died; starting again",
+            code(&self.levels[self.current])
+        ));
+        let again = Next {
+            index: self.current,
+            inventory: self.entry.clone(),
+            settings: None,
+        };
+        self.start_mission(again, gpu);
     }
 
     /// Whether a screen covers the level, which waits behind it: a briefing, an assessment, or the screen where
@@ -985,6 +1019,9 @@ impl Viewer {
     /// Saves the mission the player is in, with what they carry now, in slot `slot` named `name`.
     fn save(&self, slot: usize, name: &[u8]) -> Result<()> {
         self.all_missions()?;
+        if self.scene.inventory.dead {
+            bail!("cannot save after dying");
+        }
         let code = code(&self.levels[self.current]);
         let mission = self
             .campaign
@@ -1250,6 +1287,15 @@ impl Viewer {
         } else {
             self.camera.position += motion * speed * seconds;
         }
+        let standing_floor = self
+            .walking
+            .then(|| self.camera.standing_floor(&self.scene.grid))
+            .flatten();
+        let was_dead = self.scene.inventory.dead;
+        self.scene.update_player(elapsed, standing_floor);
+        if !was_dead && self.scene.inventory.dead {
+            self.died = true;
+        }
         let changes = self.scene.update(elapsed);
         self.hud.update(elapsed);
         if let Some(left) = &mut self.time_left {
@@ -1274,7 +1320,7 @@ impl Viewer {
                     .write_vertices(&gpu.queue, range.start, &self.scene.vertices[range]);
             }
         }
-        if self.walking {
+        if self.walking && !self.scene.inventory.dead {
             self.walk_into();
             self.pick_up();
         }
@@ -1536,6 +1582,18 @@ impl App {
         match action {
             Action::Use if viewer.walking => viewer.use_ahead(),
             Action::NextWeapon => viewer.scene.inventory.next_weapon(),
+            Action::Light => {
+                if let Some(lit) = viewer.scene.use_light() {
+                    note(match lit {
+                        Lit::Lamp => "shoulder lamp on",
+                        Lit::Goggles => "night-vision goggles on",
+                    });
+                    if let Some(gpu) = &self.gpu {
+                        gpu.renderer
+                            .write_lights(&gpu.queue, &viewer.scene.lights.colours());
+                    }
+                }
+            }
             Action::ToggleFlying => viewer.toggle_walking(),
             Action::NextLevel | Action::PreviousLevel => {
                 let step = if action == Action::NextLevel { 1 } else { -1 };
@@ -2004,7 +2062,10 @@ impl App {
             }
         } else {
             viewer.update(elapsed, &self.keys, &pad, self.gpu.as_ref());
-            if viewer.finished {
+            if viewer.died {
+                viewer.died(self.gpu.as_mut());
+                self.last_frame = Instant::now();
+            } else if viewer.finished && !viewer.scene.inventory.dead {
                 viewer.finish(self.gpu.as_mut());
                 // The time the next level took to load is not the player's.
                 self.last_frame = Instant::now();
@@ -2125,6 +2186,7 @@ impl App {
             KeyCode::F5 => self.act(Action::Save),
             KeyCode::F9 => self.act(Action::Load),
             KeyCode::KeyF => self.act(Action::ToggleFlying),
+            KeyCode::KeyL => self.act(Action::Light),
             KeyCode::Space => self.act(Action::Use),
             KeyCode::Digit1
             | KeyCode::Digit2

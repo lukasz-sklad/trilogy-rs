@@ -25,7 +25,9 @@ const AMMUNITION_PANEL: usize = 173;
 const HEALTH_PANEL: usize = 174;
 const CHARGES_NAME: usize = 175;
 const ARMOUR_NAME: usize = 176;
+const HYPO_NAME: usize = 177;
 const GRENADES_NAME: usize = 201;
+const BOOTS_NAME: usize = 202;
 const SMALL_DIGITS: usize = 39;
 const LARGE_DIGITS: usize = 130;
 /// The small font: character `c` is rectangle `c - 9`, from `!` to `z`. A space is 4 wide; letters overlap by a
@@ -177,6 +179,8 @@ impl Art {
 pub struct Status {
     health: u16,
     armour: u16,
+    boots: u16,
+    hypo: u16,
     /// Rounds in the weapon in hand, and with its spare clips.
     rounds: u16,
     ammunition: u32,
@@ -195,6 +199,8 @@ impl Status {
         Self {
             health: inventory.health,
             armour: inventory.armour,
+            boots: Inventory::timer_seconds(inventory.boots),
+            hypo: Inventory::timer_seconds(inventory.hypo),
             rounds,
             ammunition,
             explosives,
@@ -494,7 +500,12 @@ fn panels(picture: &mut Picture, art: &Art, status: Status) {
     picture.number(art, LARGE_DIGITS, u32::from(status.health), at);
 
     let mut row = ROWS_AT[1];
-    for (name, count) in [status.explosives, (ARMOUR_NAME, status.armour)] {
+    for (name, count) in [
+        status.explosives,
+        (ARMOUR_NAME, status.armour),
+        (BOOTS_NAME, status.boots),
+        (HYPO_NAME, status.hypo),
+    ] {
         if count == 0 {
             continue;
         }
@@ -911,5 +922,45 @@ mod tests {
         );
         assert_eq!(line(Said::PickedUp(kind::LAMP)), Some(161));
         assert_eq!(line(Said::Exit), None);
+    }
+
+    #[test]
+    fn boots_and_hypo_rows_appear_below_armour_when_active() {
+        let mut art = art();
+        for rect in [ARMOUR_NAME, HYPO_NAME, BOOTS_NAME] {
+            art.rects[rect] = psxt::Rect {
+                x: 20,
+                y: 0,
+                width: 2,
+                height: 3,
+                palette: 0,
+            };
+        }
+        let mut hud = Hud::new(Some(art), Vec::new());
+        let mut inventory = Inventory {
+            armour: 50,
+            boots: 600,
+            hypo: 300,
+            ..Default::default()
+        };
+        let picture = hud
+            .draw(Some(Status::of(&inventory)), None, (320, 240))
+            .unwrap();
+        // Armour at row 0 (y = 57), boots at row 1 (y = 72), hypo at row 2 (y = 87).
+        let x = ROWS_AT[0] as u32;
+        for step in 0..3 {
+            let y = (ROWS_AT[1] + step * ROW_STEP) as u32;
+            assert_ne!(pixel(&picture, x, y)[3], 0, "row {step}");
+        }
+        assert_eq!(pixel(&picture, x, (ROWS_AT[1] + 3 * ROW_STEP) as u32)[3], 0);
+
+        // When boots and hypo run out, those rows disappear.
+        inventory.boots = 0;
+        inventory.hypo = 0;
+        let picture = hud
+            .draw(Some(Status::of(&inventory)), None, (320, 240))
+            .unwrap();
+        assert_ne!(pixel(&picture, x, ROWS_AT[1] as u32)[3], 0);
+        assert_eq!(pixel(&picture, x, (ROWS_AT[1] + ROW_STEP) as u32)[3], 0);
     }
 }

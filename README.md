@@ -64,13 +64,14 @@ gry. Teksty menu są po polsku, gdy system jest po polsku, a po angielsku w pozo
 
 Sterowanie: kliknięcie w okno włącza rozglądanie myszą (Esc je wyłącza, drugi Esc zamyka okno); W A S D albo
 strzałki: ruch (strzałki w lewo i w prawo obracają, gdy mysz nie jest przechwycona); Shift: szybciej; Spacja:
-użycie przełącznika albo drzwi przed sobą; F: latanie przez
+użycie przełącznika albo drzwi przed sobą; L: lampa na ramię albo gogle noktowizyjne; F: latanie przez
 ściany i z powrotem do chodzenia (w locie Spacja / E: w górę, C / Q: w dół); N / Page Down: następny poziom,
 P / Page Up: poprzedni; R: powrót na start; 1–5: broń (pistolet, strzelba, karabin pulsacyjny, miotacz ognia,
 smartgun, jeśli ją masz); F5: zapis gry, F9: wczytanie zapisanej; O: menu z wyborem kopii gry; F11 albo Alt+Enter:
 pełny ekran.
 
-Pad (także w przeglądarce): lewa gałka: ruch (jak mocno wychylona, tak szybko); prawa gałka: rozglądanie; A: przełączniki
+Pad (także w przeglądarce): lewa gałka: ruch (jak mocno wychylona, tak szybko); prawa gałka: rozglądanie (wciśnięta:
+lampa / gogle); A: przełączniki
 i drzwi (w locie: w górę); B: w locie w dół; X: następna broń; Y: latanie i chodzenie; LB / RB: poprzedni / następny
 poziom; lewy spust
 albo wciśnięta lewa gałka: szybciej; Back / Select: zapis i wczytanie gry; ☰ (Start): menu z wyborem kopii gry (w
@@ -135,11 +136,17 @@ obracają: broń, amunicja, baterie, apteczki, pancerze i reszta. Podnosi się j
 się przydadzą: amunicji ponad zapas, apteczki przy pełnym zdrowiu czy słabszego pancerza gra nie zabiera. Część
 przedmiotów pojawia się dopiero, gdy akcje poziomu je wywołają. Te ze skrzyń i od pokonanych wrogów przyjdą razem ze
 strzelaniem. Przełączniki na baterie zużywają jedną baterię; gdy ich akcja się nie uda (np. winda jest w drodze),
-bateria wraca. Poziom wybrany z listy (N i P, `--level`) gracz zaczyna jak w nowej grze: pełne zdrowie i
-pistolet z zapasowymi magazynkami.
+bateria wraca. Hipo leczy co najmniej do 100 i daje 30 s nietykalności (kolejne odnawia licznik). Buty ochronne dają
+po 30 s ochrony przed szkodliwymi podłogami i dodają się do czasu; szkodliwe podłogi (stojąc na nich) odbierają 5, 10
+albo 1 punkt na sekundę najpierw z pancerza, a potem ze zdrowia, natomiast śmiertelna podłoga (rodzaj 10) zabija
+zawsze — po śmierci misja zaczyna się od nowa z ekwipunkiem z jej początku. Klawisz `L` (albo wciśnięta prawa gałka)
+włącza lampę na ramię (60 s żółtego światła) albo gogle noktowizyjne (90 s niebiesko-zielonego światła; jak w oryginale,
+po zgaśnięciu zostawiają lekki odcień do końca poziomu). Poziom wybrany z listy (N i P, `--level`) gracz zaczyna jak w
+nowej grze: pełne zdrowie i pistolet z zapasowymi magazynkami.
 
 Nad poziomem są panele gry (z `LANGUAGE/PNL0GFX?.BND`, w trzeciej sekcji `PNL1`): u góry po prawej zdrowie, pod
-nim ładunki (z karabinem pulsacyjnym w ręku: granaty) i pancerz, na dole po lewej amunicja broni w ręku (z
+nim ładunki (z karabinem pulsacyjnym w ręku: granaty), pancerz oraz pozostałe sekundy butów i hipo, na dole po lewej
+amunicja broni w ręku (z
 zapasowymi magazynkami). Obraz ma rozmiar ekranu gry, 320×240, powiększony o całe piksele tyle razy, ile mieści
 wysokość okna; to, co z lewej, trzyma się lewej krawędzi, a to, co z prawej, prawej. Komunikaty, które gra pokazuje
 (co się podniosło, że przełącznik potrzebuje baterii, że zamek drzwi dostał naciśnięcie albo drzwi się otwierają),

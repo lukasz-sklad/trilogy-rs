@@ -247,20 +247,40 @@ mod desktop {
             // running what is where they are now, as the window does.
             let mut exited = where_they_are(scene, &camera, hud, &mut told);
             for _ in 0..(seconds.clamp(0.0, 600.0) * 60.0) as usize {
-                if exited {
+                if exited || scene.inventory.dead {
                     break;
                 }
                 camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
                 steps_on_level += 1;
+                let standing_floor = camera.standing_floor(&scene.grid);
+                scene.update_player(tick, standing_floor);
                 scene.update(tick);
                 hud.update(tick);
-                exited = where_they_are(scene, &camera, hud, &mut told);
-                if !exited {
+                if !scene.inventory.dead {
+                    exited = where_they_are(scene, &camera, hud, &mut told);
+                }
+                if !exited && !scene.inventory.dead {
                     camera.move_doors_and_lifts(scene, tick, |_, _| {});
                 }
             }
-            // The walk ends at the level's exit: what comes next is drawn, from its start.
-            if exited {
+            if scene.inventory.dead {
+                note(&format!(
+                    "level {}: died; starting again",
+                    app::code(&levels[here])
+                ));
+                match app::load_scene(game, &levels[here]) {
+                    Ok(loaded) => {
+                        *scene = loaded;
+                        scene.inventory = entry;
+                        *hud = app::read_hud(game, &levels[here]);
+                        camera = Camera::at_start(scene);
+                        steps_on_level = 0;
+                        told.clear();
+                        where_they_are(scene, &camera, hud, &mut told);
+                    }
+                    Err(error) => note(&format!("{error:#}")),
+                }
+            } else if exited {
                 // The briefings are read only now, when a mission is judged.
                 let campaign = app::read_campaign(game);
                 if args.assessment {
