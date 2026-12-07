@@ -151,6 +151,7 @@ impl Pickups {
         item.counted = item.counted.wrapping_add(delta).min(item.needs);
         if item.counted == item.needs && item.out.is_none() {
             item.out = Some(self.tick);
+            item.shot_only = false;
         }
         true
     }
@@ -175,6 +176,7 @@ impl Pickups {
                 && (y - feet[1]).abs() < NEAR_HEIGHT;
             if near && inventory.take(item.kind, item.amount, item.reserve) {
                 item.taken = true;
+                item.shot_only = false;
                 item.place(self.tick, grid, vertices);
                 taken.push(item.kind);
             }

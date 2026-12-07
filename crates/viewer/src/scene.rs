@@ -220,6 +220,9 @@ impl Scene {
             if action != 0 {
                 let (logic, mut world) = self.world();
                 said.extend(logic.shot_into(action, &mut world));
+                if said.contains(&Said::Exit) {
+                    break;
+                }
             }
             if cell.face().is_none() || cell.solid() {
                 break;
@@ -251,17 +254,26 @@ impl Scene {
             }
             let x_min = cell_x0.round() as i32;
             let z_min = cell_z0.round() as i32;
-            let mut hit_floor = false;
-            for t in [t_enter, (t_enter + t_exit) * 0.5, t_exit] {
-                let px = ((origin[0] + dir.x * t).round() as i32).clamp(x_min, x_min + 511);
-                let pz = ((origin[2] + dir.z * t).round() as i32).clamp(z_min, z_min + 511);
-                let Some(floor) = self.grid.floor_at(px, pz) else {
-                    hit_floor = true;
-                    break;
-                };
-                if (origin[1] + dir.y * t) <= floor as f32 {
-                    hit_floor = true;
-                    break;
+            let half_seam = match cell.kind() {
+                45 | 48 if dir.z.abs() > 1e-6 => Some((cell_z0 + 256.5 - origin[2]) / dir.z),
+                46 | 47 if dir.x.abs() > 1e-6 => Some((cell_x0 + 256.5 - origin[0]) / dir.x),
+                _ => None,
+            }
+            .filter(|&t| t > t_enter && t < t_exit);
+            let mut hit_floor =
+                half_seam.is_some_and(|t| (origin[1] + dir.y * t) <= (cell.floor() + 128) as f32);
+            if !hit_floor {
+                for t in [t_enter, t_exit] {
+                    let px = ((origin[0] + dir.x * t).round() as i32).clamp(x_min, x_min + 511);
+                    let pz = ((origin[2] + dir.z * t).round() as i32).clamp(z_min, z_min + 511);
+                    let Some(floor) = self.grid.floor_at(px, pz) else {
+                        hit_floor = true;
+                        break;
+                    };
+                    if (origin[1] + dir.y * t) <= floor as f32 {
+                        hit_floor = true;
+                        break;
+                    }
                 }
             }
             if hit_floor {
@@ -1559,5 +1571,82 @@ mod tests {
         // From [-250, 640, -250] inside cell (1, 1) (lx=6, lz=6, open half) along [0, 0, -1] reaches (1, 0).
         scene.shoot([-250.0, 640.0, -250.0], [0.0, 0.0, -1.0]);
         assert!(scene.pickups.items[0].as_ref().unwrap().lying());
+    }
+
+    #[test]
+    fn half_step_riser_stops_angled_shot_before_next_cell() {
+        // 3×1 strip: cell 0 open, cell 1 half step kind 47 (floor 704 -> step 832 at lx > 256), cell 2 BY_SHOT.
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
+        build::all(
+            &mut data,
+            &build::Tables {
+                pickups: &[[2, 0, kind::BATTERY, 1, 1, 0, 1, 0]],
+                actions: &[[0; 4], [level::BY_SHOT, 0, 1, 0]],
+                commands: &[[level::Command::PICKUP, 255, 1, 0]],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..3 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        let step_cell = map.grid.cell_mut(1, 0).unwrap();
+        step_cell.0[10] = 47;
+        step_cell.0[11] = 22; // 22 * 32 = 704
+        map.grid.cell_mut(2, 0).unwrap().0[15] = 1;
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        // Shot clears both entry (716.8 > 704) and exit (870.1 > 832), yet intersects the riser at lx=256 (793.75 <= 832).
+        scene.shoot([-512.0, 640.0, 0.0], [1.0, 0.3, 0.0]);
+        assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
+    }
+
+    #[test]
+    fn shot_stops_at_exit_and_released_shot_only_tag_counts_once() {
+        // 3×1 strip: cell 0 BY_SHOT pickup 0 (shot_only tag), cell 1 BY_SHOT exit, cell 2 BY_SHOT pickup 2.
+        // Pickup 1 is an uncollected normal tag in cell 2 so 1 of 2 tags reads 50%, never double-counted to 100%.
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
+        build::all(
+            &mut data,
+            &build::Tables {
+                pickups: &[
+                    [0, 0, kind::TAG, 1, 1, 0, 1, 0],
+                    [2, 0, kind::TAG, 1, 0, 0, 0, 0],
+                    [2, 0, kind::BATTERY, 1, 1, 0, 1, 0],
+                ],
+                actions: &[
+                    [0; 4],
+                    [level::BY_SHOT, 0, 1, 0],
+                    [level::BY_SHOT, 1, 1, 0],
+                    [level::BY_SHOT, 2, 1, 0],
+                ],
+                commands: &[
+                    [level::Command::PICKUP, 255, 1, 0],
+                    [level::Command::EXIT, 255, 0, 0],
+                    [level::Command::PICKUP, 255, 1, 2],
+                ],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..3 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        map.grid.cell_mut(0, 0).unwrap().0[15] = 1;
+        map.grid.cell_mut(1, 0).unwrap().0[15] = 2;
+        map.grid.cell_mut(2, 0).unwrap().0[15] = 3;
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        assert_eq!(scene.objectives(&[campaign::TAGS]), 50);
+        let said = scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0]);
+        assert!(said.contains(&Said::Exit));
+        // Cell 2's action behind the EXIT cell must not run.
+        assert!(!scene.pickups.items[2].as_ref().unwrap().lying());
+
+        // Picking up the released tag counts it once (50%, not double-counted to 100%).
+        scene.pick_up([-512.0, 0.0, 0.0]);
+        assert_eq!(scene.inventory.tags, 1);
+        assert_eq!(scene.objectives(&[campaign::TAGS]), 50);
+        assert!(!scene.pickups.items[0].as_ref().unwrap().shot_only);
     }
 }

@@ -2420,6 +2420,9 @@ impl ApplicationHandler for App {
                 if !focused {
                     self.keys.clear();
                     self.pad_fire = false;
+                    if let Some(viewer) = &mut self.viewer {
+                        viewer.weapon_state.clear_queued_fire();
+                    }
                     self.set_looking(false);
                 }
             }

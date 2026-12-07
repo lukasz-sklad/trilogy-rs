@@ -247,6 +247,13 @@ pub struct WeaponArt {
 impl WeaponArt {
     /// Decodes one weapon's `.B16` sprite bank (`weapon` in `0..WEAPONS`).
     pub fn decode_weapon(weapon: usize, data: &[u8]) -> Result<WeaponSprites> {
+        const MAX_WEAPON_BANK: usize = 2 * 1024 * 1024;
+        if data.len() > MAX_WEAPON_BANK {
+            bail!(
+                "weapon bundle is {} bytes, exceeds {MAX_WEAPON_BANK} byte limit",
+                data.len()
+            );
+        }
         let bank = bank::parse(data)?;
         let palette = bank
             .colour_tables
@@ -422,7 +429,7 @@ impl WeaponState {
 
     /// Runs one 30 Hz tick of the weapon state machine, returning whether a shot was fired.
     pub fn step(&mut self, inventory: &mut Inventory, firing: bool, moving: bool) -> bool {
-        let want_fire = firing || std::mem::take(&mut self.fire_queued);
+        let want_fire = std::mem::take(&mut self.fire_queued) || firing;
         match self.switch_stage {
             1 => {
                 self.switch_offset = (self.switch_offset + SWITCH_STEP).min(SWITCH_DROP);
@@ -661,5 +668,27 @@ mod tests {
         assert_eq!(state.update(1.0 / 60.0, &mut inventory, false, false), 1);
         assert_eq!(inventory.rounds[0], 9);
         assert_eq!(state.mode, Mode::Fire);
+    }
+
+    #[test]
+    fn held_fire_consumes_queued_press_without_extra_shot() {
+        let mut inventory = Inventory {
+            rounds: [10, 0, 0, 0, 0],
+            ..Inventory::default()
+        };
+        let mut state = WeaponState::default();
+
+        // Queued press plus held button consumes the queued flag on the firing tick.
+        state.queue_fire();
+        assert!(state.step(&mut inventory, true, false));
+        assert_eq!(inventory.rounds[0], 9);
+
+        // Holding fire during the 6-tick pistol fire animation and releasing does not fire a spare second shot.
+        for _ in 0..5 {
+            assert!(!state.step(&mut inventory, true, false));
+        }
+        assert!(!state.step(&mut inventory, false, false));
+        assert_eq!(state.mode, Mode::Idle);
+        assert_eq!(inventory.rounds[0], 9);
     }
 }
