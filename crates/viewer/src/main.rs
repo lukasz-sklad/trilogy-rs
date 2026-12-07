@@ -241,63 +241,53 @@ mod desktop {
         if let Some(seconds) = args.walk {
             let tick = 1.0 / 60.0;
             let mut told = Vec::new();
-            let tell = |said: Vec<Said>, hud: &mut Hud| {
-                for said in said {
-                    note(&said.to_string());
-                    hud.say(said);
-                }
-            };
-            // Steps of a 60th: a part step at the end is left out. As in the window, each moves the player first,
-            // then runs what is where they are now (so the last step's cell counts too).
+            // What is where the player starts runs first, as in the window's first frame of a level (no time yet).
+            // Then steps of a 60th (a part step at the end is left out), each moving the player first and then
+            // running what is where they are now, as the window does.
+            let mut exited = where_they_are(scene, &camera, hud, &mut told);
             for _ in 0..(seconds.clamp(0.0, 600.0) * 60.0) as usize {
+                if exited {
+                    break;
+                }
                 camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
                 scene.update(tick);
                 hud.update(tick);
-                // What the player is told, once each time it changes.
-                let mut exited = false;
-                for said in [
-                    camera.use_ahead(scene),
-                    scene.walk_into([camera.position.x, camera.position.z]),
-                ] {
-                    if !said.is_empty() && said != told {
-                        told.clone_from(&said);
-                        exited |= said.contains(&Said::Exit);
-                        tell(said, hud);
-                    }
+                exited = where_they_are(scene, &camera, hud, &mut told);
+                if !exited {
+                    camera.move_doors_and_lifts(scene, tick, |_, _| {});
                 }
-                // As the window does: what lies in the exit's cell is picked up before the level ends.
-                tell(scene.pick_up(camera.feet()), hud);
-                // The walk ends at the level's exit: what comes next is drawn, from its start.
-                if exited {
-                    // The briefings are read only now, when a mission is judged.
-                    let campaign = app::read_campaign(game);
-                    if args.assessment {
-                        ended = Some(app::read_assessment(game, &campaign, scene, &levels[here]));
-                    }
-                    on_level = 0.0;
-                    let after = app::after_level(&campaign, scene, (levels, current), &entry);
-                    // As the window does: one that cannot be opened leaves the player where they are.
-                    match after.map(|(next, inventory)| {
-                        (next, inventory, app::load_scene(game, &levels[next]))
-                    }) {
-                        Some((next, inventory, Ok(loaded))) => {
-                            *scene = loaded;
-                            scene.inventory = inventory;
-                            *hud = app::read_hud(game, &levels[next]);
-                            camera = Camera::at_start(scene);
-                            here = next;
-                            note(&format!(
-                                "on level {} with {:?}",
-                                app::code(&levels[next]),
-                                scene.inventory
-                            ));
-                        }
-                        Some((_, _, Err(error))) => note(&format!("{error:#}")),
-                        None => {}
-                    }
-                    break;
+            }
+            // The walk ends at the level's exit: what comes next is drawn, from its start.
+            if exited {
+                // The briefings are read only now, when a mission is judged.
+                let campaign = app::read_campaign(game);
+                if args.assessment {
+                    ended = Some(app::read_assessment(game, &campaign, scene, &levels[here]));
                 }
-                camera.move_doors_and_lifts(scene, tick, |_, _| {});
+                on_level = 0.0;
+                let after = app::after_level(&campaign, scene, (levels, current), &entry);
+                // As the window does: one that cannot be opened leaves the player where they are.
+                match after.map(|(next, inventory)| {
+                    (next, inventory, app::load_scene(game, &levels[next]))
+                }) {
+                    Some((next, inventory, Ok(loaded))) => {
+                        *scene = loaded;
+                        scene.inventory = inventory;
+                        *hud = app::read_hud(game, &levels[next]);
+                        camera = Camera::at_start(scene);
+                        here = next;
+                        note(&format!(
+                            "on level {} with {:?}",
+                            app::code(&levels[next]),
+                            scene.inventory
+                        ));
+                        // Its start too, as its first frame; an exit there is not taken.
+                        told.clear();
+                        where_they_are(scene, &camera, hud, &mut told);
+                    }
+                    Some((_, _, Err(error))) => note(&format!("{error:#}")),
+                    None => {}
+                }
             }
         }
         scene.sort_see_through(camera.position.to_array());
@@ -381,6 +371,37 @@ mod desktop {
         }
         layer.draw(&offscreen.device, &offscreen.queue, &offscreen.view());
         offscreen.save(out)
+    }
+
+    /// Runs what is where the player is, as the window does each frame of a walk: the switch or the door ahead
+    /// (the walk uses all it meets), the cell's action, and what lies there to pick up (in the exit's cell too,
+    /// before the level ends). Tells what came of it, once each time it changes (`told`, the last). Returns whether
+    /// the level's exit was reached.
+    fn where_they_are(
+        scene: &mut trilogy_viewer::scene::Scene,
+        camera: &Camera,
+        hud: &mut Hud,
+        told: &mut Vec<Said>,
+    ) -> bool {
+        let tell = |said: Vec<Said>, hud: &mut Hud| {
+            for said in said {
+                note(&said.to_string());
+                hud.say(said);
+            }
+        };
+        let mut exited = false;
+        for said in [
+            camera.use_ahead(scene),
+            scene.walk_into([camera.position.x, camera.position.z]),
+        ] {
+            if !said.is_empty() && said != *told {
+                told.clone_from(&said);
+                exited |= said.contains(&Said::Exit);
+                tell(said, hud);
+            }
+        }
+        tell(scene.pick_up(camera.feet()), hud);
+        exited
     }
 
     /// Draws the menu where a copy of the game is chosen, as it opens (over `copy` when one is open), into a PNG.
