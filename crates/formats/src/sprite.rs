@@ -154,13 +154,19 @@ pub fn decode_chunk_frames(
     let mut p = 0;
     for (i, &size) in expected.iter().enumerate() {
         if tail == TailFrame::Raw && i + 1 == expected.len() {
-            let remaining = data.len().saturating_sub(p);
-            if remaining != size {
+            let tail_bytes = data.get(p..).ok_or_else(|| {
+                Error::new(format!(
+                    "raw tail frame {i} offset {p} exceeds chunk length {}",
+                    data.len()
+                ))
+            })?;
+            if tail_bytes.len() != size {
                 return Err(Error::new(format!(
-                    "raw tail frame {i} at chunk offset {p} has {remaining} bytes, expected {size}"
+                    "raw tail frame {i} at chunk offset {p} has {} bytes, expected {size}",
+                    tail_bytes.len()
                 )));
             }
-            frames.push(data[p..].to_vec());
+            frames.push(tail_bytes.to_vec());
             break;
         }
         let (frame, end) = decode_lzss(data, p, size)
@@ -238,6 +244,14 @@ mod tests {
         assert_eq!(
             decode_chunk_frames(&same_len_lzss, &[7], TailFrame::Lzss).unwrap(),
             vec![vec![65; 7]]
+        );
+
+        // Regression: alignment advancing past the end of a truncated chunk returns Err instead of panicking,
+        // while an empty raw tail aligned right at `data.len()` remains valid.
+        assert!(decode_chunk_frames(&[0x01, 0, 0], &[0, 0], TailFrame::Raw).is_err());
+        assert_eq!(
+            decode_chunk_frames(&[0x01, 0, 0, 0], &[0, 0], TailFrame::Raw).unwrap(),
+            vec![vec![], vec![]]
         );
     }
 

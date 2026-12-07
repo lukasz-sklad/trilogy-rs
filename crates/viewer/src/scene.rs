@@ -956,7 +956,17 @@ pub fn build_with_enemies(
         &mut scene.vertices,
         &mut scene.indices,
     );
-    for enemy in scene.enemies.items.iter().flatten() {
+    let spawn_supply = scene
+        .logic
+        .enemy_spawn_supply(&scene.grid, &scene.panels, &scene.doors);
+    scene.enemies.mark_attainable(&spawn_supply);
+    for enemy in scene
+        .enemies
+        .items
+        .iter()
+        .flatten()
+        .filter(|e| e.attainable)
+    {
         *scene.to_shoot.entry(enemy.original_kind).or_default() += 1;
     }
     let opaque = scene.indices.len() as u32;
@@ -1694,5 +1704,50 @@ mod tests {
         assert_eq!(scene.enemies.items[0].as_ref().unwrap().health, 16);
         assert_eq!(scene.enemies.killed_aliens(), 0);
         assert_eq!(scene.assessment(&[6])[0], 0);
+    }
+
+    #[test]
+    fn unattainable_waiting_enemies_are_excluded_from_mission_totals() {
+        // 3×1 strip:
+        // - enemy 0: active immediately at cell 2 (kind 6)
+        // - enemy 1: waiting (needs = 1) at cell 2, backed by BY_PLAYER action on cell 1
+        // - enemy 2: waiting (needs = 2) at cell 2, with NO reachable trigger supply
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
+        let enemy = |needs| {
+            let mut r = [0u8; 20];
+            r[0] = 6;
+            r[1] = 2;
+            r[2] = 0;
+            r[8] = needs;
+            r
+        };
+        build::all(
+            &mut data,
+            &build::Tables {
+                enemies: &[enemy(0), enemy(1), enemy(2)],
+                actions: &[[0; 4], [level::BY_PLAYER, 0, 1, 0]],
+                commands: &[[level::Command::ENEMY, 255, 1, 1]],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..3 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        map.grid.cell_mut(1, 0).unwrap().0[15] = 1;
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        // Only enemy 0 and enemy 1 are attainable (enemy 2 stays unreachable).
+        assert_eq!(scene.enemies.total(6), 2);
+        assert_eq!(scene.enemies.total_aliens(), 2);
+
+        // Trigger spawn of enemy 1 and kill both attainable enemies.
+        let (x1, _, z1) = scene.grid.cell_centre(1, 0);
+        scene.walk_into([x1 as f32, z1 as f32]);
+        scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32);
+        scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32);
+        assert_eq!(scene.enemies.killed(6), 2);
+        assert_eq!(scene.objectives(&[6]), 100);
+        assert_eq!(scene.assessment(&[6])[0], 100);
     }
 }

@@ -4,6 +4,7 @@
 //! a battery), pickups brought out, the level's exit. A command that cannot be done (a door that needs another
 //! switch first, a lift on its way) ends the chain there.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use trilogy_formats::level::{self, Command, Grid};
@@ -161,6 +162,69 @@ impl Logic {
             }
         }
         pickups
+    }
+
+    /// Maximum `Command::ENEMY` spawn counts that reachable level triggers (`grid` cells, `panels`, and `doors`)
+    /// can deliver to each enemy record index.
+    pub fn enemy_spawn_supply(
+        &self,
+        grid: &Grid,
+        panels: &Panels,
+        doors: &[Door],
+    ) -> HashMap<usize, u8> {
+        let mut reachable = vec![false; self.actions.len()];
+        for cell in &grid.cells {
+            let action = usize::from(cell.action());
+            if action > 0 && action < reachable.len() {
+                reachable[action] = true;
+            }
+        }
+        for panel in &panels.panels {
+            if let Some(action) = self.switch_action(panel.object)
+                && action < reachable.len()
+            {
+                reachable[action] = true;
+            }
+        }
+        for door in doors {
+            if let Some(action) = (1..self.actions.len()).find(|&a| {
+                self.has(a, Command::OPEN_DOOR, Some(door.number))
+                    && !self.has(a, Command::SWITCH, None)
+            }) {
+                reachable[action] = true;
+            }
+        }
+
+        let mut supply: HashMap<usize, u8> = HashMap::new();
+        for (idx, action) in self.actions.iter().enumerate().skip(1) {
+            if !reachable[idx]
+                || action.runs == 0
+                || action.by & (level::BY_PLAYER | level::BY_SHOT) == 0
+            {
+                continue;
+            }
+            let mut seen = [false; 256];
+            let mut at = action.first;
+            while at != 255 && !seen[usize::from(at)] {
+                seen[usize::from(at)] = true;
+                let Some(&command) = self.commands.get(usize::from(at)) else {
+                    break;
+                };
+                if command.op == Command::ENEMY && command.delta > 0 {
+                    let add = if action.runs == 255 {
+                        u8::MAX
+                    } else {
+                        action.runs.saturating_mul(command.delta)
+                    };
+                    supply
+                        .entry(usize::from(command.target))
+                        .and_modify(|v| *v = v.saturating_add(add))
+                        .or_insert(add);
+                }
+                at = command.next;
+            }
+        }
+        supply
     }
 
     /// The player is in a cell whose action is `action` (0: none). It runs as they walk in; while they stay, what

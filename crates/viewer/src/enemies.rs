@@ -733,6 +733,7 @@ pub struct Enemy {
     speed: f32,
     counted: u8,
     needs: u8,
+    pub attainable: bool,
     on_ceiling: bool,
     light: u32,
     frame: usize,
@@ -792,6 +793,7 @@ impl Enemy {
             speed,
             counted,
             needs: record.needs(),
+            attainable: true,
             on_ceiling,
             light: u32::from(cell.0[6] & 127) * 4,
             frame: 0,
@@ -1041,10 +1043,24 @@ impl Enemies {
             if !enemy.on_ceiling {
                 enemy.position[1] = floor as f32;
             }
+            enemy.attainable = true;
             enemy.set_state(State::Idle);
             self.dirty = true;
         }
         true
+    }
+
+    /// Marks which waiting enemies can reach `needs` using the reachable `Command::ENEMY` supply on the level.
+    pub fn mark_attainable(&mut self, supply: &HashMap<usize, u8>) {
+        for (idx, slot) in self.items.iter_mut().enumerate() {
+            let Some(enemy) = slot else { continue };
+            enemy.attainable = if enemy.state != State::Waiting {
+                true
+            } else {
+                let needed = enemy.needs.saturating_sub(enemy.counted);
+                supply.get(&idx).copied().unwrap_or(0) >= needed
+            };
+        }
     }
 
     /// Number of aliens killed for `kind` (`1..=14`).
@@ -1059,18 +1075,22 @@ impl Enemies {
         self.killed.iter().sum()
     }
 
-    /// Total spawned enemies recorded for `kind` (`1..=14`).
+    /// Total attainable enemies recorded for `kind` (`1..=14`).
     pub fn total(&self, kind: u8) -> usize {
         self.items
             .iter()
             .flatten()
-            .filter(|enemy| enemy.original_kind == kind)
+            .filter(|enemy| enemy.attainable && enemy.original_kind == kind)
             .count()
     }
 
-    /// Total spawned enemies across all `1..=14` enemy kinds.
+    /// Total attainable enemies across all `1..=14` enemy kinds.
     pub fn total_aliens(&self) -> usize {
-        self.items.iter().flatten().count()
+        self.items
+            .iter()
+            .flatten()
+            .filter(|enemy| enemy.attainable)
+            .count()
     }
 
     /// Synchronizes grounded non-waiting enemies with the current floor height (such as active lifts).
