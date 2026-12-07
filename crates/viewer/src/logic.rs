@@ -4,12 +4,14 @@
 //! a battery), pickups brought out, the level's exit. A command that cannot be done (a door that needs another
 //! switch first, a lift on its way) ends the chain there.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use trilogy_formats::level::{self, Command, Grid};
 
 use crate::animation::Animations;
 use crate::doors::{Door, Unlock};
+use crate::enemies::Enemies;
 use crate::inventory::{Inventory, kind};
 use crate::lifts::Lift;
 use crate::lighting::Lights;
@@ -94,6 +96,7 @@ pub struct World<'a> {
     pub animations: &'a mut Animations,
     pub panels: &'a mut Panels,
     pub pickups: &'a mut Pickups,
+    pub enemies: &'a mut Enemies,
     pub inventory: &'a mut Inventory,
 }
 
@@ -159,6 +162,100 @@ impl Logic {
             }
         }
         pickups
+    }
+
+    /// Maximum `Command::ENEMY` spawn counts that reachable level triggers (`grid` cells, `panels`, and `doors`)
+    /// can deliver to each enemy record index.
+    pub fn enemy_spawn_supply(
+        &self,
+        grid: &Grid,
+        panels: &Panels,
+        doors: &[Door],
+        pickups: &Pickups,
+    ) -> HashMap<usize, u8> {
+        let mut reachable = vec![false; self.actions.len()];
+        let mut reusable = vec![false; self.actions.len()];
+        for cell in &grid.cells {
+            let action = usize::from(cell.action());
+            if action > 0 && action < reachable.len() {
+                reachable[action] = true;
+            }
+        }
+        for panel in &panels.panels {
+            if let Some(action) = self.switch_action(panel.object)
+                && action < reachable.len()
+            {
+                reachable[action] = true;
+                if panel.takes_a_battery() {
+                    reusable[action] = true;
+                }
+            }
+        }
+        for door in doors {
+            if let Some(action) = (1..self.actions.len()).find(|&a| {
+                self.has(a, Command::OPEN_DOOR, Some(door.number))
+                    && !self.has(a, Command::SWITCH, None)
+            }) {
+                reachable[action] = true;
+            }
+        }
+
+        let command_can_refuse = |c: &Command| match c.op {
+            Command::NOTHING
+            | Command::LIGHT
+            | Command::ANIMATION
+            | Command::EXIT
+            | Command::ENEMY => false,
+            Command::UNLOCK_DOOR => doors
+                .iter()
+                .find(|d| d.number == usize::from(c.target))
+                .is_none_or(Door::sealed),
+            Command::PICKUP => usize::from(c.target) >= pickups.items.len(),
+            _ => true,
+        };
+
+        let mut supply: HashMap<usize, u8> = HashMap::new();
+        for (idx, action) in self.actions.iter().enumerate().skip(1) {
+            if !reachable[idx]
+                || action.runs == 0
+                || action.by & (level::BY_PLAYER | level::BY_SHOT) == 0
+            {
+                continue;
+            }
+            let mut seen = [false; 256];
+            let mut at = action.first;
+            let mut chain = Vec::new();
+            let clean_end = loop {
+                if at == 255 {
+                    break true;
+                }
+                if seen[usize::from(at)] {
+                    break false;
+                }
+                seen[usize::from(at)] = true;
+                let Some(&command) = self.commands.get(usize::from(at)) else {
+                    break false;
+                };
+                chain.push(command);
+                at = command.next;
+            };
+            for (pos, &command) in chain.iter().enumerate() {
+                if command.op == Command::ENEMY && command.delta > 0 {
+                    let later_can_refuse =
+                        !clean_end || chain[pos + 1..].iter().any(command_can_refuse);
+                    let add = if action.runs == 255 || reusable[idx] || later_can_refuse {
+                        u8::MAX
+                    } else {
+                        action.runs.saturating_mul(command.delta)
+                    };
+                    supply
+                        .entry(usize::from(command.target))
+                        .and_modify(|v| *v = v.saturating_add(add))
+                        .or_insert(add);
+                }
+            }
+        }
+        supply
     }
 
     /// The player is in a cell whose action is `action` (0: none). It runs as they walk in; while they stay, what
@@ -388,11 +485,11 @@ impl Logic {
                     return false;
                 }
             }
-            // Enemies come in a later step: what brings them out does nothing yet.
             Command::ENEMY => {
                 if run.again {
                     return false;
                 }
+                let _ = world.enemies.count(target, command.delta, world.grid);
             }
             Command::SWITCH => {
                 if !run.used {
@@ -608,6 +705,7 @@ mod tests {
         animations: Animations,
         panels: Panels,
         pickups: Pickups,
+        enemies: Enemies,
         inventory: Inventory,
         logic: Logic,
     }
@@ -634,7 +732,7 @@ mod tests {
             let lifts = vec![Lift::new(0, &lift, &grid, 0..0, Vec::new()).unwrap()];
             let mut light = Light([0; 28]);
             light.0[27] = 2;
-            let mut vertices = Vec::new();
+            let vertices = Vec::new();
             let looks = || std::array::from_fn::<_, LOOKS, _>(|_| 0..0);
             let switches = vec![
                 Panel::new(
@@ -699,6 +797,24 @@ mod tests {
                 0..0,
                 Vec::new(),
             );
+            let mut enemy_bytes = [0u8; 20];
+            enemy_bytes[0] = 2;
+            enemy_bytes[1] = 1;
+            enemy_bytes[2] = 1;
+            enemy_bytes[5] = 1;
+            enemy_bytes[8] = 1;
+            let enemy_rec = level::Enemy {
+                kind: 2,
+                bytes: enemy_bytes,
+            };
+            let mut vertices = vertices;
+            let enemies = Enemies::new(
+                &[enemy_rec],
+                &grid,
+                Default::default(),
+                &mut vertices,
+                &mut Vec::new(),
+            );
             let pickups = Pickups::new(vec![Some(battery)], 0..0, &grid, &mut []);
             Self {
                 panels: Panels::new(switches, &mut vertices),
@@ -708,6 +824,7 @@ mod tests {
                 lights: Lights::new(&[light]),
                 animations: Animations::default(),
                 pickups,
+                enemies,
                 inventory: Inventory {
                     batteries: 1,
                     ..Inventory::default()
@@ -727,6 +844,7 @@ mod tests {
                     animations: &mut self.animations,
                     panels: &mut self.panels,
                     pickups: &mut self.pickups,
+                    enemies: &mut self.enemies,
                     inventory: &mut self.inventory,
                 },
             )
@@ -986,6 +1104,7 @@ mod tests {
                 animations: &mut level.animations,
                 panels: &mut level.panels,
                 pickups: &mut level.pickups,
+                enemies: &mut level.enemies,
                 inventory: &mut level.inventory,
             };
             level.logic.shot_into(action, &mut world)
@@ -998,5 +1117,120 @@ mod tests {
         assert!(level.doors[1].unlocked());
         // Runs once (runs = 1): second shot does nothing.
         assert_eq!(shot(&mut level, 4), NOTHING);
+
+        // Action referencing ENEMY command spawns the waiting enemy.
+        level.logic.actions.push(action(1, 14, 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, 1, 0, 255));
+        assert_eq!(
+            level.enemies.items[0].as_ref().unwrap().state,
+            crate::enemies::State::Waiting
+        );
+        level.walk_into(11);
+        assert_eq!(
+            level.enemies.items[0].as_ref().unwrap().state,
+            crate::enemies::State::Idle
+        );
+    }
+
+    #[test]
+    fn enemy_spawn_supply_treats_repeatable_battery_and_refusable_chains_as_unbounded() {
+        let mut level = Level::new();
+        let next = level.logic.commands.len() as u8;
+        // Cell action (runs = 1): plain ENEMY(target=1, delta=1) -> exact supply 1.
+        level.logic.actions.push(action(1, next, 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, 1, 1, 255));
+        let plain_action = (level.logic.actions.len() - 1) as u8;
+
+        // Cell action (runs = 1): ENEMY(target=2, delta=1) -> OPEN_DOOR (can refuse and preserve runs) -> unbounded.
+        let door_cmd = level.logic.commands.len() as u8;
+        level.logic.actions.push(action(1, door_cmd, 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, 1, 2, door_cmd + 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::OPEN_DOOR, 1, 0, 255));
+        let refusable_action = (level.logic.actions.len() - 1) as u8;
+
+        // Battery switch 5 (action 8, runs = 1): SWITCH(target=5) -> ENEMY(target=3, delta=1) -> unbounded.
+        let bat_cmd = level.logic.commands.len() as u8;
+        level.logic.commands[10].next = bat_cmd;
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, 1, 3, 255));
+
+        // Chain ENEMY(target=4, delta=1) -> ENEMY(target=5, delta=1) -> 255 (runs = 1): exact supply 1 each.
+        let pair_cmd = level.logic.commands.len() as u8;
+        level.logic.actions.push(action(1, pair_cmd, 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, 1, 4, pair_cmd + 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, 1, 5, 255));
+        let pair_action = (level.logic.actions.len() - 1) as u8;
+
+        // Non-battery switch (kind 24, object 7, runs = 1): SWITCH -> ENEMY(target=6, delta=1) -> UNLOCK_DOOR(0).
+        level.panels.panels.push(Panel::new(
+            7,
+            24,
+            [2560.0, 64.0, 2560.0],
+            Some(SOUTH),
+            std::array::from_fn(|_| 0..0),
+            &[],
+        ));
+        let sw_cmd = level.logic.commands.len() as u8;
+        level.logic.actions.push(action(1, sw_cmd, 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::SWITCH, 1, 7, sw_cmd + 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, 1, 6, sw_cmd + 2));
+        level
+            .logic
+            .commands
+            .push(command(Command::UNLOCK_DOOR, 1, 0, 255));
+
+        level.grid.cell_mut(0, 0).unwrap().0[15] = plain_action;
+        level.grid.cell_mut(1, 0).unwrap().0[15] = refusable_action;
+        level.grid.cell_mut(2, 0).unwrap().0[15] = pair_action;
+
+        let supply = level.logic.enemy_spawn_supply(
+            &level.grid,
+            &level.panels,
+            &level.doors,
+            &level.pickups,
+        );
+        assert_eq!(supply.get(&1), Some(&1));
+        assert_eq!(supply.get(&2), Some(&u8::MAX));
+        assert_eq!(supply.get(&3), Some(&u8::MAX));
+        assert_eq!(supply.get(&4), Some(&1));
+        assert_eq!(supply.get(&5), Some(&1));
+        assert_eq!(supply.get(&6), Some(&1));
+
+        // Out-of-range ENEMY target does not abort subsequent commands such as EXIT.
+        let oob_cmd = level.logic.commands.len() as u8;
+        level.logic.actions.push(action(1, oob_cmd, 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, 1, 200, oob_cmd + 1));
+        level.logic.commands.push(command(Command::EXIT, 0, 0, 255));
+        let oob_action = (level.logic.actions.len() - 1) as u8;
+        assert_eq!(level.walk_into(oob_action), [Said::Exit]);
     }
 }

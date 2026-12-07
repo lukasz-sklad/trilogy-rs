@@ -108,16 +108,16 @@ końcu 46%), idzie do następnej; kto za mało, zaczyna misję od nowa, z tym, c
 wpuszcza do misji dodatkowej na czas (30 do 60 sekund), która kończy się wyjściem albo z upływem czasu; pozostałe
 sekundy widać w lewym górnym rogu, zielone, a od 17 migające na czerwono i żółto. Na następny
 poziom przechodzą zdrowie, pancerz, broń, amunicja, granaty i ładunki; baterie, lampy, gogle, identyfikatory i mapa
-zostają na poprzednim. Dopóki nie ma strzelania, cele, które go wymagają (wrogowie, skrzynie, beczki, zapory,
-identyfikatory, które wypadają tylko ze skrzyń i z wrogów), liczą się jako wykonane. Poziomy spoza kampanii (np.
-`9xx`) nigdzie nie prowadzą.
+zostają na poprzednim. Cele wymagające niszczenia skrzyń, beczek i zapór oraz identyfikatory, które wypadają
+tylko ze skrzyń i z wrogów, liczą się jeszcze jako wykonane, natomiast zabici wrogowie zliczają się już na bieżąco.
+Poziomy spoza kampanii (np. `9xx`) nigdzie nie prowadzą.
 
 Po misji gra pokazuje ocenę, jak na PC: na tle menu (`GFX/LOGOSGFX.BND`) trzy wiersze, czyli zabici obcy, odkryte
 sekretne miejsca i wykonana część misji, każdy z procentem liczonym w górę i paskiem w barwach od czerwieni do
 zieleni (czcionka i ramka paska z `GFX/FONT1GFX.BND`, barwy z `PALS/NEWFONT.PAL`, napisy z tabeli tekstów gry).
 Gdy wszystko się doliczy, dowolny klawisz albo przycisk pada prowadzi dalej (poza Esc, F11, Alt+Enter i ☰, które
-robią to, co zwykle). Sekretne miejsce odkrywa się, wchodząc na nie. Dopóki nie ma strzelania, obcych jest 0%. Po
-misjach dodatkowych i kilku innych, po których gra nie ocenia, oceny nie ma.
+robią to, co zwykle). Sekretne miejsce odkrywa się, wchodząc na nie. Procent zabitych obcych odzwierciedla wrogów
+zabitych w misji. Po misjach dodatkowych i kilku innych, po których gra nie ocenia, oceny nie ma.
 
 Przed każdą misją kampanii jest odprawa, jak w grze na PC: obraz rozdziału (`GFX/COLONY.BND`, `PRISHOLD.BND`,
 `BONESHIP.BND`), nagłówki z tabeli tekstów gry i tekst misji z `LANGUAGE/MISSION?.TXT` w języku paneli, pisany ich
@@ -149,7 +149,14 @@ Broń w ręku (sprite'y z `GFX/MM9.B16`, `SHOTGUN.B16`, `PULSE.B16`, `FLAME.B16`
 panelami: strzela lewym przyciskiem myszy (przy rozglądaniu), klawiszem Ctrl albo prawym spustem pada, zużywa amunicję
 (karabin pulsacyjny strzela serią po 3 pociski), wywołuje krótki błysk wystrzału, automatycznie przeładowuje z zapasowych
 magazynków albo przełącza się na kolejną załadowaną broń (gdy skończy się cała amunicja, pistolet dostaje ostatni
-awaryjny nabój), a trafienie w komórkę z akcją wyzwalaną strzałem (`BY_SHOT`) ją uruchamia.
+awaryjny nabój), rani wrogów zależnie od wybranej broni, a trafienie w komórkę z akcją wyzwalaną strzałem
+(`BY_SHOT`) ją uruchamia.
+
+Przeciwnicy (14 rodzajów z `NME/*.B16`: jaja, facehuggery, ksenomorfy i osobniki na sufitach, ludzie i mutanty z bronią
+palną) wyświetlają się jako trójwymiarowe billboardy w korytarzach i pojawiają się od razu albo po wyzwoleniu
+akcji poziomu (`ENEMY`). Kiedy zobaczą gracza w linii wzroku, ruszają w pościg (te z sufitu zeskakują na podłogę) i
+atakują wręcz lub z dystansu, zadając obrażenia graczowi. Trafienia wywołują animację bólu, a po zejściu zdrowia do
+zera — animację śmierci i doliczenie zabójstwa do wyniku oraz celów misji.
 
 Nad poziomem są panele gry (z `LANGUAGE/PNL0GFX?.BND`, w trzeciej sekcji `PNL1`): u góry po prawej zdrowie, pod
 nim ładunki (z karabinem pulsacyjnym w ręku: granaty), pancerz oraz pozostałe sekundy butów i hipo, na dole po lewej

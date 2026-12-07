@@ -31,6 +31,7 @@ use crate::campaign::{self, After, Campaign};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::choose::{Choice, Chooser};
 use crate::clock::{Clock, TICKS};
+use crate::enemies::{self, EnemyArt};
 use crate::hud::{self, Hud};
 use crate::inventory::{Inventory, Lit};
 use crate::logic::Said;
@@ -80,8 +81,8 @@ pub fn judge(campaign: &Campaign, scene: &Scene, code: &str) -> Option<After> {
     let kinds = campaign::objectives(mission);
     let percent = scene.objectives(kinds);
     let after = campaign.after(mission, percent);
-    let shooting = if kinds.iter().any(|&kind| campaign::needs_shooting(kind)) {
-        " (what needs shooting counted as done)"
+    let shooting = if kinds.iter().any(|&kind| campaign::pre_credited(kind)) {
+        " (vents and destructibles counted as done)"
     } else {
         ""
     };
@@ -218,13 +219,14 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
             .inspect_err(|error| note(&format!("pickups not drawn: {error:#}")))
             .ok(),
     };
-    let scene = scene::build(&map, &models, &pages);
+    let enemy_art = read_enemies(game, &map);
+    let scene = scene::build_with_enemies(&map, &models, &pages, &enemy_art);
     for problem in &scene.problems {
         note(&format!("{path}: {problem}"));
     }
     note(&format!(
         "{path}: {}×{} cells, {} triangles ({} see-through), {} faces left out, {} doors, {} lifts, {} pickups, \
-         {} texture layers",
+         {} enemies, {} texture layers",
         map.grid.width,
         map.grid.depth,
         scene.indices.len() / 3,
@@ -233,6 +235,7 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
         scene.doors.len(),
         scene.lifts.len(),
         scene.pickups.items.iter().flatten().count(),
+        scene.enemies.items.iter().flatten().count(),
         scene.layers.len()
     ));
     Ok(scene)
@@ -560,6 +563,44 @@ pub fn read_weapons(game: &mut GameData) -> WeaponArt {
     art
 }
 
+/// Decodes the enemy sprite banks (`NME/*.B16`) needed by `map`, skipping any missing or unreadable bundle
+/// with a note.
+pub fn read_enemies(game: &mut GameData, map: &level::Map) -> EnemyArt {
+    let mut art = EnemyArt::default();
+    let mut needed = [false; enemies::KINDS];
+    for enemy in map.enemies().unwrap_or_default() {
+        if let Some(slot) = usize::from(enemy.kind)
+            .checked_sub(1)
+            .filter(|&i| i < enemies::KINDS)
+        {
+            needed[slot] = true;
+            if enemy.kind == 8 {
+                needed[5] = true;
+            } else if enemy.kind == 9 {
+                needed[4] = true;
+            }
+        }
+    }
+    for (idx, load) in needed.into_iter().enumerate() {
+        if !load {
+            continue;
+        }
+        let kind = (idx + 1) as u8;
+        let Some(path) = enemies::file_path(kind) else {
+            continue;
+        };
+        match game
+            .read(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|data| EnemyArt::decode_kind(kind, &data))
+        {
+            Ok(sprites) => art.kinds[idx] = Some(sprites),
+            Err(error) => note(&format!("{path}: enemy sprites not loaded: {error:#}")),
+        }
+    }
+    art
+}
+
 /// Walking speed, world units a second (a cell is 512); Shift doubles it.
 pub const WALK_SPEED: f32 = 1536.0;
 /// Flying speed; Shift makes it three times as fast.
@@ -618,6 +659,11 @@ impl Camera {
         Vec3::new(-self.yaw.sin(), 0.0, self.yaw.cos())
     }
 
+    /// The camera's horizontal right vector for facing billboard sprites.
+    pub fn right(&self) -> [f32; 3] {
+        self.ahead().cross(Vec3::Y).normalize_or(Vec3::X).to_array()
+    }
+
     /// Uses the switch or the door ahead. Returns what the player is told.
     pub fn use_ahead(&self, scene: &mut Scene) -> Vec<Said> {
         let ahead = self.ahead();
@@ -630,7 +676,8 @@ impl Camera {
 
     /// Fires a shot along the camera's forward direction. Returns what the player is told.
     pub fn shoot(&self, scene: &mut Scene) -> Vec<Said> {
-        scene.shoot(self.position.to_array(), self.forward().to_array())
+        let damage = weapons::damage(scene.inventory.weapon);
+        scene.shoot(self.position.to_array(), self.forward().to_array(), damage)
     }
 
     /// Moves the doors and lifts on, the doors the camera stands in kept open; `moved` hears of the vertices of
@@ -831,11 +878,12 @@ struct Viewer {
 impl Viewer {
     /// `game` at level `current` of `levels`.
     fn new(mut game: GameData, levels: Vec<String>, current: usize) -> Result<Self> {
-        let scene = load_scene(&mut game, &levels[current])?;
+        let mut scene = load_scene(&mut game, &levels[current])?;
         let hud = read_hud(&mut game, &levels[current]);
         let weapons_art = read_weapons(&mut game);
         let campaign = read_campaign(&mut game);
         let camera = Camera::at_start(&scene);
+        scene.place_enemies(camera.right());
         let mut viewer = Self {
             game,
             copy: None,
@@ -1264,6 +1312,8 @@ impl Viewer {
         if let Some(inventory) = inventory {
             scene.inventory = inventory;
         }
+        let camera = Camera::at_start(&scene);
+        scene.place_enemies(camera.right());
         if let Some(gpu) = gpu {
             gpu.renderer.load(&gpu.device, &gpu.queue, &scene)?;
         }
@@ -1368,7 +1418,6 @@ impl Viewer {
             }
         }
         let changes = self.scene.update(elapsed);
-        self.hud.update(elapsed);
         if let Some(left) = &mut self.time_left {
             *left = left.saturating_sub(self.clock.run(elapsed));
             if *left == 0 {
@@ -1377,6 +1426,21 @@ impl Viewer {
                 self.finished = true;
             }
         }
+        let enemy_verts = if self.finished {
+            None
+        } else {
+            let was_dead = self.scene.inventory.dead;
+            let verts = self.scene.update_enemies(
+                elapsed,
+                self.camera.position.to_array(),
+                self.camera.right(),
+            );
+            if !was_dead && self.scene.inventory.dead {
+                self.died = true;
+            }
+            verts
+        };
+        self.hud.update(elapsed);
         if let Some(gpu) = gpu {
             if changes.lights {
                 gpu.renderer
@@ -1386,7 +1450,12 @@ impl Viewer {
                 gpu.renderer
                     .write_vertices(&gpu.queue, range.start, &self.scene.vertices[range]);
             }
-            for range in changes.panels.into_iter().chain(changes.pickups) {
+            for range in changes
+                .panels
+                .into_iter()
+                .chain(changes.pickups)
+                .chain(enemy_verts)
+            {
                 gpu.renderer
                     .write_vertices(&gpu.queue, range.start, &self.scene.vertices[range]);
             }

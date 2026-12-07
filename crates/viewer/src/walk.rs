@@ -7,7 +7,8 @@
 //! whole circle, for landing. A cell with no floor face is outside the level, unless a model is its floor
 //! ([`MODEL_FLOOR`]).
 
-use trilogy_formats::level::{CELL_SIZE, Grid};
+use glam::Vec3;
+use trilogy_formats::level::{CELL_SIZE, Cell, Grid};
 
 /// The face number a cell is given when its floor is a model's, a lift's: no map has that many faces. Lifts have no
 /// floor faces of their own in the map; with this the player can walk on them.
@@ -31,6 +32,192 @@ pub(crate) fn in_diagonal_wall(kind: u8, lx: i32, lz: i32) -> bool {
         28 => lx + lz >= 511,
         _ => false,
     }
+}
+
+fn diagonal_wall_t(
+    kind: u8,
+    origin: [f32; 3],
+    dir: Vec3,
+    cell_x0: f32,
+    cell_z0: f32,
+    t_enter: f32,
+    t_exit: f32,
+) -> f32 {
+    let fx = origin[0] - cell_x0;
+    let fz = origin[2] - cell_z0;
+    let (num, den) = match kind {
+        25 | 28 => (511.0 - (fx + fz), dir.x + dir.z),
+        26 | 27 => (fz - fx, dir.x - dir.z),
+        _ => return t_enter,
+    };
+    if den.abs() > 1e-6 {
+        (num / den).clamp(t_enter, t_exit)
+    } else {
+        t_enter
+    }
+}
+
+/// Traverses every grid cell along `origin + dir * t` (`t <= max_t`) via 2D DDA, calling `on_cell` as each cell
+/// is entered, and stops at the first missing floor, solid cell, diagonal wall, half-step riser, ramp floor or
+/// ceiling. Returns `(stop_t, blocked)`.
+pub(crate) fn trace_ray(
+    grid: &Grid,
+    origin: [f32; 3],
+    dir: Vec3,
+    max_t: f32,
+    mut on_cell: impl FnMut(u16, u16, &Cell, f32),
+) -> (f32, bool) {
+    if dir.length_squared() == 0.0 || max_t <= 0.0 {
+        return (0.0, false);
+    }
+    let cell_size = CELL_SIZE as f32;
+    let half_w = f32::from(grid.width) * (cell_size * 0.5);
+    let half_d = f32::from(grid.depth) * (cell_size * 0.5);
+    let ox = origin[0] + half_w;
+    let oz = origin[2] + half_d;
+
+    let mut col = (ox / cell_size).floor() as i32;
+    let mut row = (oz / cell_size).floor() as i32;
+
+    let (step_x, t_delta_x, mut t_max_x) = if dir.x > 0.0 {
+        (
+            1i32,
+            cell_size / dir.x,
+            ((col as f32 + 1.0) * cell_size - ox) / dir.x,
+        )
+    } else if dir.x < 0.0 {
+        (
+            -1i32,
+            -cell_size / dir.x,
+            (col as f32 * cell_size - ox) / dir.x,
+        )
+    } else {
+        (0, f32::INFINITY, f32::INFINITY)
+    };
+    let (step_z, t_delta_z, mut t_max_z) = if dir.z > 0.0 {
+        (
+            1i32,
+            cell_size / dir.z,
+            ((row as f32 + 1.0) * cell_size - oz) / dir.z,
+        )
+    } else if dir.z < 0.0 {
+        (
+            -1i32,
+            -cell_size / dir.z,
+            (row as f32 * cell_size - oz) / dir.z,
+        )
+    } else {
+        (0, f32::INFINITY, f32::INFINITY)
+    };
+
+    let mut t_enter = 0.0f32;
+    while t_enter <= max_t {
+        let (Ok(ux), Ok(uz)) = (u16::try_from(col), u16::try_from(row)) else {
+            return (t_enter, true);
+        };
+        let Some(&cell) = grid.cell(ux, uz) else {
+            return (t_enter, true);
+        };
+        let t_exit = t_max_x.min(t_max_z).min(max_t);
+        on_cell(ux, uz, &cell, t_enter);
+        if cell.face().is_none() || cell.solid() {
+            return (t_enter, true);
+        }
+        let cell_x0 = f32::from(ux) * cell_size - half_w;
+        let cell_z0 = f32::from(uz) * cell_size - half_d;
+        let local = |t: f32| {
+            (
+                ((origin[0] + dir.x * t) - cell_x0)
+                    .round()
+                    .clamp(0.0, 511.0) as i32,
+                ((origin[2] + dir.z * t) - cell_z0)
+                    .round()
+                    .clamp(0.0, 511.0) as i32,
+            )
+        };
+        let (lx0, lz0) = local(t_enter);
+        let (lx1, lz1) = local(t_exit);
+        if in_diagonal_wall(cell.kind(), lx0, lz0) {
+            return (t_enter, true);
+        }
+        let mut hit_t: Option<f32> = None;
+        let mut limit = t_exit;
+        if in_diagonal_wall(cell.kind(), lx1, lz1) {
+            let t = diagonal_wall_t(cell.kind(), origin, dir, cell_x0, cell_z0, t_enter, limit);
+            hit_t = Some(t);
+            limit = t;
+        }
+        let ceil = cell.ceiling() as f32;
+        if origin[1] + dir.y * t_enter >= ceil {
+            return (t_enter, true);
+        }
+        if origin[1] + dir.y * limit >= ceil {
+            let t = if dir.y > 1e-6 {
+                ((ceil - origin[1]) / dir.y).clamp(t_enter, limit)
+            } else {
+                t_enter
+            };
+            hit_t = Some(t);
+            limit = t;
+        }
+        let x_min = cell_x0.round() as i32;
+        let z_min = cell_z0.round() as i32;
+        let half_seam = match cell.kind() {
+            45 | 48 if dir.z.abs() > 1e-6 => Some((cell_z0 + 256.5 - origin[2]) / dir.z),
+            46 | 47 if dir.x.abs() > 1e-6 => Some((cell_x0 + 256.5 - origin[0]) / dir.x),
+            _ => None,
+        }
+        .filter(|&t| t > t_enter && t < limit);
+        if let Some(t_seam) = half_seam
+            && (origin[1] + dir.y * t_seam) <= (cell.floor() + 128) as f32
+        {
+            hit_t = Some(t_seam);
+            limit = t_seam;
+        }
+        if cell.kind() < 45 {
+            let floor = cell.floor() as f32;
+            if origin[1] + dir.y * t_enter <= floor {
+                return (t_enter, true);
+            }
+            if origin[1] + dir.y * limit <= floor {
+                let t = if dir.y < -1e-6 {
+                    ((floor - origin[1]) / dir.y).clamp(t_enter, limit)
+                } else {
+                    t_enter
+                };
+                hit_t = Some(t);
+            }
+        } else {
+            for t in [t_enter, (t_enter + limit) * 0.5, limit] {
+                let px = ((origin[0] + dir.x * t).round() as i32).clamp(x_min, x_min + 511);
+                let pz = ((origin[2] + dir.z * t).round() as i32).clamp(z_min, z_min + 511);
+                let Some(floor) = grid.floor_at(px, pz) else {
+                    hit_t = Some(t);
+                    break;
+                };
+                if (origin[1] + dir.y * t) <= floor as f32 {
+                    hit_t = Some(t);
+                    break;
+                }
+            }
+        }
+        if let Some(t) = hit_t {
+            return (t, true);
+        }
+        if t_exit >= max_t {
+            return (max_t, false);
+        }
+        if t_max_x <= t_max_z {
+            t_enter = t_max_x;
+            t_max_x += t_delta_x;
+            col += step_x;
+        } else {
+            t_enter = t_max_z;
+            t_max_z += t_delta_z;
+            row += step_z;
+        }
+    }
+    (max_t, false)
 }
 
 /// Whether the point (x, z) can be inside a player standing at height `floor`.
@@ -238,5 +425,42 @@ mod tests {
         assert!(!stands(&g, [120.0, 120.0]));
         assert!(stands(&g, [40.0, 40.0]));
         assert!(!walk(&g, [0.0, 0.0], [f32::NAN, 0.0])[0].is_nan());
+    }
+
+    #[test]
+    fn trace_ray_stops_precisely_at_diagonal_wall_and_ceiling() {
+        // Diagonal wall kind 28 (solid where lx + lz >= 511) on a 1×1 grid spanning [-256..256, -256..256].
+        let g = grid(1, vec![cell(28, 0, ROOM)]);
+        let (t_high, blocked_high) = trace_ray(
+            &g,
+            [-256.0, 640.0, -256.0 + 450.0],
+            Vec3::X,
+            1000.0,
+            |_, _, _, _| {},
+        );
+        assert!(blocked_high);
+        assert!((t_high - 61.0).abs() < 1.0, "{t_high}");
+
+        let (t_low, blocked_low) = trace_ray(
+            &g,
+            [-256.0, 640.0, -256.0 + 150.0],
+            Vec3::X,
+            1000.0,
+            |_, _, _, _| {},
+        );
+        assert!(blocked_low);
+        assert!((t_low - 361.0).abs() < 1.0, "{t_low}");
+
+        // Open cell with ceiling at 704: ray from [-240, 640, 0] along [0.8, 0.6, 0.0] hits ceiling at t=(704-640)/0.6.
+        let open_low_ceil = grid(1, vec![cell(0, 0, 704)]);
+        let (t_ceil, blocked_ceil) = trace_ray(
+            &open_low_ceil,
+            [-240.0, 640.0, 0.0],
+            Vec3::new(0.8, 0.6, 0.0),
+            1000.0,
+            |_, _, _, _| {},
+        );
+        assert!(blocked_ceil);
+        assert!((t_ceil - (704.0 - 640.0) / 0.6).abs() < 0.1, "{t_ceil}");
     }
 }

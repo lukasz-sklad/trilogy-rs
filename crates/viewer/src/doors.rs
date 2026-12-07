@@ -133,6 +133,11 @@ impl Door {
         self.flags & SEALED == 0 && self.pressed >= self.lock
     }
 
+    /// Whether the door is sealed so switches cannot unlock it.
+    pub fn sealed(&self) -> bool {
+        self.flags & SEALED != 0
+    }
+
     /// Opens the door (it closes again after its hold).
     pub fn open(&mut self) {
         self.opening = true;

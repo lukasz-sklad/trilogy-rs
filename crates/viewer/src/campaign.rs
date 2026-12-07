@@ -63,6 +63,12 @@ pub fn needs_shooting(kind: u8) -> bool {
     !(SWITCHES.contains(&kind) || [DOORS, LIFTS, TAGS].contains(&kind))
 }
 
+/// Whether `kind` is still pre-credited as done on exit until interactive targets exist (vents and destructible
+/// objects; enemies `1..=14` are counted at runtime from kills).
+pub fn pre_credited(kind: u8) -> bool {
+    !(1..=14).contains(&kind) && needs_shooting(kind)
+}
+
 /// What mission `mission` asks the player to do.
 pub fn objectives(mission: usize) -> &'static [u8] {
     OBJECTIVES.get(mission).copied().unwrap_or_default()
@@ -218,6 +224,14 @@ mod tests {
         assert_eq!(objectives(4), [TAGS]);
         assert!(
             needs_shooting(5) && needs_shooting(20) && !needs_shooting(22) && !needs_shooting(TAGS)
+        );
+        assert!(
+            !pre_credited(5)
+                && !pre_credited(6)
+                && pre_credited(16)
+                && pre_credited(20)
+                && !pre_credited(22)
+                && !pre_credited(TAGS)
         );
         assert_eq!(objectives(99), []);
         assert_eq!(

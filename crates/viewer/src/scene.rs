@@ -7,12 +7,13 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use trilogy_formats::level::{self, CELL_SIZE, Face, Grid, Map, Model};
+use trilogy_formats::level::{self, Face, Grid, Map, Model};
 
 use crate::animation::Animations;
 use crate::campaign;
 use crate::clock::Clock;
 use crate::doors::Door;
+use crate::enemies::{Enemies, EnemyArt, EnemyAtlas};
 use crate::inventory::{Inventory, Lit, kind};
 use crate::lifts::Lift;
 use crate::lighting::Lights;
@@ -57,6 +58,8 @@ pub struct Scene {
     pub panels: Panels,
     /// The things to pick up, their models among `vertices`, and what the player carries.
     pub pickups: Pickups,
+    /// Level enemies (`1..=14`), their billboard quads among `vertices`, and kill tallies.
+    pub enemies: Enemies,
     pub inventory: Inventory,
     /// Clock running the player's timers and floor damage at 30 ticks a second.
     player_clock: Clock,
@@ -156,156 +159,57 @@ impl Scene {
         logic.walk_into(action, &mut world)
     }
 
-    /// Fires a shot from `origin` along `direction`: flashes the level lights, traverses every grid cell on the
-    /// ray via 2D DDA triggering any `BY_SHOT` cell actions, and stops at the first solid wall, diagonal wall,
-    /// floor or ceiling.
-    pub fn shoot(&mut self, origin: [f32; 3], direction: [f32; 3]) -> Vec<Said> {
+    /// Fires a shot from `origin` along `direction` with weapon damage `damage`: flashes the level lights,
+    /// traverses every grid cell via 2D DDA triggering any `BY_SHOT` cell actions up to the first enemy or wall,
+    /// diagonal wall, floor or ceiling.
+    pub fn shoot(&mut self, origin: [f32; 3], direction: [f32; 3], damage: i32) -> Vec<Said> {
         self.lights.flash();
         let dir = Vec3::from(direction).normalize_or_zero();
         if dir.length_squared() == 0.0 {
             return Vec::new();
         }
         const RANGE: f32 = 12_288.0;
-        let cell_size = CELL_SIZE as f32;
-        let half_w = f32::from(self.grid.width) * (cell_size * 0.5);
-        let half_d = f32::from(self.grid.depth) * (cell_size * 0.5);
-        let ox = origin[0] + half_w;
-        let oz = origin[2] + half_d;
-
-        let mut col = (ox / cell_size).floor() as i32;
-        let mut row = (oz / cell_size).floor() as i32;
-
-        let (step_x, t_delta_x, mut t_max_x) = if dir.x > 0.0 {
-            (
-                1i32,
-                cell_size / dir.x,
-                ((col as f32 + 1.0) * cell_size - ox) / dir.x,
-            )
-        } else if dir.x < 0.0 {
-            (
-                -1i32,
-                -cell_size / dir.x,
-                (col as f32 * cell_size - ox) / dir.x,
-            )
-        } else {
-            (0, f32::INFINITY, f32::INFINITY)
-        };
-        let (step_z, t_delta_z, mut t_max_z) = if dir.z > 0.0 {
-            (
-                1i32,
-                cell_size / dir.z,
-                ((row as f32 + 1.0) * cell_size - oz) / dir.z,
-            )
-        } else if dir.z < 0.0 {
-            (
-                -1i32,
-                -cell_size / dir.z,
-                (row as f32 * cell_size - oz) / dir.z,
-            )
-        } else {
-            (0, f32::INFINITY, f32::INFINITY)
-        };
-
-        let mut said = Vec::new();
-        let mut t_enter = 0.0f32;
-        while t_enter <= RANGE {
-            let (Ok(ux), Ok(uz)) = (u16::try_from(col), u16::try_from(row)) else {
-                break;
-            };
-            let Some(&cell) = self.grid.cell(ux, uz) else {
-                break;
-            };
-            let t_exit = t_max_x.min(t_max_z).min(RANGE);
+        let mut actions = Vec::new();
+        let (max_t, _) = crate::walk::trace_ray(&self.grid, origin, dir, RANGE, |_, _, cell, t| {
             let action = cell.action();
             if action != 0 {
-                let (logic, mut world) = self.world();
-                said.extend(logic.shot_into(action, &mut world));
-                if said.contains(&Said::Exit) {
-                    break;
-                }
+                actions.push((t, action));
             }
-            if cell.face().is_none() || cell.solid() {
+        });
+        let hit = self.enemies.find_hit(origin, dir, max_t, &self.grid);
+        let stop_t = hit.map_or(max_t, |(_, t)| t);
+        let mut said = Vec::new();
+        let mut exited = false;
+        for (t_enter, action) in actions {
+            if t_enter > stop_t {
                 break;
             }
-            let cell_x0 = f32::from(ux) * cell_size - half_w;
-            let cell_z0 = f32::from(uz) * cell_size - half_d;
-            let local = |t: f32| {
-                (
-                    ((origin[0] + dir.x * t) - cell_x0)
-                        .round()
-                        .clamp(0.0, 511.0) as i32,
-                    ((origin[2] + dir.z * t) - cell_z0)
-                        .round()
-                        .clamp(0.0, 511.0) as i32,
-                )
-            };
-            let (lx0, lz0) = local(t_enter);
-            let (lx1, lz1) = local(t_exit);
-            if crate::walk::in_diagonal_wall(cell.kind(), lx0, lz0)
-                || crate::walk::in_diagonal_wall(cell.kind(), lx1, lz1)
-            {
+            let (logic, mut world) = self.world();
+            let step_said = logic.shot_into(action, &mut world);
+            if step_said.contains(&Said::Exit) {
+                exited = true;
+            }
+            said.extend(step_said);
+            if exited {
                 break;
             }
-            let ceil = cell.ceiling() as f32;
-            let y0 = origin[1] + dir.y * t_enter;
-            let y1 = origin[1] + dir.y * t_exit;
-            if y0 >= ceil || y1 >= ceil {
-                break;
-            }
-            let x_min = cell_x0.round() as i32;
-            let z_min = cell_z0.round() as i32;
-            let half_seam = match cell.kind() {
-                45 | 48 if dir.z.abs() > 1e-6 => Some((cell_z0 + 256.5 - origin[2]) / dir.z),
-                46 | 47 if dir.x.abs() > 1e-6 => Some((cell_x0 + 256.5 - origin[0]) / dir.x),
-                _ => None,
-            }
-            .filter(|&t| t > t_enter && t < t_exit);
-            let mut hit_floor =
-                half_seam.is_some_and(|t| (origin[1] + dir.y * t) <= (cell.floor() + 128) as f32);
-            if !hit_floor {
-                for t in [t_enter, (t_enter + t_exit) * 0.5, t_exit] {
-                    let px = ((origin[0] + dir.x * t).round() as i32).clamp(x_min, x_min + 511);
-                    let pz = ((origin[2] + dir.z * t).round() as i32).clamp(z_min, z_min + 511);
-                    let Some(floor) = self.grid.floor_at(px, pz) else {
-                        hit_floor = true;
-                        break;
-                    };
-                    if (origin[1] + dir.y * t) <= floor as f32 {
-                        hit_floor = true;
-                        break;
-                    }
-                }
-            }
-            if hit_floor {
-                break;
-            }
-            if t_exit >= RANGE {
-                break;
-            }
-            if t_max_x <= t_max_z {
-                t_enter = t_max_x;
-                t_max_x += t_delta_x;
-                col += step_x;
-            } else {
-                t_enter = t_max_z;
-                t_max_z += t_delta_z;
-                row += step_z;
-            }
+        }
+        if !exited && let Some((idx, _)) = hit {
+            self.enemies.damage_enemy(idx, damage, &self.grid);
         }
         said
     }
 
     /// What the mission assessment shows when the level's exit is reached, in percent (`TRILOGY.EXE` at 0x3c430):
     /// the aliens killed (of kinds 1 to 14), the secret areas found, and what the mission asks done (`kinds`,
-    /// [`Scene::objectives`]). As in the game, none killed is none of them (there is no shooting yet), and a level
-    /// without secret areas has them all found. Its secret areas are numbered from 1: as many as the highest number
-    /// (0x4fa50).
+    /// [`Scene::objectives`]). A level without secret areas has them all found; secret areas are numbered from 1:
+    /// as many as the highest number (0x4fa50).
     pub fn assessment(&self, kinds: &[u8]) -> [u8; 3] {
-        let killed = 0;
-        let aliens: usize = (1..=14).filter_map(|kind| self.to_shoot.get(&kind)).sum();
+        let killed = self.enemies.killed_aliens();
+        let aliens = self.enemies.total_aliens();
         let aliens = match killed {
             0 => 0,
-            killed => campaign::percent(killed, aliens),
+            killed => campaign::percent(killed.min(aliens), aliens),
         };
         let secrets = self.grid.cells.iter().map(|cell| cell.secret()).max();
         let found = self.secrets.iter().filter(|&&id| id != 0).count();
@@ -321,8 +225,7 @@ impl Scene {
     }
 
     /// How much of what a mission asks (`kinds`, [`campaign::objectives`]) the player has done here, in percent.
-    /// Until there is shooting, what only it does counts as done: enemies killed, vents shut, objects destroyed, and
-    /// identity tags that only crates and enemies drop picked up.
+    /// Aliens killed (`1..=14`) count directly; vents and destructible objects still pre-credit until interactive.
     pub fn objectives(&self, kinds: &[u8]) -> u8 {
         let (mut done, mut total) = (0, 0);
         for &kind in kinds {
@@ -340,12 +243,15 @@ impl Scene {
                     self.lifts.iter().filter(|lift| lift.used).count(),
                     self.lifts.len(),
                 ),
-                // Until there is shooting, those only it brings out count as picked up.
                 campaign::TAGS => {
                     let tags = self.pickups.items.iter().flatten();
                     let tags = tags.filter(|item| item.kind == kind::TAG);
                     let shot_only = tags.clone().filter(|item| item.shot_only).count();
                     (usize::from(self.inventory.tags) + shot_only, tags.count())
+                }
+                kind if (1..=14).contains(&kind) => {
+                    let total = self.enemies.total(kind);
+                    (self.enemies.killed(kind).min(total), total)
                 }
                 kind => {
                     let all = self.to_shoot.get(&kind).copied().unwrap_or(0);
@@ -377,6 +283,7 @@ impl Scene {
             animations,
             panels,
             pickups,
+            enemies,
             inventory,
             ..
         } = self;
@@ -390,8 +297,32 @@ impl Scene {
                 animations,
                 panels,
                 pickups,
+                enemies,
                 inventory,
             },
+        )
+    }
+
+    /// Orients all enemy billboards immediately towards `camera_right`.
+    pub fn place_enemies(&mut self, camera_right: [f32; 3]) -> Option<Range<usize>> {
+        self.enemies
+            .place(&self.grid, &mut self.vertices, camera_right)
+    }
+
+    /// Advances enemies (AI, movement, attacks, pain/death animations) by `seconds` and refreshes billboards.
+    pub fn update_enemies(
+        &mut self,
+        seconds: f32,
+        player: [f32; 3],
+        camera_right: [f32; 3],
+    ) -> Option<Range<usize>> {
+        self.enemies.update(
+            seconds,
+            player,
+            &self.grid,
+            &mut self.inventory,
+            &mut self.vertices,
+            camera_right,
         )
     }
 
@@ -721,6 +652,16 @@ fn table<T: Default>(
 /// The scene of a level: its map (faces, doors, lifts, lights, animated textures), the models of its doors and
 /// lifts (a door without one still closes its cells, a lift without one still carries them) and its textures.
 pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
+    build_with_enemies(map, models, textures, &EnemyArt::default())
+}
+
+/// [`build`], also packing decoded enemy sprites onto texture layers and placing enemy billboards in the scene.
+pub fn build_with_enemies(
+    map: &Map,
+    models: &Models,
+    textures: &TextureFile,
+    enemy_art: &EnemyArt,
+) -> Scene {
     let mut files = vec![textures];
     // The switches' textures and the pickups', when there are, after the level's.
     let switch_file = files.len();
@@ -927,13 +868,17 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
         ));
     }
     scene.panels = Panels::new(switches, &mut scene.vertices);
-    // What only shooting does for a mission: as the game counts it, the enemies and vents of each kind, and the
-    // objects that are not switches.
+    // What only shooting does for a mission: vents from the enemy table, destructible objects that are not
+    // switches, and (after building `scene.enemies`) only those `1..=14` enemies actually placed on `grid`.
+    let non_alien_enemies = enemies
+        .iter()
+        .map(|e| e.kind)
+        .filter(|kind| !(1..=14).contains(kind));
     let objects_to_destroy = objects
         .iter()
         .map(|o| o.kind)
         .filter(|&kind| (20..33).contains(&kind) && !campaign::SWITCHES.contains(&kind));
-    for kind in enemies.iter().map(|e| e.kind).chain(objects_to_destroy) {
+    for kind in non_alien_enemies.chain(objects_to_destroy) {
         *scene.to_shoot.entry(kind).or_default() += 1;
     }
     // Each pickup's model about its middle, scaled; the pickups place them.
@@ -1003,6 +948,28 @@ pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
     scene
         .pickups
         .shot_only(&scene.logic.brought_out_by_the_player());
+    let enemy_atlas = EnemyAtlas::pack(enemy_art, &enemies, &mut placed.pixels);
+    scene.enemies = Enemies::new(
+        &enemies,
+        &scene.grid,
+        enemy_atlas,
+        &mut scene.vertices,
+        &mut scene.indices,
+    );
+    let spawn_supply =
+        scene
+            .logic
+            .enemy_spawn_supply(&scene.grid, &scene.panels, &scene.doors, &scene.pickups);
+    scene.enemies.mark_attainable(&spawn_supply);
+    for enemy in scene
+        .enemies
+        .items
+        .iter()
+        .flatten()
+        .filter(|e| e.attainable)
+    {
+        *scene.to_shoot.entry(enemy.original_kind).or_default() += 1;
+    }
     let opaque = scene.indices.len() as u32;
     scene.indices.extend(see_through);
     scene.opaque = 0..opaque;
@@ -1074,9 +1041,17 @@ mod tests {
     fn a_mission_counts_what_can_be_done_yet() {
         // Three identity tags in a strip of three cells: one lying there, one an action of the player brings out
         // and one only shooting does.
-        // Two enemies of kind 5, a crate (kind 20) and a switch (kind 22, counted otherwise).
+        // Two valid on-grid enemies of kind 5 plus one off-grid kind-5 record (must be excluded from totals),
+        // a crate (kind 20) and a switch (kind 22, counted otherwise).
         let mut data = build::map(&[], &[], 3, 1);
         let tag = |x, needs| [x, 0, kind::TAG, 1, 1, 0, needs, 0];
+        let enemy = |x, z, kind| {
+            let mut record = [0; 20];
+            record[0] = kind;
+            record[1] = x;
+            record[2] = z;
+            record
+        };
         let object = |kind| {
             let mut record = [0; 16];
             record[2] = kind;
@@ -1085,7 +1060,7 @@ mod tests {
         build::all(
             &mut data,
             &build::Tables {
-                enemies: &[[5; 20], [5; 20]],
+                enemies: &[enemy(0, 0, 5), enemy(1, 0, 5), enemy(5, 5, 5)],
                 objects: &[object(20), object(22)],
                 pickups: &[tag(0, 0), tag(1, 1), tag(2, 1)],
                 actions: &[[0; 4], [level::BY_PLAYER, 0, 1, 0]],
@@ -1104,13 +1079,16 @@ mod tests {
             .collect();
         assert_eq!(shot_only, [false, false, true]);
         assert_eq!(scene.to_shoot, HashMap::from([(5, 2), (20, 1)]));
-        // Until there is shooting, the third tag counts as picked up, and the enemies and the crate as done; what
-        // can be done without it still counts.
+        assert_eq!(scene.enemies.total(5), 2);
+        assert_eq!(scene.enemies.total_aliens(), 2);
+        // One of three tags is lying out, neither enemy has been killed yet (0+1 of 2+3 = 20%), while crates
+        // still pre-credit until destructible objects exist.
         assert_eq!(scene.objectives(&[campaign::TAGS]), 33);
-        assert_eq!(scene.objectives(&[5, campaign::TAGS]), 60);
-        assert_eq!(scene.objectives(&[5, 20, 23]), 100);
+        assert_eq!(scene.objectives(&[5, campaign::TAGS]), 20);
+        assert_eq!(scene.objectives(&[20, 23]), 100);
         scene.inventory.tags = 2;
-        assert_eq!(scene.objectives(&[5, campaign::TAGS]), 100);
+        assert_eq!(scene.objectives(&[campaign::TAGS]), 100);
+        assert_eq!(scene.objectives(&[5]), 0);
         // Nothing asked: all done. No doors or lifts here.
         assert_eq!(scene.objectives(&[]), 100);
         assert_eq!(scene.objectives(&[campaign::DOORS, campaign::LIFTS]), 100);
@@ -1523,7 +1501,7 @@ mod tests {
         // Shot from cell 0 (-768, 512, 0) along +x hits the wall at cell 1 and does not reach cell 2.
         assert!(
             scene
-                .shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0])
+                .shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16)
                 .is_empty()
         );
         assert!(scene.update(1.0 / 30.0).lights);
@@ -1531,7 +1509,7 @@ mod tests {
 
         // Remove the wall: shot reaches cell 2 and triggers pickup 0.
         scene.grid.cell_mut(1, 0).unwrap().0[10] = 0;
-        scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0]);
+        scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16);
         assert!(scene.pickups.items[0].as_ref().unwrap().lying());
     }
 
@@ -1559,17 +1537,17 @@ mod tests {
         let mut scene = build(&map, &Models::default(), &texture_file());
 
         // Corner-grazing shot from [-448, 640, -54] along [1, 0, -1] clips (1, 1) and must not reach (1, 0).
-        scene.shoot([-448.0, 640.0, -54.0], [1.0, 0.0, -1.0]);
+        scene.shoot([-448.0, 640.0, -54.0], [1.0, 0.0, -1.0], 16);
         assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
 
         // Replace (1, 1) with diagonal wall kind 28 (solid where lx + lz >= 511):
         // shooting from cell (1, 2) through the solid half stops in (1, 1) and never reaches (1, 0).
         scene.grid.cell_mut(1, 1).unwrap().0[10] = 28;
-        scene.shoot([100.0, 640.0, 300.0], [0.0, 0.0, -1.0]);
+        scene.shoot([100.0, 640.0, 300.0], [0.0, 0.0, -1.0], 16);
         assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
 
         // From [-250, 640, -250] inside cell (1, 1) (lx=6, lz=6, open half) along [0, 0, -1] reaches (1, 0).
-        scene.shoot([-250.0, 640.0, -250.0], [0.0, 0.0, -1.0]);
+        scene.shoot([-250.0, 640.0, -250.0], [0.0, 0.0, -1.0], 16);
         assert!(scene.pickups.items[0].as_ref().unwrap().lying());
     }
 
@@ -1597,12 +1575,12 @@ mod tests {
         let mut scene = build(&map, &Models::default(), &texture_file());
 
         // Shot clears both entry (716.8 > 704) and exit (870.1 > 832), yet intersects the riser at lx=256 (793.75 <= 832).
-        scene.shoot([-512.0, 640.0, 0.0], [1.0, 0.3, 0.0]);
+        scene.shoot([-512.0, 640.0, 0.0], [1.0, 0.3, 0.0], 16);
         assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
 
         // Ramp kind 51 (rises +lx/4 up to +127): clears entry (704.10 > 704) and exit (831.10 > 831) yet hits midpoint step (767.60 <= 768).
         scene.grid.cell_mut(1, 0).unwrap().0[10] = 51;
-        scene.shoot([-512.0, 640.6, 0.0], [1.0, 127.0 / 512.0, 0.0]);
+        scene.shoot([-512.0, 640.6, 0.0], [1.0, 127.0 / 512.0, 0.0], 16);
         assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
     }
 
@@ -1643,7 +1621,7 @@ mod tests {
         let mut scene = build(&map, &Models::default(), &texture_file());
 
         assert_eq!(scene.objectives(&[campaign::TAGS]), 50);
-        let said = scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0]);
+        let said = scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16);
         assert!(said.contains(&Said::Exit));
         // Cell 2's action behind the EXIT cell must not run.
         assert!(!scene.pickups.items[2].as_ref().unwrap().lying());
@@ -1653,5 +1631,124 @@ mod tests {
         assert_eq!(scene.inventory.tags, 1);
         assert_eq!(scene.objectives(&[campaign::TAGS]), 50);
         assert!(!scene.pickups.items[0].as_ref().unwrap().shot_only);
+    }
+
+    #[test]
+    fn shooting_enemy_damages_kills_counts_assessment_and_blocks_behind() {
+        // 3×1 strip: cell 1 holds an enemy (kind 6, hp 32), cell 2 holds BY_SHOT pickup 0.
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
+        let mut alien = [0u8; 20];
+        alien[0] = 6;
+        alien[1] = 1;
+        alien[2] = 0;
+        alien[5] = 1;
+        build::all(
+            &mut data,
+            &build::Tables {
+                enemies: &[alien],
+                pickups: &[[2, 0, kind::BATTERY, 1, 1, 0, 1, 0]],
+                actions: &[[0; 4], [level::BY_SHOT, 0, 1, 0]],
+                commands: &[[level::Command::PICKUP, 255, 1, 0]],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..3 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        map.grid.cell_mut(2, 0).unwrap().0[15] = 1;
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        // Non-lethal 16 dmg hits the alien and stops the ray before cell 2.
+        scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16);
+        assert_eq!(scene.enemies.items[0].as_ref().unwrap().health, 16);
+        assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
+        assert_eq!(scene.assessment(&[6]), [0, 100, 0]);
+
+        // Lethal 16 dmg kills the alien, updating assessment and objectives to 100%.
+        scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16);
+        assert_eq!(scene.enemies.killed(6), 1);
+        assert_eq!(scene.assessment(&[6]), [100, 100, 100]);
+
+        // Once dying/dead, shots pass through to cell 2 behind it.
+        scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16);
+        assert!(scene.pickups.items[0].as_ref().unwrap().lying());
+    }
+
+    #[test]
+    fn exit_shot_stops_before_damaging_enemy_behind_it() {
+        // 3×1 strip: cell 1 holds BY_SHOT EXIT action 1; cell 2 holds an enemy (kind 6, hp 16).
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
+        let mut alien = [0u8; 20];
+        alien[0] = 6;
+        alien[1] = 2;
+        alien[2] = 0;
+        alien[5] = 0; // hp = 16
+        build::all(
+            &mut data,
+            &build::Tables {
+                enemies: &[alien],
+                actions: &[[0; 4], [level::BY_SHOT, 0, 1, 0]],
+                commands: &[[level::Command::EXIT, 255, 0, 0]],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..3 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        map.grid.cell_mut(1, 0).unwrap().0[15] = 1;
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        let said = scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32);
+        assert_eq!(said, [Said::Exit]);
+        assert_eq!(scene.enemies.items[0].as_ref().unwrap().health, 16);
+        assert_eq!(scene.enemies.killed_aliens(), 0);
+        assert_eq!(scene.assessment(&[6])[0], 0);
+    }
+
+    #[test]
+    fn unattainable_waiting_enemies_are_excluded_from_mission_totals() {
+        // 3×1 strip:
+        // - enemy 0: active immediately at cell 2 (kind 6)
+        // - enemy 1: waiting (needs = 1) at cell 2, backed by BY_PLAYER action on cell 1
+        // - enemy 2: waiting (needs = 2) at cell 2, with NO reachable trigger supply
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
+        let enemy = |needs| {
+            let mut r = [0u8; 20];
+            r[0] = 6;
+            r[1] = 2;
+            r[2] = 0;
+            r[8] = needs;
+            r
+        };
+        build::all(
+            &mut data,
+            &build::Tables {
+                enemies: &[enemy(0), enemy(1), enemy(2)],
+                actions: &[[0; 4], [level::BY_PLAYER, 0, 1, 0]],
+                commands: &[[level::Command::ENEMY, 255, 1, 1]],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..3 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        map.grid.cell_mut(1, 0).unwrap().0[15] = 1;
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        // Only enemy 0 and enemy 1 are attainable (enemy 2 stays unreachable).
+        assert_eq!(scene.enemies.total(6), 2);
+        assert_eq!(scene.enemies.total_aliens(), 2);
+
+        // Trigger spawn of enemy 1 and kill both attainable enemies.
+        let (x1, _, z1) = scene.grid.cell_centre(1, 0);
+        scene.walk_into([x1 as f32, z1 as f32]);
+        scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32);
+        scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32);
+        assert_eq!(scene.enemies.killed(6), 2);
+        assert_eq!(scene.objectives(&[6]), 100);
+        assert_eq!(scene.assessment(&[6])[0], 100);
     }
 }

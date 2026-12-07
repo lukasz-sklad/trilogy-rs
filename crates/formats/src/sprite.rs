@@ -122,6 +122,67 @@ pub fn decode_streams(data: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(frames)
 }
 
+/// How the final frame in a sprite chunk (`Fnnn`) is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailFrame {
+    /// Every frame in the chunk, including the last, is an LZSS stream.
+    Lzss,
+    /// The final frame in the chunk is stored uncompressed as raw palette indices (used by `BURSTER.B16 F004`).
+    Raw,
+}
+
+/// Decodes a sprite chunk (`Fnnn`) whose streams have known pixel sizes `expected`. When `tail` is
+/// [`TailFrame::Raw`], the final frame is read as uncompressed palette indices matching `size` bytes.
+pub fn decode_chunk_frames(
+    data: &[u8],
+    expected: &[usize],
+    tail: TailFrame,
+) -> Result<Vec<Vec<u8>>> {
+    if expected.len() > MAX_STREAMS {
+        return Err(Error::new(format!(
+            "sprite chunk requests {} frames, exceeds {MAX_STREAMS} stream limit",
+            expected.len()
+        )));
+    }
+    let total: usize = expected.iter().try_fold(0usize, |acc, &n| {
+        acc.checked_add(n)
+            .filter(|&sum| sum <= MAX_CHUNK_DECODED)
+            .ok_or_else(|| Error::new("sprite chunk total decoded size exceeds limit"))
+    })?;
+    let _ = total;
+    let mut frames = Vec::with_capacity(expected.len());
+    let mut p = 0;
+    for (i, &size) in expected.iter().enumerate() {
+        if tail == TailFrame::Raw && i + 1 == expected.len() {
+            let tail_bytes = data.get(p..).ok_or_else(|| {
+                Error::new(format!(
+                    "raw tail frame {i} offset {p} exceeds chunk length {}",
+                    data.len()
+                ))
+            })?;
+            if tail_bytes.len() != size {
+                return Err(Error::new(format!(
+                    "raw tail frame {i} at chunk offset {p} has {} bytes, expected {size}",
+                    tail_bytes.len()
+                )));
+            }
+            frames.push(tail_bytes.to_vec());
+            break;
+        }
+        let (frame, end) = decode_lzss(data, p, size)
+            .map_err(|error| Error::new(format!("stream {i} at chunk offset {p}: {error}")))?;
+        if frame.len() != size {
+            return Err(Error::new(format!(
+                "stream {i} at chunk offset {p} decoded to {} bytes, expected {size}",
+                frame.len()
+            )));
+        }
+        frames.push(frame);
+        p = (end + 3) & !3;
+    }
+    Ok(frames)
+}
+
 /// Parses a `.B16` sprite palette chunk (`C000`: 256 little-endian 15-bit colours) into RGBA pixels, with index 0
 /// transparent.
 pub fn parse_palette_16(data: &[u8]) -> Result<Vec<[u8; 4]>> {
@@ -168,6 +229,30 @@ mod tests {
 
         // Uncompressed exact-size tail frame.
         assert_eq!(decode_frame(&[1, 2, 3, 4], 1, 3).unwrap(), vec![2, 3, 4]);
+
+        // Mixed chunk: LZSS stream followed by an uncompressed tail frame.
+        let mut mixed = vec![0x04, b'X', b'Y', 0x00, 0x00, 0, 0, 0];
+        mixed.extend_from_slice(b"TAIL");
+        let frames = decode_chunk_frames(&mixed, &[2, 4], TailFrame::Raw).unwrap();
+        assert_eq!(frames, vec![b"XY".to_vec(), b"TAIL".to_vec()]);
+        assert!(decode_chunk_frames(&mixed, &[2, 5], TailFrame::Raw).is_err());
+        assert!(decode_chunk_frames(&mixed, &[2, 4], TailFrame::Lzss).is_err());
+
+        // Regression: a 7-byte LZSS stream whose compressed byte length equals its decoded size (7) must
+        // still be LZSS-decoded under TailFrame::Lzss rather than treated as raw pixels.
+        let same_len_lzss = [0x1e, 65, 255, 255, 255, 0, 0];
+        assert_eq!(
+            decode_chunk_frames(&same_len_lzss, &[7], TailFrame::Lzss).unwrap(),
+            vec![vec![65; 7]]
+        );
+
+        // Regression: alignment advancing past the end of a truncated chunk returns Err instead of panicking,
+        // while an empty raw tail aligned right at `data.len()` remains valid.
+        assert!(decode_chunk_frames(&[0x01, 0, 0], &[0, 0], TailFrame::Raw).is_err());
+        assert_eq!(
+            decode_chunk_frames(&[0x01, 0, 0, 0], &[0, 0], TailFrame::Raw).unwrap(),
+            vec![vec![], vec![]]
+        );
     }
 
     #[test]
