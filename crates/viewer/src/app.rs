@@ -1392,7 +1392,9 @@ impl Viewer {
             }
         }
         if self.walking && !self.scene.inventory.dead {
-            self.walk_into();
+            if !self.finished {
+                self.walk_into();
+            }
             self.pick_up();
         }
         self.camera

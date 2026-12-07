@@ -263,7 +263,7 @@ impl Scene {
             let mut hit_floor =
                 half_seam.is_some_and(|t| (origin[1] + dir.y * t) <= (cell.floor() + 128) as f32);
             if !hit_floor {
-                for t in [t_enter, t_exit] {
+                for t in [t_enter, (t_enter + t_exit) * 0.5, t_exit] {
                     let px = ((origin[0] + dir.x * t).round() as i32).clamp(x_min, x_min + 511);
                     let pz = ((origin[2] + dir.z * t).round() as i32).clamp(z_min, z_min + 511);
                     let Some(floor) = self.grid.floor_at(px, pz) else {
@@ -1598,6 +1598,11 @@ mod tests {
 
         // Shot clears both entry (716.8 > 704) and exit (870.1 > 832), yet intersects the riser at lx=256 (793.75 <= 832).
         scene.shoot([-512.0, 640.0, 0.0], [1.0, 0.3, 0.0]);
+        assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
+
+        // Ramp kind 51 (rises +lx/4 up to +127): clears entry (704.10 > 704) and exit (831.10 > 831) yet hits midpoint step (767.60 <= 768).
+        scene.grid.cell_mut(1, 0).unwrap().0[10] = 51;
+        scene.shoot([-512.0, 640.6, 0.0], [1.0, 127.0 / 512.0, 0.0]);
         assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
     }
 
