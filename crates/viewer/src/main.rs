@@ -217,8 +217,9 @@ mod desktop {
         let mut here = current;
         // The assessment of the mission the walk ended, as the level's exit was reached.
         let mut ended = None;
-        // How long the player has been on the level drawn: a bonus mission's countdown is that much on.
-        let mut on_level = args.walk.unwrap_or(0.0);
+        // How many steps of the walk (of a 60th) the player has been on the level drawn: a bonus mission's
+        // countdown is that much on.
+        let mut steps_on_level = 0u32;
         let offscreen = Offscreen::new(args.size)?;
         // --at, when given, says where the camera is, and the cell is not used.
         let mut camera = match args.cell.filter(|_| args.at.is_none()) {
@@ -250,6 +251,7 @@ mod desktop {
                     break;
                 }
                 camera.walk(&scene.grid, camera.ahead() * WALK_SPEED * tick, tick);
+                steps_on_level += 1;
                 scene.update(tick);
                 hud.update(tick);
                 exited = where_they_are(scene, &camera, hud, &mut told);
@@ -264,7 +266,6 @@ mod desktop {
                 if args.assessment {
                     ended = Some(app::read_assessment(game, &campaign, scene, &levels[here]));
                 }
-                on_level = 0.0;
                 let after = app::after_level(&campaign, scene, (levels, current), &entry);
                 // As the window does: one that cannot be opened leaves the player where they are.
                 match after.map(|(next, inventory)| {
@@ -276,6 +277,7 @@ mod desktop {
                         *hud = app::read_hud(game, &levels[next]);
                         camera = Camera::at_start(scene);
                         here = next;
+                        steps_on_level = 0;
                         note(&format!(
                             "on level {} with {:?}",
                             app::code(&levels[next]),
@@ -358,7 +360,7 @@ mod desktop {
                 let mission = campaign.mission(app::code(&levels[here]));
                 let countdown = mission
                     .and_then(campaign::time)
-                    .map(|seconds| hud::Countdown::seconds(seconds - on_level));
+                    .map(|seconds| hud::Countdown::seconds(seconds - steps_on_level as f32 / 60.0));
                 hud.draw(
                     Some(hud::Status::of(&scene.inventory)),
                     countdown,
