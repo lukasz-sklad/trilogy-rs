@@ -1018,6 +1018,9 @@ impl Viewer {
     /// Saves the mission the player is in, with what they carry now, in slot `slot` named `name`.
     fn save(&self, slot: usize, name: &[u8]) -> Result<()> {
         self.all_missions()?;
+        if self.scene.inventory.dead {
+            bail!("cannot save after dying");
+        }
         let code = code(&self.levels[self.current]);
         let mission = self
             .campaign
