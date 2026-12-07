@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use glam::camera::rh::{proj, view};
 use glam::{Mat4, Vec3};
-use trilogy_formats::{bank, level, psxt, text};
+use trilogy_formats::{bank, level, palette, psxt, text};
 use trilogy_vfs::{GameData, Source};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -23,6 +23,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+use crate::assessment::{self, Assessment};
 use crate::briefing::{self, Briefing};
 use crate::campaign::{self, After, Campaign};
 #[cfg(not(target_arch = "wasm32"))]
@@ -305,14 +306,19 @@ pub fn read_hud(game: &mut GameData, path: &str) -> Hud {
     Hud::new(art, lines)
 }
 
-/// The panel page of level `path`'s section ([`read_hud`]), if it can be read, and the letter of its language;
-/// `None` when the copy has no panel page.
-fn read_panels(game: &mut GameData, path: &str) -> Option<(Option<hud::Art>, char)> {
-    let set = if code(path).starts_with('3') {
+/// The set of panels level `path` has: `1` for the third chapter's, `0` for the others'.
+fn panel_set(path: &str) -> char {
+    if code(path).starts_with('3') {
         '1'
     } else {
         '0'
-    };
+    }
+}
+
+/// The panel page of level `path`'s section ([`read_hud`]), if it can be read, and the letter of its language;
+/// `None` when the copy has no panel page.
+fn read_panels(game: &mut GameData, path: &str) -> Option<(Option<hud::Art>, char)> {
+    let set = panel_set(path);
     let Some((panels, letter)) = panel_file(&game.files(), set) else {
         note(&format!("no LANGUAGE/PNL{set}GFX?.BND: no panels"));
         return None;
@@ -382,7 +388,7 @@ pub fn read_briefing(game: &mut GameData, campaign: &Campaign, path: &str) -> Op
         .read(file)
         .map_err(anyhow::Error::from)
         .and_then(|data| psxt::parse(&data).with_context(|| format!("reading {file}")))
-        .map(|file| briefing::picture(&file))
+        .map(|file| briefing::picture(&file.pages))
         .unwrap_or_else(|error| {
             note(&format!("no picture for the briefing: {error:#}"));
             Vec::new()
@@ -401,6 +407,59 @@ pub fn read_saves(game: &mut GameData, path: &str, saving: bool) -> Option<saves
         .map(|data| data.split(|&b| b == 0).map(<[u8]>::to_vec).collect())
         .unwrap_or_default();
     Some(saves::Screen::new(art, lines, saves::names(), saving))
+}
+
+/// The assessment of level `path`'s mission as the player leaves `scene` ([`crate::assessment`]): the menus'
+/// picture, font and colours, with the game's lines in the language of the panels. `None` when the level is no
+/// mission of the campaign, the game shows none after it, or the copy has no font to write it with.
+pub fn read_assessment(
+    game: &mut GameData,
+    campaign: &Campaign,
+    scene: &Scene,
+    path: &str,
+) -> Option<Assessment> {
+    let mission = campaign.mission(code(path))?;
+    if !assessment::shown_after(mission) {
+        return None;
+    }
+    let shares = scene.assessment(campaign::objectives(mission));
+    note(&format!(
+        "mission assessment: aliens {}%, secret areas {}%, mission {}%",
+        shares[0], shares[1], shares[2]
+    ));
+    let mut pages = |name: &str| {
+        game.read(name)
+            .map_err(anyhow::Error::from)
+            .and_then(|data| psxt::parse(&data).with_context(|| format!("reading {name}")))
+            .inspect_err(|error| note(&format!("{error:#}")))
+            .ok()
+    };
+    let Some(font) = pages(assessment::FONT_FILE)
+        .as_ref()
+        .and_then(assessment::Font::new)
+    else {
+        note("no font for the mission assessment: none shown");
+        return None;
+    };
+    let picture = pages(assessment::PICTURE_FILE)
+        .map(|file| file.pages)
+        .unwrap_or_default();
+    let colours = game
+        .read(assessment::COLOURS_FILE)
+        .map_err(anyhow::Error::from)
+        .and_then(|data| {
+            palette::parse_vga(&data)
+                .with_context(|| format!("reading {}", assessment::COLOURS_FILE))
+        })
+        .inspect_err(|error| note(&format!("{error:#}")))
+        .unwrap_or_default();
+    let letter = panel_file(&game.files(), panel_set(path)).map_or('E', |(_, letter)| letter);
+    let lines = read_strings(game, letter)
+        .map(|data| data.split(|&b| b == 0).map(<[u8]>::to_vec).collect())
+        .unwrap_or_default();
+    Some(Assessment::new(
+        font, &picture, &colours, lines, letter, shares,
+    ))
 }
 
 /// The missions in order, from the headings of the copy's briefings (`LANGUAGE/MISSION?.TXT`): those in the
@@ -704,6 +763,10 @@ struct Viewer {
     briefing: Option<Briefing>,
     /// The mission the briefing is before, while its level is still to be loaded.
     next: Option<Next>,
+    /// The assessment of the mission just done, while it is shown: the level waits for it, and the mission it
+    /// leads to (none when it leads nowhere) begins after it.
+    assessment: Option<Assessment>,
+    after_assessment: Option<Next>,
     /// The screen where games are saved and loaded, while it is open: the level waits behind it.
     saves: Option<saves::Screen>,
     /// The game's settings, as a saved game brings them, for the games saved after it.
@@ -737,6 +800,8 @@ impl Viewer {
             begun: false,
             briefing: None,
             next: None,
+            assessment: None,
+            after_assessment: None,
             saves: None,
             settings: saves::NEW_SETTINGS,
         };
@@ -767,8 +832,9 @@ impl Viewer {
     }
 
     /// After the level is done: on to the next mission with what the player has (all but what belongs to the
-    /// level), or this one again as it began when too little of what it asks was done. A mission's level loads
-    /// under its briefing ([`Viewer::run_briefing`]).
+    /// level), or this one again as it began when too little of what it asks was done. The game assesses most
+    /// missions first ([`Viewer::run_assessment`]); a mission's level loads under its briefing
+    /// ([`Viewer::run_briefing`]).
     fn finish(&mut self, gpu: Option<&mut Gpu>) {
         self.finished = false;
         let after = after_level(
@@ -777,14 +843,65 @@ impl Viewer {
             (&self.levels, self.current),
             &self.entry,
         );
-        if let Some((index, inventory)) = after {
-            let next = Next {
-                index,
-                inventory,
-                settings: None,
-            };
+        let next = after.map(|(index, inventory)| Next {
+            index,
+            inventory,
+            settings: None,
+        });
+        self.assessment = read_assessment(
+            &mut self.game,
+            &self.campaign,
+            &self.scene,
+            &self.levels[self.current],
+        );
+        if self.assessment.is_some() {
+            self.after_assessment = next;
+        } else if let Some(next) = next {
             self.start_mission(next, gpu);
         }
+    }
+
+    /// Whether a screen covers the level, which waits behind it: a briefing, an assessment, or the screen where
+    /// games are saved.
+    fn covered(&self) -> bool {
+        self.briefing.is_some() || self.assessment.is_some() || self.saves.is_some()
+    }
+
+    /// Whether a screen that any key goes on from is up: an assessment or a briefing.
+    fn awaits_key(&self) -> bool {
+        self.assessment.is_some() || self.briefing.is_some()
+    }
+
+    /// A key or a button goes on from the assessment or the briefing on the screen.
+    fn press(&mut self) {
+        if let Some(assessment) = &mut self.assessment {
+            assessment.press();
+        } else if let Some(briefing) = &mut self.briefing {
+            briefing.press();
+        }
+    }
+
+    /// Runs the assessment on by `elapsed` seconds, a key or a button `pressed` or not: when it is over, the
+    /// mission it leads to starts ([`Viewer::start_mission`]). Returns whether a level was loaded.
+    fn run_assessment(&mut self, elapsed: f32, pressed: bool, gpu: Option<&mut Gpu>) -> bool {
+        let Some(assessment) = &mut self.assessment else {
+            return false;
+        };
+        assessment.run(elapsed);
+        if pressed {
+            assessment.press();
+        }
+        if !assessment.over() {
+            return false;
+        }
+        self.assessment = None;
+        self.hud.forget();
+        let Some(next) = self.after_assessment.take() else {
+            return false;
+        };
+        // With a briefing, the level loads under it later.
+        self.start_mission(next, gpu);
+        self.briefing.is_none()
     }
 
     /// Starts mission `next`: its level loads under its briefing ([`Viewer::run_briefing`]), or at once when it has
@@ -808,9 +925,9 @@ impl Viewer {
         Ok(())
     }
 
-    /// Opens the screen where games are saved (else loaded), not over a briefing. Returns whether it opened.
+    /// Opens the screen where games are saved (else loaded), not over another screen. Returns whether it opened.
     fn open_saves(&mut self, saving: bool) -> bool {
-        if self.briefing.is_none() && self.saves.is_none() {
+        if !self.covered() {
             self.saves = read_saves(&mut self.game, &self.levels[self.current], saving);
         }
         self.saves.is_some()
@@ -1000,6 +1117,8 @@ impl Viewer {
     /// straight to a cell, they skip the briefing.
     fn go_to(&mut self, cell: (u16, u16)) {
         self.briefing = None;
+        self.assessment = None;
+        self.after_assessment = None;
         self.saves = None;
         let Some(camera) = Camera::at_cell(&self.scene, cell) else {
             note(&format!(
@@ -1410,8 +1529,8 @@ impl App {
         let Some(viewer) = &mut self.viewer else {
             return;
         };
-        // A briefing waits for a key, and the screen where games are saved for its own.
-        if viewer.briefing.is_some() || viewer.saves.is_some() {
+        // A briefing or an assessment waits for a key, and the screen where games are saved for its own.
+        if viewer.covered() {
             return;
         }
         match action {
@@ -1864,16 +1983,21 @@ impl App {
             return;
         };
         let (cell, current) = (viewer.cell, viewer.current);
+        // Any button but those that open the menu or go full screen goes on from a briefing or an assessment.
+        let pressed = pad.buttons.iter().any(|&button| {
+            !matches!(
+                crate::pad::action(button),
+                Some(Action::Menu | Action::Fullscreen)
+            )
+        });
         if viewer.saves.is_some() {
             // The level waits.
+        } else if viewer.assessment.is_some() {
+            if viewer.run_assessment(elapsed, pressed, self.gpu.as_mut()) {
+                // The time the next level took to load is not the player's.
+                self.last_frame = Instant::now();
+            }
         } else if viewer.briefing.is_some() {
-            // Any button but those that open the menu or go full screen.
-            let pressed = pad.buttons.iter().any(|&button| {
-                !matches!(
-                    crate::pad::action(button),
-                    Some(Action::Menu | Action::Fullscreen)
-                )
-            });
             if viewer.run_briefing(elapsed, pressed, self.gpu.as_mut()) {
                 // The time the level took to load is not the briefing's.
                 self.last_frame = Instant::now();
@@ -1929,13 +2053,20 @@ impl App {
                 viewer.camera.view_projection(size),
                 viewer.camera.position.to_array(),
             );
-            // The screen where games are saved, or a briefing, covers the level and its panels.
-            let picture = match (&mut viewer.saves, &mut viewer.briefing) {
-                (Some(screen), _) => screen.draw(size),
-                (None, Some(briefing)) => briefing.draw(size),
-                (None, None) => viewer
-                    .hud
-                    .draw(Some(hud::Status::of(&viewer.scene.inventory)), size),
+            // The screen where games are saved, an assessment or a briefing covers the level and its panels.
+            let picture = if let Some(screen) = &mut viewer.saves {
+                screen.draw(size)
+            } else if let Some(assessment) = &mut viewer.assessment {
+                assessment.draw(size)
+            } else if let Some(briefing) = &mut viewer.briefing {
+                briefing.draw(size)
+            } else {
+                let countdown = viewer.time_left.map(hud::Countdown::new);
+                viewer.hud.draw(
+                    Some(hud::Status::of(&viewer.scene.inventory)),
+                    countdown,
+                    size,
+                )
             };
             if let Some(picture) = picture {
                 gpu.hud.write(&gpu.device, &gpu.queue, &picture);
@@ -1980,19 +2111,12 @@ impl App {
             KeyCode::Escape if self.looking => self.set_looking(false),
             // A page is not closed from inside it.
             KeyCode::Escape if cfg!(not(target_arch = "wasm32")) => event_loop.exit(),
-            // Any other key goes on from a briefing (Alt alone may start Alt+Enter), and does nothing else.
+            // Any other key goes on from a briefing or an assessment (Alt alone may start Alt+Enter), and does
+            // nothing else.
             KeyCode::AltLeft | KeyCode::AltRight => {}
-            _ if self
-                .viewer
-                .as_ref()
-                .is_some_and(|viewer| viewer.briefing.is_some()) =>
-            {
-                if let Some(briefing) = self
-                    .viewer
-                    .as_mut()
-                    .and_then(|viewer| viewer.briefing.as_mut())
-                {
-                    briefing.press();
+            _ if self.viewer.as_ref().is_some_and(Viewer::awaits_key) => {
+                if let Some(viewer) = &mut self.viewer {
+                    viewer.press();
                 }
             }
             KeyCode::KeyN | KeyCode::PageDown => self.act(Action::NextLevel),
@@ -2151,9 +2275,9 @@ impl ApplicationHandler for App {
         if let DeviceEvent::MouseMotion { delta } = event
             && self.looking
             && let Some(viewer) = &mut self.viewer
-            // The level waits behind a briefing as it begins, and behind the screen where games are saved.
-            && viewer.briefing.is_none()
-            && viewer.saves.is_none()
+            // The level waits behind a briefing as it begins, an assessment as it ends, and the screen where games
+            // are saved.
+            && !viewer.covered()
         {
             viewer.camera.yaw += delta.0 as f32 * 0.003;
             viewer.camera.pitch = (viewer.camera.pitch - delta.1 as f32 * 0.003).clamp(-1.5, 1.5);

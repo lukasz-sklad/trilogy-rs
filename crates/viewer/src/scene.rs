@@ -2,7 +2,7 @@
 //! texture pages as layers of RGBA pixels, the lights and animated textures that change them, and where the player
 //! starts. Nothing here touches the GPU.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
@@ -61,6 +61,8 @@ pub struct Scene {
     /// enemies and the vents (kinds 1 to 19, the enemies' table) and the objects to destroy (kinds 20, 21, 23, 25
     /// and 28 to 31, among the map objects).
     pub to_shoot: HashMap<u8, usize>,
+    /// The secret areas the player has been in (byte 5 of a cell names the one it is part of, 0 none).
+    pub secrets: HashSet<u8>,
     /// What the level's actions do.
     pub logic: Logic,
     pub lights: Lights,
@@ -139,12 +141,34 @@ impl Scene {
     /// The player, at `at` (x, z), is in the cell they are in: its action runs as they walk in. Returns what they
     /// are told.
     pub fn walk_into(&mut self, at: [f32; 2]) -> Vec<Said> {
-        let action = self
-            .grid
-            .cell_at(at[0] as i32, at[1] as i32)
-            .map_or(0, |(cell, _, _)| cell.action());
+        let cell = self.grid.cell_at(at[0] as i32, at[1] as i32);
+        let action = cell.map_or(0, |(cell, _, _)| cell.action());
+        // As the game (0x4ec3d): being in a cell finds the secret area it is part of.
+        if let Some(secret) = cell.map(|(cell, _, _)| cell.secret())
+            && secret != 0
+        {
+            self.secrets.insert(secret);
+        }
         let (logic, mut world) = self.world();
         logic.walk_into(action, &mut world)
+    }
+
+    /// What the mission assessment shows when the level's exit is reached, in percent (`TRILOGY.EXE` at 0x3c430):
+    /// the aliens killed (of kinds 1 to 14), the secret areas found, and what the mission asks done (`kinds`,
+    /// [`Scene::objectives`]). As in the game, none killed is none of them (there is no shooting yet), and a level
+    /// without secret areas has them all found. Its secret areas are numbered from 1: as many as the highest number
+    /// (0x4fa50).
+    pub fn assessment(&self, kinds: &[u8]) -> [u8; 3] {
+        let killed = 0;
+        let aliens: usize = (1..=14).filter_map(|kind| self.to_shoot.get(&kind)).sum();
+        let aliens = match killed {
+            0 => 0,
+            killed => campaign::percent(killed, aliens),
+        };
+        let secrets = self.grid.cells.iter().map(|cell| cell.secret()).max();
+        let found = self.secrets.iter().filter(|&&id| id != 0).count();
+        let secrets = campaign::percent(found, usize::from(secrets.unwrap_or(0)));
+        [aliens, secrets, self.objectives(kinds)]
     }
 
     /// The player, at `at` (x, z) with their feet at `feet` looking along `ahead` (x, z), uses the switch or the
@@ -926,6 +950,34 @@ mod tests {
         // Nothing asked: all done. No doors or lifts here.
         assert_eq!(scene.objectives(&[]), 100);
         assert_eq!(scene.objectives(&[campaign::DOORS, campaign::LIFTS]), 100);
+    }
+
+    #[test]
+    fn secret_areas_are_found_by_being_in_them() {
+        // Three cells in a row (x -512, 0 and 512): the first in secret area 1, the last in area 2.
+        let mut data = build::map(&[], &[], 3, 1);
+        let cells = 36 + 20;
+        data[cells + 5] = 1;
+        data[cells + 2 * 16 + 5] = 2;
+        let map = level::parse_map(&data).unwrap();
+        let mut scene = build(&map, &Models::default(), &texture_file());
+        // None killed is none of them, there being no shooting yet; nothing asked is all done.
+        assert_eq!(scene.assessment(&[]), [0, 0, 100]);
+        scene.walk_into([0.0, 0.0]);
+        assert_eq!(scene.assessment(&[]), [0, 0, 100]);
+        scene.walk_into([-512.0, 0.0]);
+        scene.walk_into([-512.0, 0.0]);
+        assert_eq!(scene.assessment(&[]), [0, 50, 100]);
+        scene.walk_into([512.0, 0.0]);
+        assert_eq!(scene.assessment(&[]), [0, 100, 100]);
+    }
+
+    #[test]
+    fn a_level_without_secret_areas_has_them_all_found() {
+        let data = build::map(&[], &[], 3, 1);
+        let map = level::parse_map(&data).unwrap();
+        let scene = build(&map, &Models::default(), &texture_file());
+        assert_eq!(scene.assessment(&[campaign::DOORS]), [0, 100, 100]);
     }
 
     #[test]

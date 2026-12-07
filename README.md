@@ -103,11 +103,19 @@ Wyjście z poziomu kończy misję. Misje idą w kolejności odpraw z płyty (`LA
 zrobiono z tego, czego misja wymaga: włączonych paneli, otwartych zamków, uruchomionych wind, zebranych
 identyfikatorów, zabitych wrogów, zniszczonych skrzyń. Kto zrobi dość (w pierwszych misjach 16%, potem 26%, na
 końcu 46%), idzie do następnej; kto za mało, zaczyna misję od nowa, z tym, co miał na jej początku. Z 85% gra
-wpuszcza do misji dodatkowej na czas (30 do 60 sekund), która kończy się wyjściem albo z upływem czasu. Na następny
+wpuszcza do misji dodatkowej na czas (30 do 60 sekund), która kończy się wyjściem albo z upływem czasu; pozostałe
+sekundy widać w lewym górnym rogu, zielone, a od 17 migające na czerwono i żółto. Na następny
 poziom przechodzą zdrowie, pancerz, broń, amunicja, granaty i ładunki; baterie, lampy, gogle, identyfikatory i mapa
 zostają na poprzednim. Dopóki nie ma strzelania, cele, które go wymagają (wrogowie, skrzynie, beczki, zapory,
 identyfikatory, które wypadają tylko ze skrzyń i z wrogów), liczą się jako wykonane. Poziomy spoza kampanii (np.
 `9xx`) nigdzie nie prowadzą.
+
+Po misji gra pokazuje ocenę, jak na PC: na tle menu (`GFX/LOGOSGFX.BND`) trzy wiersze, czyli zabici obcy, odkryte
+sekretne miejsca i wykonana część misji, każdy z procentem liczonym w górę i paskiem w barwach od czerwieni do
+zieleni (czcionka i ramka paska z `GFX/FONT1GFX.BND`, barwy z `PALS/NEWFONT.PAL`, napisy z tabeli tekstów gry).
+Gdy wszystko się doliczy, dowolny klawisz albo przycisk pada prowadzi dalej. Sekretne miejsce odkrywa się, wchodząc
+na nie. Dopóki nie ma strzelania, obcych jest 0%. Po misjach dodatkowych i kilku innych, po których gra nie
+ocenia, oceny nie ma.
 
 Przed każdą misją kampanii jest odprawa, jak w grze na PC: obraz rozdziału (`GFX/COLONY.BND`, `PRISHOLD.BND`,
 `BONESHIP.BND`), nagłówki z tabeli tekstów gry i tekst misji z `LANGUAGE/MISSION?.TXT` w języku paneli, pisany ich
@@ -149,7 +157,9 @@ Tytuł okna podaje numer poziomu, tryb i komórkę, w której się stoi (przydaj
 
 Bez okna, do porównywania i testów: `--screenshot plik.png [--at x,y,z] [--look yaw,pitch] [--walk sekundy]
 [--size 1280x720]` (`--walk` idzie naprzód, używa po drodze przełączników i drzwi i podnosi przedmioty; w tym
-czasie biegną też światła, animacje i windy). Z `--choose` zrzut pokazuje menu wyboru kopii zamiast poziomu.
+czasie biegną też światła, animacje i windy). Z `--choose` zrzut pokazuje menu wyboru kopii zamiast poziomu,
+z `--briefing` odprawę, z `--saves` zapis gry, a z `--assessment` ocenę misji, już doliczoną (po `--walk`, które
+doszło do wyjścia: ocenę tej misji).
 
 ## AppImage (Linux, SteamOS)
 
