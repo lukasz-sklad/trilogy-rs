@@ -44,8 +44,9 @@ pub enum EffectKind {
     Flame,
     Smoke,
     Glass,
-    /// A player's round in flight: a small bright quad (the placeholder's bullet band), lasting two ticks so
-    /// the round's trail is a line of dots.
+    /// A player's round in flight: a small bright quad (the placeholder's bullet band), lasting three ticks so
+    /// the round's trail is a line of dots (two ticks could vanish inside one multi-tick update at 15 FPS,
+    /// before the renderer ever saw the quad).
     Bullet,
 }
 
@@ -202,7 +203,7 @@ impl Effects {
                 let out = effect.age
                     >= match effect.kind {
                         EffectKind::Glass => GLASS_LIFE,
-                        EffectKind::Bullet => 2,
+                        EffectKind::Bullet => 3,
                         _ => EFFECT_LIFE,
                     };
                 if !out {
