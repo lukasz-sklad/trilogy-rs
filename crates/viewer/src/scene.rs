@@ -348,41 +348,50 @@ impl Scene {
                         break;
                     }
                 }
-                // A vent pipe in the way takes the shot (the game's own way is an area blast; shots breaking
-                // intact pipes is this viewer's rule since stage 4.4).
-                if let Some((vent, _)) = self.vents.find_hit(before, dir, step_len + 1.0) {
-                    self.vents.damage(vent, projectile.damage);
-                    hit = true;
-                    break;
-                }
-                // A living enemy stops the round and takes the game's damage (half past half the life).
-                if let Some((enemy, _)) =
-                    self.enemies
-                        .find_hit(before, dir, step_len + 1.0, &self.grid)
-                {
-                    let damage = if projectile.life >= projectile.max_life / 2 {
-                        projectile.damage
-                    } else {
-                        projectile.damage / 2
-                    };
-                    let enemy_at = self.enemies.position(enemy);
-                    let died = self.enemies.damage_enemy(enemy, damage, &self.grid);
-                    if died.is_some()
-                        && matches!(self.enemies.kind(enemy), Some(2 | 3))
-                        && let Some([ex, ez]) = enemy_at
-                    {
-                        self.cues.push(Cue::PlayAt {
-                            name: "1605dies",
-                            x: ex,
-                            z: ez,
-                        });
+                // The nearest of what stands in the way takes the round: a vent pipe (the game's own way is an
+                // area blast; shots breaking intact pipes is this viewer's rule since stage 4.4) or a living
+                // enemy, which stops it and takes the game's damage (half past half the life).
+                let vent_hit = self.vents.find_hit(before, dir, step_len + 1.0);
+                let enemy_hit = self
+                    .enemies
+                    .find_hit(before, dir, step_len + 1.0, &self.grid);
+                match (enemy_hit, vent_hit) {
+                    (Some((_, enemy_t)), Some((vent, vent_t))) if vent_t <= enemy_t => {
+                        self.vents.damage(vent, projectile.damage);
+                        hit = true;
+                        break;
                     }
-                    if let Some(Some((pickup, at))) = died {
-                        self.pickups
-                            .drop_at(pickup, at, &self.grid, &mut self.vertices);
+                    (Some((enemy, _)), _) => {
+                        let damage = if projectile.life >= projectile.max_life / 2 {
+                            projectile.damage
+                        } else {
+                            projectile.damage / 2
+                        };
+                        let enemy_at = self.enemies.position(enemy);
+                        let died = self.enemies.damage_enemy(enemy, damage, &self.grid);
+                        if died.is_some()
+                            && matches!(self.enemies.kind(enemy), Some(2 | 3))
+                            && let Some([ex, ez]) = enemy_at
+                        {
+                            self.cues.push(Cue::PlayAt {
+                                name: "1605dies",
+                                x: ex,
+                                z: ez,
+                            });
+                        }
+                        if let Some(Some((pickup, at))) = died {
+                            self.pickups
+                                .drop_at(pickup, at, &self.grid, &mut self.vertices);
+                        }
+                        hit = true;
+                        break;
                     }
-                    hit = true;
-                    break;
+                    (None, Some((vent, _))) => {
+                        self.vents.damage(vent, projectile.damage);
+                        hit = true;
+                        break;
+                    }
+                    (None, None) => {}
                 }
             }
             if !hit && projectile.kind != 3 {
