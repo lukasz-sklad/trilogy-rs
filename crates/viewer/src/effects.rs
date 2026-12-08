@@ -77,6 +77,8 @@ pub struct Explosion {
 pub struct Effects {
     /// The EXPLGFX frames: one placed rectangle per frame index (`None` without the file: placeholder colours).
     art: Option<Vec<Option<Placed>>>,
+    /// The placeholder colours' layer, used when a frame is missing (or for the glass and the grenade).
+    placeholder: u32,
     /// Where the pool's quads begin among the scene's vertices (the level's geometry comes first).
     base: usize,
     effects: Vec<Option<Effect>>,
@@ -112,6 +114,7 @@ impl Effects {
         let grenades = vec![None; GRENADES];
         Self {
             art,
+            placeholder: layer,
             base,
             effects,
             grenades,
@@ -209,7 +212,7 @@ impl Effects {
                     }
                 }
                 let range = effect.vertices.clone();
-                effect.place(&self.art, vertices, !out);
+                effect.place(&self.art, self.placeholder, vertices, !out);
                 changed.push(range);
                 if out {
                     *slot = None;
@@ -260,18 +263,25 @@ impl Effects {
 }
 
 impl Effect {
-    /// The EXPLGFX frame the game's own effect dispatch shows for this effect's age.
-    fn frame(&self) -> usize {
+    /// The EXPLGFX frame the game's own effect dispatch shows for this effect's age; the glass keeps the
+    /// placeholder (the original's shards are projectiles of their own, for stage 5.3).
+    fn frame(&self) -> Option<usize> {
         match self.kind {
-            EffectKind::Flame => 11 + usize::from(self.age).min(6 * 2) / 2,
-            EffectKind::Smoke => 32 + usize::from(self.age).min(2 * 6) / 6,
-            EffectKind::Glass => 32,
+            EffectKind::Flame => Some(11 + usize::from(self.age).min(6 * 2) / 2),
+            EffectKind::Smoke => Some(32 + usize::from(self.age).min(2 * 6) / 6),
+            EffectKind::Glass => None,
         }
     }
 
     /// Puts the effect's quad where it is: flames and smoke grow as they age (the game's own frames and sizes),
     /// glass flies; out, it is a point.
-    fn place(&self, art: &Option<Vec<Option<Placed>>>, vertices: &mut [Vertex], visible: bool) {
+    fn place(
+        &self,
+        art: &Option<Vec<Option<Placed>>>,
+        placeholder: u32,
+        vertices: &mut [Vertex],
+        visible: bool,
+    ) {
         let [x, y, z] = self.position;
         if !visible {
             for vertex in &mut vertices[self.vertices.clone()] {
@@ -295,9 +305,10 @@ impl Effect {
             [x + half, bottom + half * 2.0, z],
             [x - half, bottom + half * 2.0, z],
         ];
-        let frame = art
-            .as_ref()
-            .and_then(|frames| frames.get(self.frame()).copied().flatten());
+        let frame = self.frame().and_then(|frame| {
+            art.as_ref()
+                .and_then(|frames| frames.get(frame).copied().flatten())
+        });
         let uvs = match frame {
             Some(frame) => [
                 [frame.left, frame.bottom],
@@ -320,9 +331,7 @@ impl Effect {
         {
             vertex.position = position;
             vertex.uv = uv;
-            if let Some(frame) = frame {
-                vertex.layer = frame.layer;
-            }
+            vertex.layer = frame.map_or(placeholder, |frame| frame.layer);
         }
     }
 }
@@ -480,22 +489,22 @@ mod tests {
             velocity: [0.0; 3],
             vertices: 0..4,
         };
-        assert_eq!(flame.frame(), 11);
+        assert_eq!(flame.frame(), Some(11));
         let late = Effect {
             age: 18,
             ..flame.clone()
         };
-        assert_eq!(late.frame(), 17);
+        assert_eq!(late.frame(), Some(17));
         let smoke = Effect {
             kind: EffectKind::Smoke,
             ..flame.clone()
         };
-        assert_eq!(smoke.frame(), 32);
+        assert_eq!(smoke.frame(), Some(32));
         let late_smoke = Effect {
             age: 18,
             ..smoke.clone()
         };
-        assert_eq!(late_smoke.frame(), 34);
+        assert_eq!(late_smoke.frame(), Some(34));
     }
 
     #[test]

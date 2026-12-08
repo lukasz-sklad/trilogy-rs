@@ -222,7 +222,13 @@ impl Puff {
     }
 
     /// Puts the puff's quad where it is, or together at a point when it is out.
-    fn place(&self, art: &Option<Vec<Option<Placed>>>, vertices: &mut [Vertex], visible: bool) {
+    fn place(
+        &self,
+        art: &Option<Vec<Option<Placed>>>,
+        placeholder: u32,
+        vertices: &mut [Vertex],
+        visible: bool,
+    ) {
         let [x, y, z] = self.position;
         if !visible {
             for vertex in &mut vertices[self.vertices.clone()] {
@@ -283,9 +289,7 @@ impl Puff {
         {
             vertex.position = position;
             vertex.uv = uv;
-            if let Some(frame) = frame {
-                vertex.layer = frame.layer;
-            }
+            vertex.layer = frame.map_or(placeholder, |frame| frame.layer);
         }
     }
 }
@@ -295,6 +299,8 @@ impl Puff {
 pub struct Vents {
     /// The EXPLGFX frames for the puffs (`None` without the file: the placeholder colours).
     art: Option<Vec<Option<Placed>>>,
+    /// The placeholder colours' layer, used when a frame is missing.
+    placeholder: u32,
     pub items: Vec<Option<Vent>>,
     pub vertices: Range<usize>,
     /// Closed vents by `kind - 16`.
@@ -356,6 +362,7 @@ impl Vents {
         }
         let mut vents = Self {
             art,
+            placeholder: layer,
             items,
             vertices: range,
             shut: [0; 4],
@@ -616,7 +623,7 @@ impl Vents {
                     }
                 }
                 let range = puff.vertices.clone();
-                puff.place(&self.art, vertices, !out);
+                puff.place(&self.art, self.placeholder, vertices, !out);
                 changed.push(range);
                 if out {
                     *slot = None;
@@ -651,7 +658,7 @@ impl Vents {
             vertices: range.clone(),
         };
         self.puffs[slot] = Some(puff.clone());
-        puff.place(&self.art, vertices, true);
+        puff.place(&self.art, self.placeholder, vertices, true);
         changed.push(range);
     }
 }
