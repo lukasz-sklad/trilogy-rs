@@ -10,6 +10,7 @@ use glam::Vec3;
 use trilogy_formats::level::{self, Face, Grid, Map, Model};
 
 use crate::animation::Animations;
+use crate::audio::Cue;
 use crate::campaign;
 use crate::clock::Clock;
 use crate::doors::Door;
@@ -67,6 +68,8 @@ pub struct Scene {
     pub vents: Vents,
     /// Transient effects (blasts, smoke, glass) and the player's thrown grenades.
     pub effects: Effects,
+    /// The sounds the scene asked for since the app last drained them.
+    pub cues: Vec<Cue>,
     /// The destructible map objects (crates, barrels, barriers and the rest), their models or faces among
     /// `vertices`, and destruction tallies.
     pub props: Props,
@@ -104,8 +107,8 @@ struct AnimatedFace {
 }
 
 /// What changed as the scene ran on: the lights, the vertices of faces that show a new frame, those of switches
-/// that changed their look, those of the pickups, and those of destructibles, vents and drops that appeared or
-/// went out.
+/// that changed their look, those of the pickups, those of destructibles, vents and drops that appeared or
+/// went out, and the sounds the player is to hear.
 #[derive(Debug, Default)]
 pub struct Changes {
     pub lights: bool,
@@ -113,6 +116,7 @@ pub struct Changes {
     pub panels: Vec<Range<usize>>,
     pub pickups: Option<Range<usize>>,
     pub objects: Vec<Range<usize>>,
+    pub cues: Vec<Cue>,
 }
 
 impl Scene {
@@ -164,7 +168,11 @@ impl Scene {
             self.secrets.insert(secret);
         }
         let (logic, mut world) = self.world();
-        logic.walk_into(action, &mut world)
+        let said = logic.walk_into(action, &mut world);
+        if said.contains(&Said::VentClosed) {
+            self.cues.push(Cue::Play("1202-nit"));
+        }
+        said
     }
 
     /// Fires a shot of weapon `weapon` from `origin` along `direction` with damage `damage`: flashes the level
@@ -178,6 +186,14 @@ impl Scene {
         damage: i32,
         weapon: usize,
     ) -> Vec<Said> {
+        // The weapon's own sound: a new fire cuts the same sound's tail; the flamethrower's is a looping stream.
+        if let Some(name) = ["0101sele", "0201ripl", "0301puls", "0501flam", "0601hand"].get(weapon)
+        {
+            self.cues.push(Cue::Weapon {
+                name,
+                looping: weapon == 3,
+            });
+        }
         self.lights.flash();
         let dir = Vec3::from(direction).normalize_or_zero();
         if dir.length_squared() == 0.0 {
@@ -233,9 +249,20 @@ impl Scene {
         }
         if !exited {
             if let Some(enemy) = hit_enemy {
-                if let Some(Some((pickup, at))) =
-                    self.enemies.damage_enemy(enemy, damage, &self.grid)
+                let enemy_at = self.enemies.position(enemy);
+                let died = self.enemies.damage_enemy(enemy, damage, &self.grid);
+                // A dying facehugger or chestburster cries out where it fell (with or without a drop).
+                if died.is_some()
+                    && matches!(self.enemies.kind(enemy), Some(2 | 3))
+                    && let Some([x, z]) = enemy_at
                 {
+                    self.cues.push(Cue::PlayAt {
+                        name: "1605dies",
+                        x,
+                        z,
+                    });
+                }
+                if let Some(Some((pickup, at))) = died {
                     self.pickups
                         .drop_at(pickup, at, &self.grid, &mut self.vertices);
                 }
@@ -269,7 +296,11 @@ impl Scene {
     /// door in front of them. Returns what they are told.
     pub fn use_ahead(&mut self, at: [f32; 2], feet: f32, ahead: [f32; 2]) -> Vec<Said> {
         let (logic, mut world) = self.world();
-        logic.use_ahead(at, feet, ahead, &mut world)
+        let said = logic.use_ahead(at, feet, ahead, &mut world);
+        if said.contains(&Said::VentClosed) {
+            self.cues.push(Cue::Play("1202-nit"));
+        }
+        said
     }
 
     /// How much of what a mission asks (`kinds`, [`campaign::objectives`]) the player has done here, in percent.
@@ -341,11 +372,16 @@ impl Scene {
 
     /// The player, their feet at `feet`, picks up what lies near them and they want. Returns what they are told.
     pub fn pick_up(&mut self, feet: [f32; 3]) -> Vec<Said> {
-        self.pickups
+        let said: Vec<Said> = self
+            .pickups
             .pick_up(feet, &self.grid, &mut self.inventory, &mut self.vertices)
             .into_iter()
             .map(Said::PickedUp)
-            .collect()
+            .collect();
+        if !said.is_empty() {
+            self.cues.push(Cue::Play("pickup"));
+        }
+        said
     }
 
     fn world(&mut self) -> (&mut Logic, World<'_>) {
@@ -469,9 +505,19 @@ impl Scene {
             if exploded {
                 self.effects
                     .spawn(EffectKind::Flame, [at[0], floor, at[1]], [0.0; 3]);
+                self.cues.push(Cue::PlayAt {
+                    name: "5001barr",
+                    x: at[0],
+                    z: at[1],
+                });
                 self.blast(&cells, player, &mut drops);
                 continue;
             }
+            self.cues.push(Cue::PlayAt {
+                name: if kind == 28 { "5003watr" } else { "5003brik" },
+                x: at[0],
+                z: at[1],
+            });
             self.effects
                 .spawn(EffectKind::Smoke, [at[0], floor, at[1]], [0.0; 3]);
             // A broken window throws its shards.
@@ -526,6 +572,11 @@ impl Scene {
             let Some((cx, cz)) = explosion.cell else {
                 continue;
             };
+            self.cues.push(Cue::PlayAt {
+                name: "5002seis",
+                x: explosion.at[0],
+                z: explosion.at[2],
+            });
             // What stands in the cell takes the direct hit (the blast itself reaches only the cells around): the
             // object by its owner (the cell's byte holds 255 past the 255th, the owners map the full index), and
             // the enemies standing there by their own positions.
@@ -537,19 +588,32 @@ impl Scene {
                 if self.enemies.is_queen(index) {
                     continue;
                 }
-                if let Some(Some((pickup, at))) = self.enemies.damage_enemy(index, 16, &self.grid) {
+                let enemy_at = self.enemies.position(index);
+                let died = self.enemies.damage_enemy(index, 16, &self.grid);
+                if died.is_some()
+                    && matches!(self.enemies.kind(index), Some(2 | 3))
+                    && let Some([x, z]) = enemy_at
+                {
+                    self.cues.push(Cue::PlayAt {
+                        name: "1605dies",
+                        x,
+                        z,
+                    });
+                }
+                if let Some(Some((pickup, at))) = died {
                     drops.push((pickup, at));
                 }
             }
             self.blast_at((cx, cz), player, &mut drops);
         }
-        // Vents blow; their puffs fly and hurt.
+        // Vents blow; their puffs fly and hurt, and the broken pipes hiss and roar.
         objects.extend(self.vents.update(
             seconds,
             player,
             &self.grid,
             &mut self.inventory,
             &mut self.vertices,
+            &mut self.cues,
         ));
         if let Some(range) = self.vents.place(&mut self.vertices) {
             objects.push(range);
@@ -597,6 +661,7 @@ impl Scene {
             panels,
             pickups,
             objects,
+            cues: std::mem::take(&mut self.cues),
         }
     }
 

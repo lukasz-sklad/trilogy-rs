@@ -4,6 +4,7 @@
 mod animation;
 pub mod app;
 pub mod assessment;
+pub mod audio;
 pub mod briefing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bundle;

@@ -27,6 +27,8 @@ wgpu.workspace = true
 winit.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The game's sound: the mixer on the default output device.
+cpal = "0.15"
 clap.workspace = true
 # The menu where a copy of the game is chosen: egui's layout and widgets, drawn by our own painter (render on wgpu).
 # Its own fonts: Ubuntu for the words, and the emoji and icon ones for the menu's signs.

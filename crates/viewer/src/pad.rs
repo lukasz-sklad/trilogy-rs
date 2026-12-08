@@ -31,6 +31,8 @@ pub enum Action {
     Light,
     /// Throw one secondary weapon (a grenade, or a seismic charge).
     Throw,
+    /// The music on or off.
+    ToggleMusic,
     ToggleFlying,
     NextLevel,
     PreviousLevel,

@@ -1128,6 +1128,19 @@ impl Enemies {
             .is_some_and(|e| e.kind == 7)
     }
 
+    /// Where the enemy stands (before it dies, for the sound of its death).
+    pub fn position(&self, idx: usize) -> Option<[f32; 2]> {
+        self.items
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map(|e| [e.position[0], e.position[2]])
+    }
+
+    /// The enemy's kind, for the sound of its death.
+    pub fn kind(&self, idx: usize) -> Option<u8> {
+        self.items.get(idx).and_then(Option::as_ref).map(|e| e.kind)
+    }
+
     /// Marks which waiting enemies can reach `needs` using the reachable `Command::ENEMY` supply on the level.
     pub fn mark_attainable(&mut self, supply: &HashMap<usize, u8>) {
         for (idx, slot) in self.items.iter_mut().enumerate() {

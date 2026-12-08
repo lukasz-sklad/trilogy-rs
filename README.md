@@ -70,7 +70,7 @@ użycie przełącznika albo drzwi przed sobą; L: lampa na ramię albo gogle nok
 ściany i z powrotem do chodzenia (w locie Spacja / E: w górę, C / Q: w dół); N / Page Down: następny poziom,
 P / Page Up: poprzedni; R: powrót na start; 1–5: broń (pistolet, strzelba, karabin pulsacyjny, miotacz ognia,
 smartgun, jeśli ją masz); F5: zapis gry, F9: wczytanie zapisanej; O: menu z wyborem kopii gry; F11 albo Alt+Enter:
-pełny ekran.
+pełny ekran; M: muzyka włączona/wyłączona.
 
 Pad (także w przeglądarce): lewa gałka: ruch (jak mocno wychylona, tak szybko); prawa gałka: rozglądanie (wciśnięta:
 lampa / gogle); prawy spust: strzał; A: przełączniki
@@ -145,7 +145,12 @@ tylko wybuch beczki albo ładunku sejsmicznego. Wenty pary i ognia zamyka się z
 rozbity przewód dmucha dalej (strzał nie liczy się do misji): para odbiera 5, ogień 10 punktów, gdy gracz jest w
 drodze podmuchu (wentyl podłogowy pary dmucha co 3 takty, pozostałe co 2). Broń dodatkowa: G albo prawy przycisk
 myszy rzuca granat karabinu pulsacyjnego (z nim w ręku) albo
-ładunek sejsmiczny (z każdą inną bronią); leci łukiem i wybucha, gdzie trafi lub spadnie. Przełączniki na baterie
+ładunek sejsmiczny (z każdą inną bronią); leci łukiem i wybucha, gdzie trafi lub spadnie. Dźwięk: gra ładuje bank poziomu z `SFX/<poziom>SFX.TXT` (broń, drzwi, podnoszenia, wybuchy, okrzyki
+stworów) i gra go na wyjściu systemowym; rozbite wentyle szumią i buczą przestrzennie, strzały ucina własny ogon
+(najpierw na sekundę uruchom w systemie dźwięk, bo inaczej gra jest niema). Muzyka to ścieżki CD z płyty: obok
+danych gry w `Music/trackNN.wav` (albo `trackNN.wav`) można położyć ripy w PCM WAV, a gra zapętli właściwą
+ścieżkę poziomu z tabeli oryginału; M włącza i wyłącza muzykę. W przeglądarce dźwięku jeszcze nie ma.
+Przełączniki na baterie
 zużywają jedną baterię; gdy ich akcja się nie uda
 (np. winda jest w drodze), bateria wraca. Hipo leczy co najmniej do 100 i daje 30 s nietykalności (kolejne odnawia
 licznik). Buty ochronne dają

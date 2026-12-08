@@ -18,6 +18,7 @@ use glam::Vec3;
 use trilogy_formats::level::{self, Grid};
 use trilogy_formats::psxt::PAGE_SIZE;
 
+use crate::audio::Cue;
 use crate::clock::Clock;
 use crate::enemies::intersect_cylinder;
 use crate::inventory::Inventory;
@@ -62,6 +63,8 @@ pub struct Vent {
     /// Where a puff goes from the nozzle (a unit vector) and how fast, by the record's kind and placement.
     direction: [f32; 3],
     speed: f32,
+    /// Whether its ambient hiss or roar is sounding (so the scene hears only the changes).
+    sounding: bool,
     /// The emission phase cycle: active when `phase < start || phase > burst`, then a puff every few ticks.
     phase: u16,
     period: u16,
@@ -146,6 +149,7 @@ impl Vent {
             facing,
             direction,
             speed,
+            sounding: false,
             phase: 0,
             period,
             start,
@@ -447,27 +451,69 @@ impl Vents {
         grid: &Grid,
         inventory: &mut Inventory,
         vertices: &mut [Vertex],
+        cues: &mut Vec<Cue>,
     ) -> Vec<Range<usize>> {
         let ticks = self.clock.run(seconds);
         let mut changed = Vec::new();
         for _ in 0..ticks {
             // What the open broken pipes blow this tick, gathered before the puff pool is touched.
             let mut to_emit: Vec<([f32; 3], [f32; 3], bool, u8)> = Vec::new();
-            for vent in self.items.iter_mut().flatten() {
+            for (index, slot) in self.items.iter_mut().enumerate() {
+                let Some(vent) = slot else { continue };
                 vent.phase += 1;
                 if vent.phase > vent.period {
                     vent.phase = 0;
                 }
                 if !vent.emitting() {
+                    if vent.sounding {
+                        vent.sounding = false;
+                        cues.push(Cue::Ambient {
+                            id: index as u32,
+                            name: if matches!(vent.kind, 16 | 18) {
+                                "1203-nit"
+                            } else {
+                                "0503-fla"
+                            },
+                            active: false,
+                            x: vent.position[0],
+                            z: vent.position[2],
+                        });
+                    }
                     continue;
                 }
                 let dx = player[0] - vent.position[0];
                 let dz = player[2] - vent.position[2];
                 if dx * dx + dz * dz > EMIT_REACH * EMIT_REACH {
+                    if vent.sounding {
+                        vent.sounding = false;
+                        cues.push(Cue::Ambient {
+                            id: index as u32,
+                            name: if matches!(vent.kind, 16 | 18) {
+                                "1203-nit"
+                            } else {
+                                "0503-fla"
+                            },
+                            active: false,
+                            x: vent.position[0],
+                            z: vent.position[2],
+                        });
+                    }
                     continue;
                 }
                 // The record's phase cycle: quiet while the phase falls between its start and its speed word.
-                if vent.phase >= vent.start && vent.phase <= vent.burst {
+                let steam = matches!(vent.kind, 16 | 18);
+                let sounding = vent.phase < vent.start || vent.phase > vent.burst;
+                if vent.sounding != sounding {
+                    vent.sounding = sounding;
+                    cues.push(Cue::Ambient {
+                        id: index as u32,
+                        name: if steam { "1203-nit" } else { "0503-fla" },
+                        active: sounding,
+                        x: vent.position[0],
+                        z: vent.position[2],
+                    });
+                }
+                if !sounding {
                     continue;
                 }
                 vent.counter += 1;
@@ -483,7 +529,7 @@ impl Vents {
                         vent.direction[1] * vent.speed,
                         vent.direction[2] * vent.speed,
                     ],
-                    matches!(vent.kind, 16 | 18),
+                    steam,
                     vent.facing,
                 ));
             }
@@ -706,7 +752,14 @@ mod tests {
         let player = [vent[0] + 512.0, vent[1] + EYE_HEIGHT - 64.0, vent[2]];
         // Steam takes 5 health; with the hurt cooldown the hits are spread out.
         for _ in 0..300 {
-            vents.update(1.0 / 30.0, player, &grid, &mut inventory, &mut vertices);
+            vents.update(
+                1.0 / 30.0,
+                player,
+                &grid,
+                &mut inventory,
+                &mut vertices,
+                &mut Vec::new(),
+            );
         }
         assert!(inventory.health < 100, "{}", inventory.health);
         assert!(vents.puffs.iter().flatten().count() > 0);
@@ -715,7 +768,14 @@ mod tests {
         grid.cell_mut(1, 0).unwrap().0[10] = 20;
         let mut inventory = Inventory::default();
         for _ in 0..300 {
-            vents.update(1.0 / 30.0, player, &grid, &mut inventory, &mut vertices);
+            vents.update(
+                1.0 / 30.0,
+                player,
+                &grid,
+                &mut inventory,
+                &mut vertices,
+                &mut Vec::new(),
+            );
         }
         assert_eq!(inventory.health, 100);
     }
@@ -732,21 +792,42 @@ mod tests {
         let player = [vent[0] + 512.0, vent[1] + EYE_HEIGHT - 64.0, vent[2]];
         for _ in 0..90 {
             inventory.tick();
-            vents.update(1.0 / 30.0, player, &grid, &mut inventory, &mut vertices);
+            vents.update(
+                1.0 / 30.0,
+                player,
+                &grid,
+                &mut inventory,
+                &mut vertices,
+                &mut Vec::new(),
+            );
         }
         assert!(inventory.health < 100);
         // The valve closes it: the already flying puffs and the hurt cooldown run out...
         assert_eq!(vents.count(0, -1), Some((16, true)));
         for _ in 0..40 {
             inventory.tick();
-            vents.update(1.0 / 30.0, player, &grid, &mut inventory, &mut vertices);
+            vents.update(
+                1.0 / 30.0,
+                player,
+                &grid,
+                &mut inventory,
+                &mut vertices,
+                &mut Vec::new(),
+            );
         }
         assert!(vents.puffs.iter().all(Option::is_none));
         // ...and with the cooldown fresh nothing else can hurt the player.
         let health = inventory.health;
         for _ in 0..120 {
             inventory.tick();
-            vents.update(1.0 / 30.0, player, &grid, &mut inventory, &mut vertices);
+            vents.update(
+                1.0 / 30.0,
+                player,
+                &grid,
+                &mut inventory,
+                &mut vertices,
+                &mut Vec::new(),
+            );
         }
         assert_eq!(inventory.health, health);
     }

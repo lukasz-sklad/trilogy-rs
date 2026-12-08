@@ -20,8 +20,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      # Gamepads (gilrs) on Linux need libudev's headers to build.
-      - run: sudo apt-get update && sudo apt-get install -y libudev-dev
+      # Gamepads (gilrs) on Linux need libudev's headers to build; the audio (cpal) needs ALSA's.
+      - run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
