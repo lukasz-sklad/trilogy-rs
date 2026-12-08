@@ -627,7 +627,8 @@ impl MapObject {
         matches!(self.kind, 21 | 28 | 29)
     }
 
-    /// Whether this object is an indestructible decorative 3D prop (`33..=37`).
+    /// Whether this object is a decorative 3D prop (`33..=37`), which no mission counts; the game can still wreck
+    /// them, as it does any object standing in a cell.
     pub fn decorative(&self) -> bool {
         matches!(self.kind, 33..=37)
     }
@@ -1724,7 +1725,10 @@ mod tests {
         assert_eq!(grid.cell(0, 0).unwrap().object(), Some(3));
         grid.cell_mut(0, 0).unwrap().clear_object();
         assert!(!grid.cell(0, 0).unwrap().blocked_by_object());
+        // The file can leave occupancy marks behind (255, where the player starts): the grid clears them all.
+        grid.cell_mut(1, 0).unwrap().0[12] = 255;
         grid.clear_object_blocks();
         assert!(!grid.cell(0, 0).unwrap().blocked_by_object());
+        assert!(!grid.cell(1, 0).unwrap().blocked_by_object());
     }
 }

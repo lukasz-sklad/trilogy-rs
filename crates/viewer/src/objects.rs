@@ -11,6 +11,7 @@
 //! version, observed through the remastered engine's self-tests). The original breaks kind-21 walls only with
 //! seismic charges; until grenades exist here, heavier weapons damage them so that mission 1.6.2 stays playable.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use trilogy_formats::level::Grid;
@@ -33,8 +34,9 @@ pub struct Prop {
     pub at: [f32; 2],
     /// The cells its footprint blocks while it stands.
     pub cells: Vec<(u16, u16)>,
-    /// Its vertices among the scene's: the model's, or its map faces' for a barrier.
-    pub vertices: Range<usize>,
+    /// Its vertices among the scene's: the model's range, or each of its map faces' for a barrier (faces whose
+    /// vertices do not lie together).
+    pub vertices: Vec<Range<usize>>,
     /// Primary drop: a pickup record, or a waiting enemy's when `spawns_enemy`.
     pub drop1: Option<usize>,
     /// Secondary pickup drop.
@@ -56,7 +58,7 @@ impl Prop {
         health: i32,
         at: [f32; 2],
         cells: Vec<(u16, u16)>,
-        vertices: Range<usize>,
+        vertices: Vec<Range<usize>>,
         drop1: Option<usize>,
         drop2: Option<usize>,
         spawns_enemy: bool,
@@ -84,7 +86,7 @@ pub struct Finish {
     pub kind: u8,
     pub at: [f32; 2],
     pub cells: Vec<(u16, u16)>,
-    pub vertices: Range<usize>,
+    pub vertices: Vec<Range<usize>>,
     pub drop1: Option<usize>,
     pub drop2: Option<usize>,
     pub spawns_enemy: bool,
@@ -96,6 +98,9 @@ pub struct Finish {
 #[derive(Debug, Clone, Default)]
 pub struct Props {
     pub items: Vec<Option<Prop>>,
+    /// Which placed object owns each blocked cell, with the full record number (the cell's byte holds the game's
+    /// own 8-bit mark; it does not lose hits when a table grows past 255 records).
+    owners: HashMap<(u16, u16), usize>,
     /// Destroyed counts by kind, for kinds 20 to 37 (at `kind - 20`).
     destroyed: [usize; 18],
     clock: Clock,
@@ -105,12 +110,15 @@ impl Props {
     /// The placed objects; marks their cells occupied on `grid`. An organic wall (a kind-21 barrier of level
     /// `L161`) keeps its look but is walked and shot through, as the game has it.
     pub fn new(items: Vec<Option<Prop>>, grid: &mut Grid, walk_through_organic: bool) -> Self {
+        let mut owners = HashMap::new();
         for (number, item) in items.iter().enumerate() {
             let Some(prop) = item else { continue };
             if walk_through_organic && prop.kind == 21 {
                 continue;
             }
             for &(cx, cz) in &prop.cells {
+                // One owner per cell, as the game's own cell byte keeps one; level data never overlaps barriers.
+                owners.insert((cx, cz), number);
                 if let Some(cell) = grid.cell_mut(cx, cz) {
                     cell.set_object(u8::try_from(number).unwrap_or(255), prop.kind);
                 }
@@ -118,6 +126,7 @@ impl Props {
         }
         Self {
             items,
+            owners,
             ..Self::default()
         }
     }
@@ -145,7 +154,7 @@ impl Props {
         if !cell.blocked_by_object() {
             return None;
         }
-        let index = usize::from(cell.object()?);
+        let index = *self.owners.get(&(cx, cz))?;
         let prop = self.items.get(index)?.as_ref()?;
         (!prop.removed && prop.cells.contains(&(cx, cz))).then_some(index)
     }
@@ -221,7 +230,7 @@ impl Props {
                     kind: prop.kind,
                     at: prop.at,
                     cells: std::mem::take(&mut prop.cells),
-                    vertices: prop.vertices.clone(),
+                    vertices: std::mem::take(&mut prop.vertices),
                     drop1: prop.drop1,
                     drop2: prop.drop2,
                     spawns_enemy: prop.spawns_enemy,
@@ -265,18 +274,30 @@ mod tests {
         level::parse_map(&data).unwrap().grid
     }
 
+    #[allow(clippy::single_range_in_vec_init)]
     fn prop(kind: u8, health: i32, cells: Vec<(u16, u16)>) -> Prop {
-        Prop::new(0, kind, health, [0.0, 0.0], cells, 0..4, None, None, false)
+        Prop::new(
+            0,
+            kind,
+            health,
+            [0.0, 0.0],
+            cells,
+            vec![0..4],
+            None,
+            None,
+            false,
+        )
     }
 
     #[test]
+    #[allow(clippy::single_range_in_vec_init)]
     fn objects_mark_their_cells_and_shots_respect_height_and_pistol_armour() {
         let mut grid = grid(3, 3);
         let mut props = Props::new(
             vec![
-                Some(prop(20, 16, vec![(0, 0)])), // crate at cell (0, 0), floor 0
+                Some(prop(20, 80, vec![(0, 0)])), // crate at cell (0, 0), floor 0
                 Some(prop(23, 16, vec![(1, 1)])), // barrel at (1, 1)
-                Some(prop(21, 16, vec![(2, 2)])), // barrier at (2, 2)
+                Some(prop(21, 80, vec![(2, 2)])), // barrier at (2, 2)
             ],
             &mut grid,
             false,
@@ -286,17 +307,20 @@ mod tests {
         assert_eq!(props.at_cell(&grid, 0, 0), Some(0));
         assert_eq!(props.at_cell(&grid, 1, 0), None);
 
-        // A crate takes damage up to 512 above the floor, a barrier at any height.
+        // The pistol bounces off barrels and reinforced barricades; heavy weapons do not.
+        assert!(!props.hit(1, 100.0, 0, 16, 0));
+        assert!(!props.hit(2, 100.0, 0, 16, 0));
+        assert!(props.hit(1, 100.0, 0, 16, 1));
+        assert!(props.hit(2, 100.0, 0, 16, 1));
+        // A crate takes damage up to 512 above the floor; above that the shot passes over it.
         assert!(props.hit(0, 511.0, 0, 16, 1));
         assert!(!props.hit(0, 513.0, 0, 16, 1));
+        // A barrier stops shots at any height.
         assert!(props.hit(2, 2000.0, 0, 16, 1));
-        // The pistol bounces off barrels and reinforced barricades.
-        assert!(!props.hit(1, 100.0, 0, 16, 0));
-        assert!(props.hit(1, 100.0, 0, 16, 1));
-        assert!(!props.hit(2, 100.0, 0, 16, 0));
     }
 
     #[test]
+    #[allow(clippy::single_range_in_vec_init)]
     fn destroyed_objects_count_down_and_finish_with_their_contents() {
         let mut grid = grid(2, 2);
         let mut props = Props::new(
@@ -306,7 +330,7 @@ mod tests {
                 1,
                 [256.0, 0.0],
                 vec![(0, 0)],
-                0..4,
+                vec![0..4],
                 Some(5),
                 Some(6),
                 false,

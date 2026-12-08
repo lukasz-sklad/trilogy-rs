@@ -1074,7 +1074,12 @@ impl Enemies {
         if enemy.state == State::Waiting && enemy.counted >= enemy.needs && enemy.health > 0 {
             enemy.position[0] = at[0];
             enemy.position[2] = at[1];
-            if !enemy.on_ceiling {
+            // Grounded enemies land on the crate cell's floor, ceiling crawlers hang from its ceiling.
+            if enemy.on_ceiling {
+                enemy.position[1] = grid
+                    .cell_at(at[0].round() as i32, at[1].round() as i32)
+                    .map_or(enemy.position[1], |(cell, _, _)| cell.ceiling() as f32);
+            } else {
                 let floor = grid
                     .floor_at(at[0].round() as i32, at[1].round() as i32)
                     .unwrap_or(0);

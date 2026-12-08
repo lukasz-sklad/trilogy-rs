@@ -1420,7 +1420,12 @@ impl Viewer {
                 self.tell(&said);
             }
         }
+        let was_dead = self.scene.inventory.dead;
         let changes = self.scene.update(elapsed, self.camera.position.to_array());
+        // A barrel's blast there can kill the player, as enemy attacks and floors can elsewhere.
+        if !was_dead && self.scene.inventory.dead {
+            self.died = true;
+        }
         if let Some(left) = &mut self.time_left {
             *left = left.saturating_sub(self.clock.run(elapsed));
             if *left == 0 {

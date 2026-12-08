@@ -70,7 +70,7 @@ impl Vents {
         let first = vertices.len();
         let mut items = Vec::with_capacity(records.len());
         for record in records {
-            let start = first + vertices.len();
+            let start = vertices.len();
             let Some(vent) = Vent::from_record(record, grid, start..start + 4) else {
                 items.push(None);
                 continue;
@@ -132,11 +132,8 @@ impl Vents {
     pub fn count(&mut self, index: usize, delta: i8) -> Option<(u8, bool)> {
         let vent = self.items.get_mut(index)?.as_mut()?;
         let open_before = vent.counted >= vent.needs;
-        if delta > 0 {
-            vent.counted = vent.counted.saturating_add(delta as u8).min(vent.needs);
-        } else if delta < 0 {
-            vent.counted = vent.counted.saturating_sub((-delta) as u8);
-        }
+        let counted = i32::from(vent.counted) + i32::from(delta);
+        vent.counted = counted.clamp(0, i32::from(vent.needs)) as u8;
         let closed_now = vent.counted < vent.needs;
         if closed_now && !vent.shut {
             vent.shut = true;

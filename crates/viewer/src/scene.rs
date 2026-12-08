@@ -414,41 +414,52 @@ impl Scene {
         // dropped (or their blast applied).
         let mut drops: Vec<(usize, [f32; 2])> = Vec::new();
         for finish in self.props.update(seconds) {
-            for &(cx, cz) in &finish.cells {
+            let objects::Finish {
+                kind: _,
+                at,
+                cells,
+                vertices,
+                drop1,
+                drop2,
+                spawns_enemy,
+                exploded,
+            } = finish;
+            for &(cx, cz) in &cells {
                 if let Some(cell) = self.grid.cell_mut(cx, cz) {
                     cell.clear_object();
                 }
             }
-            objects::hide(&mut self.vertices, finish.vertices.clone());
-            // An animated barrier face remembers where to draw itself; it must stay hidden too.
-            for face in &mut self.animated {
-                if finish.vertices.start <= face.vertices.start
-                    && face.vertices.end <= finish.vertices.end
-                    && let Some(&position) = face.positions.first()
-                {
-                    face.positions.fill(position);
+            for range in vertices {
+                objects::hide(&mut self.vertices, range.clone());
+                // An animated barrier face remembers where to draw itself; it must stay hidden too.
+                for face in &mut self.animated {
+                    if range.start <= face.vertices.start
+                        && face.vertices.end <= range.end
+                        && let Some(&position) = face.positions.first()
+                    {
+                        face.positions.fill(position);
+                    }
                 }
+                objects.push(range);
             }
-            objects.push(finish.vertices.clone());
-            if finish.exploded {
-                self.barrel_blast(finish, player, &mut drops);
+            if exploded {
+                self.barrel_blast(&cells, player, &mut drops);
                 continue;
             }
-            if finish.spawns_enemy {
-                if let Some(enemy) = finish.drop1
+            if spawns_enemy {
+                if let Some(enemy) = drop1
                     && let Some(range) =
                         self.enemies
-                            .spawn_at(enemy, finish.at, &self.grid, &mut self.vertices)
+                            .spawn_at(enemy, at, &self.grid, &mut self.vertices)
                 {
                     objects.push(range);
                 }
-            } else {
-                if let Some(pickup) = finish.drop1 {
-                    drops.push((pickup, finish.at));
-                }
-                if let Some(pickup) = finish.drop2 {
-                    drops.push((pickup, finish.at));
-                }
+            } else if let Some(pickup) = drop1 {
+                drops.push((pickup, at));
+            }
+            // The second drop comes out however the first was released.
+            if let Some(pickup) = drop2 {
+                drops.push((pickup, at));
             }
         }
         for (pickup, at) in drops {
@@ -505,11 +516,11 @@ impl Scene {
     /// open.
     fn barrel_blast(
         &mut self,
-        finish: objects::Finish,
+        cells: &[(u16, u16)],
         player: [f32; 3],
         drops: &mut Vec<(usize, [f32; 2])>,
     ) {
-        let Some(&(cx, cz)) = finish.cells.first() else {
+        let Some(&(cx, cz)) = cells.first() else {
             return;
         };
         let Some(source) = self.grid.cell(cx, cz) else {
@@ -1116,17 +1127,13 @@ pub fn build_with_enemies(
             vec![(cx, cz)]
         };
         let vertices = if record.barrier() {
-            // A barrier is its map faces: their vertices, all together.
-            let mut range = 0..0;
-            for face in record.faces() {
-                if let Some((first, corners)) = added.get(face).copied().flatten() {
-                    if range.is_empty() {
-                        range.start = first as usize;
-                    }
-                    range.end = first as usize + corners;
-                }
-            }
-            range
+            // A barrier is its map faces: each face's own vertices, which may not lie together (an animated
+            // face comes after every static one).
+            record
+                .faces()
+                .filter_map(|face| added.get(face).copied().flatten())
+                .map(|(first, corners)| first as usize..first as usize + corners)
+                .collect()
         } else {
             let model_number = match kind {
                 23 => 0,
@@ -1157,13 +1164,13 @@ pub fn build_with_enemies(
                 .switches
                 .as_ref()
                 .and_then(|switches| switches.models.get(&model_number));
-            add_model(
+            vec![add_model(
                 &mut scene,
                 &mut see_through,
                 &mut placed,
                 (model, switch_file),
                 point,
-            )
+            )]
         };
         prop_items.push(Some(objects::Prop::new(
             number,
@@ -1212,10 +1219,27 @@ pub fn build_with_enemies(
         scene
             .logic
             .enemy_spawn_supply(&scene.grid, &scene.panels, &scene.doors, &scene.pickups);
+    // A crate also releases its waiting enemy: its count adds to what the level's triggers can give.
+    let mut enemy_supply = spawn_supply;
+    for prop in scene.props.items.iter().flatten() {
+        if prop.spawns_enemy
+            && prop.kind != 23
+            && let Some(enemy) = prop.drop1
+        {
+            enemy_supply
+                .entry(enemy)
+                .and_modify(|count| *count = count.saturating_add(1))
+                .or_insert(1);
+        }
+    }
     // A hidden pickup can come out through a player-reachable action, through a destructible object that drops
     // it, or through an enemy that can be killed (spawned by the level or released by a crate) and drops it.
     let mut drop_refs: HashMap<usize, usize> = HashMap::new();
     for prop in scene.props.items.iter().flatten() {
+        // Barrels only explode: they never drop their contents.
+        if prop.kind == 23 {
+            continue;
+        }
         if !prop.spawns_enemy
             && let Some(drop) = prop.drop1
         {
@@ -1225,14 +1249,6 @@ pub fn build_with_enemies(
             *drop_refs.entry(drop).or_default() += 1;
         }
     }
-    let crate_enemies: HashSet<usize> = scene
-        .props
-        .items
-        .iter()
-        .flatten()
-        .filter(|prop| prop.spawns_enemy)
-        .filter_map(|prop| prop.drop1)
-        .collect();
     for (index, record) in enemies.iter().enumerate() {
         let Some(drop) = record.drop_pickup() else {
             continue;
@@ -1242,23 +1258,26 @@ pub fn build_with_enemies(
             continue;
         }
         let needed = record.needs().saturating_sub(record.counted());
-        let reachable = record.counted() >= record.needs()
-            || spawn_supply.get(&index).copied().unwrap_or(0) >= needed
-            || crate_enemies.contains(&index);
-        if reachable {
+        if record.counted() >= record.needs()
+            || enemy_supply.get(&index).copied().unwrap_or(0) >= needed
+        {
             *drop_refs.entry(drop).or_default() += 1;
         }
     }
-    // Every drop beyond a record's own first one brings a fresh copy: make them now, with their models.
+    // Every drop beyond a record's own first one brings a fresh copy: make them now, with their models. The
+    // record itself serves the first drop only when no action of the player can already have brought it out.
+    let action_supply =
+        scene
+            .logic
+            .pickup_spawn_supply(&scene.grid, &scene.panels, &scene.doors, &scene.pickups);
     for number in 0..scene.pickups.items.len() {
         let Some(record) = pickups.get(number) else {
             continue;
         };
         let refs = drop_refs.get(&number).copied().unwrap_or(0);
-        let copies = if scene.pickups.items[number]
-            .as_ref()
-            .is_some_and(|item| item.needs() > 0)
-        {
+        let copies = if scene.pickups.items[number].as_ref().is_some_and(|item| {
+            item.needs() > 0 && action_supply.get(&number).copied().unwrap_or(0) == 0
+        }) {
             refs.saturating_sub(1)
         } else {
             refs
@@ -1281,13 +1300,14 @@ pub fn build_with_enemies(
         &scene.grid,
         &mut scene.vertices,
     );
-    let pickup_supply =
-        scene
-            .logic
-            .pickup_spawn_supply(&scene.grid, &scene.panels, &scene.doors, &scene.pickups);
-    let mut supply = pickup_supply;
+    let mut supply = action_supply;
     for (pickup, refs) in drop_refs {
-        *supply.entry(pickup).or_default() += u8::try_from(refs).unwrap_or(u8::MAX);
+        supply
+            .entry(pickup)
+            .and_modify(|count| {
+                *count = count.saturating_add(u8::try_from(refs).unwrap_or(u8::MAX))
+            })
+            .or_insert(u8::try_from(refs).unwrap_or(u8::MAX));
     }
     scene.pickups.mark_attainable(&supply);
     let enemy_atlas = EnemyAtlas::pack(enemy_art, &enemies, &mut placed.pixels);
@@ -1298,7 +1318,7 @@ pub fn build_with_enemies(
         &mut scene.vertices,
         &mut scene.indices,
     );
-    scene.enemies.mark_attainable(&spawn_supply);
+    scene.enemies.mark_attainable(&enemy_supply);
     // The vents' placeholder layer, after the level's and the enemies' layers (only when a vent is placed).
     if enemies.iter().any(|record| {
         record.is_vent()
@@ -2289,8 +2309,9 @@ mod tests {
         }
         let mut scene = build(&map, &Models::default(), &texture_file());
         assert!(scene.grid.cell(1, 0).unwrap().blocked_by_object());
-        let range = scene.props.items[0].as_ref().unwrap().vertices.clone();
-        assert_eq!(range, 0..8);
+        // Each face keeps its own vertex range: hiding one never hides another's.
+        let ranges = scene.props.items[0].as_ref().unwrap().vertices.clone();
+        assert_eq!(ranges, [0..4, 4..8]);
 
         scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 80, 1);
         for _ in 0..=objects::DESTRUCTION_TICKS {

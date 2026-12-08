@@ -260,10 +260,20 @@ impl Logic {
                 chain.push(command);
                 at = command.next;
             };
+            // An action that cannot be run by using something runs with `used` unset: a switch (or opening a
+            // door) in its chain always refuses there, and nothing after it ever runs.
+            let usable = action.by & level::BY_PLAYER != 0;
+            let always_refuses =
+                |c: &Command| !usable && matches!(c.op, Command::SWITCH | Command::OPEN_DOOR);
             for (pos, command) in chain.iter().enumerate() {
+                if always_refuses(command) {
+                    break;
+                }
                 if let Some((target, delta)) = amount(command) {
-                    let later_can_refuse =
-                        !clean_end || chain[pos + 1..].iter().any(command_can_refuse);
+                    let later_can_refuse = !clean_end
+                        || chain[pos + 1..]
+                            .iter()
+                            .any(|c| command_can_refuse(c) || always_refuses(c));
                     let add = if action.runs == 255 || reusable[idx] || later_can_refuse {
                         u8::MAX
                     } else {
