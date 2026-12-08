@@ -17,6 +17,7 @@ use crate::lifts::Lift;
 use crate::lighting::Lights;
 use crate::panels::Panels;
 use crate::pickups::Pickups;
+use crate::vents::Vents;
 
 /// Commands run at most in one go: a chain that goes round in a circle must end.
 const MOST_COMMANDS: usize = 512;
@@ -51,6 +52,8 @@ pub enum Said {
     DoorOpened,
     /// Something the player picked up, by its kind.
     PickedUp(u8),
+    /// A vent's valve closed: its steam or flames stop, and the mission counts it.
+    VentClosed,
     /// The level's exit.
     Exit,
     /// A damaged chain of commands, or one the game's logic here does not know yet.
@@ -81,6 +84,7 @@ impl fmt::Display for Said {
             Said::DoorPowered => "a door's lock has a press, and needs more",
             Said::DoorOpened => "a door's lock has all it needs: it opens",
             Said::PickedUp(what) => return write!(out, "picked up {}", kind::name(*what)),
+            Said::VentClosed => return write!(out, "a vent's valve closed: it stops blowing"),
             Said::Exit => "the level's exit",
             Said::Unknown => "this does something the game's logic here does not do yet",
         })
@@ -97,6 +101,7 @@ pub struct World<'a> {
     pub panels: &'a mut Panels,
     pub pickups: &'a mut Pickups,
     pub enemies: &'a mut Enemies,
+    pub vents: &'a mut Vents,
     pub inventory: &'a mut Inventory,
 }
 
@@ -137,41 +142,57 @@ impl Logic {
         }
     }
 
-    /// The pickups that commands of actions the player may run count towards: the others that do not lie there
-    /// from the start come out only as the player shoots (from crates and enemies).
-    pub fn brought_out_by_the_player(&self) -> Vec<usize> {
-        let mut pickups = Vec::new();
-        // As `run` and `chain` go: not action 0 (none), nor one with no runs, and the chain ends at 255.
-        for action in self.actions.iter().skip(1) {
-            if action.runs == 0 || action.by & level::BY_PLAYER == 0 {
-                continue;
-            }
-            let mut at = action.first;
-            // A chain is no longer than the commands there are.
-            for _ in 0..self.commands.len() {
-                if at == 255 {
-                    break;
-                }
-                let Some(command) = self.commands.get(usize::from(at)) else {
-                    break;
-                };
-                if command.op == Command::PICKUP {
-                    pickups.push(usize::from(command.target));
-                }
-                at = command.next;
-            }
-        }
-        pickups
-    }
-
-    /// Maximum `Command::ENEMY` spawn counts that reachable level triggers (`grid` cells, `panels`, and `doors`)
-    /// can deliver to each enemy record index.
+    /// Maximum `Command::ENEMY` positive spawn counts that reachable level triggers can deliver to each
+    /// enemy record index.
     pub fn enemy_spawn_supply(
         &self,
         grid: &Grid,
         panels: &Panels,
         doors: &[Door],
         pickups: &Pickups,
+    ) -> HashMap<usize, u8> {
+        self.command_supply(grid, panels, doors, pickups, |c| {
+            let delta = c.delta as i8;
+            (c.op == Command::ENEMY && delta > 0).then_some((usize::from(c.target), c.delta))
+        })
+    }
+
+    /// Maximum negative `Command::ENEMY` shut counts that reachable level triggers can deliver to each
+    /// vent record index.
+    pub fn vent_shut_supply(
+        &self,
+        grid: &Grid,
+        panels: &Panels,
+        doors: &[Door],
+        pickups: &Pickups,
+    ) -> HashMap<usize, u8> {
+        self.command_supply(grid, panels, doors, pickups, |c| {
+            let delta = c.delta as i8;
+            (c.op == Command::ENEMY && delta < 0)
+                .then(|| (usize::from(c.target), (-i16::from(delta)) as u8))
+        })
+    }
+
+    /// Maximum `Command::PICKUP` counts that reachable level triggers can deliver to each pickup index.
+    pub fn pickup_spawn_supply(
+        &self,
+        grid: &Grid,
+        panels: &Panels,
+        doors: &[Door],
+        pickups: &Pickups,
+    ) -> HashMap<usize, u8> {
+        self.command_supply(grid, panels, doors, pickups, |c| {
+            (c.op == Command::PICKUP && c.delta > 0).then_some((usize::from(c.target), c.delta))
+        })
+    }
+
+    fn command_supply(
+        &self,
+        grid: &Grid,
+        panels: &Panels,
+        doors: &[Door],
+        pickups: &Pickups,
+        mut amount: impl FnMut(&Command) -> Option<(usize, u8)>,
     ) -> HashMap<usize, u8> {
         let mut reachable = vec![false; self.actions.len()];
         let mut reusable = vec![false; self.actions.len()];
@@ -239,17 +260,17 @@ impl Logic {
                 chain.push(command);
                 at = command.next;
             };
-            for (pos, &command) in chain.iter().enumerate() {
-                if command.op == Command::ENEMY && command.delta > 0 {
+            for (pos, command) in chain.iter().enumerate() {
+                if let Some((target, delta)) = amount(command) {
                     let later_can_refuse =
                         !clean_end || chain[pos + 1..].iter().any(command_can_refuse);
                     let add = if action.runs == 255 || reusable[idx] || later_can_refuse {
                         u8::MAX
                     } else {
-                        action.runs.saturating_mul(command.delta)
+                        action.runs.saturating_mul(delta)
                     };
                     supply
-                        .entry(usize::from(command.target))
+                        .entry(target)
                         .and_modify(|v| *v = v.saturating_add(add))
                         .or_insert(add);
                 }
@@ -489,7 +510,13 @@ impl Logic {
                 if run.again {
                     return false;
                 }
-                let _ = world.enemies.count(target, command.delta, world.grid);
+                match world.vents.count(target, command.delta as i8) {
+                    None => {
+                        let _ = world.enemies.count(target, command.delta, world.grid);
+                    }
+                    Some((_, true)) => self.said.push(Said::VentClosed),
+                    Some(_) => {}
+                }
             }
             Command::SWITCH => {
                 if !run.used {
@@ -706,6 +733,7 @@ mod tests {
         panels: Panels,
         pickups: Pickups,
         enemies: Enemies,
+        vents: Vents,
         inventory: Inventory,
         logic: Logic,
     }
@@ -825,6 +853,7 @@ mod tests {
                 animations: Animations::default(),
                 pickups,
                 enemies,
+                vents: Vents::default(),
                 inventory: Inventory {
                     batteries: 1,
                     ..Inventory::default()
@@ -845,6 +874,7 @@ mod tests {
                     panels: &mut self.panels,
                     pickups: &mut self.pickups,
                     enemies: &mut self.enemies,
+                    vents: &mut self.vents,
                     inventory: &mut self.inventory,
                 },
             )
@@ -1059,29 +1089,35 @@ mod tests {
     }
 
     #[test]
-    fn only_what_the_player_can_run_brings_pickups_out_by_them() {
-        let pickup = |target| Command {
-            op: Command::PICKUP,
-            next: 255,
-            delta: 1,
-            target,
-        };
-        let action = |by, first, runs| level::Action { by, first, runs };
-        // 256 commands: the chains end at 255, which is a command too, never run.
-        let mut commands = vec![pickup(9); 256];
-        for target in 0..4 {
-            commands[usize::from(target)] = pickup(target);
-        }
-        let actions = vec![
-            // Action 0 is none.
-            action(level::BY_PLAYER, 1, 1),
-            action(level::BY_PLAYER, 0, 1),
-            // No runs.
-            action(level::BY_PLAYER, 2, 0),
-            action(level::BY_SHOT, 3, 1),
-        ];
-        let logic = Logic::new(actions, commands, true);
-        assert_eq!(logic.brought_out_by_the_player(), [0]);
+    fn pickup_and_vent_supply_cover_reachable_commands() {
+        let mut level = Level::new();
+        let next = level.logic.commands.len() as u8;
+        // Cell action (runs = 1): PICKUP(target=0, delta=2) -> ENEMY(target=7, delta=-1).
+        level.logic.actions.push(action(1, next, 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::PICKUP, 2, 0, next + 1));
+        level
+            .logic
+            .commands
+            .push(command(Command::ENEMY, (-1i8) as u8, 7, 255));
+        let action_id = (level.logic.actions.len() - 1) as u8;
+        level.grid.cell_mut(3, 0).unwrap().0[15] = action_id;
+
+        let p_supply = level.logic.pickup_spawn_supply(
+            &level.grid,
+            &level.panels,
+            &level.doors,
+            &level.pickups,
+        );
+        // Pickup 0 also has action 10 (unreferenced by grid, not reachable) so only cell (3,0)'s supply=2 counts.
+        assert_eq!(p_supply.get(&0), Some(&2));
+        let v_supply =
+            level
+                .logic
+                .vent_shut_supply(&level.grid, &level.panels, &level.doors, &level.pickups);
+        assert_eq!(v_supply.get(&7), Some(&1));
     }
 
     #[test]
@@ -1105,6 +1141,7 @@ mod tests {
                 panels: &mut level.panels,
                 pickups: &mut level.pickups,
                 enemies: &mut level.enemies,
+                vents: &mut level.vents,
                 inventory: &mut level.inventory,
             };
             level.logic.shot_into(action, &mut world)

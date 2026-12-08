@@ -52,22 +52,14 @@ const BONUS: [usize; 8] = [2, 5, 7, 9, 16, 19, 27, 30];
 const BONUS_LEAST: u8 = 85;
 
 /// The kinds of things done that are counted yet: switches turned on, doors unlocked, lifts set off, identity tags.
-/// The others wait for enemies and shooting.
+/// Vents (`16..=19`), enemies (`1..=14`) and the destructible objects ([`OBJECTS`]) count as they happen.
 pub const SWITCHES: [u8; 4] = [22, 24, 26, 27];
 pub const DOORS: u8 = 33;
 pub const LIFTS: u8 = 34;
 pub const TAGS: u8 = 35;
-
-/// Whether only shooting does what kind `kind` counts: enemies killed, vents shut, objects destroyed.
-pub fn needs_shooting(kind: u8) -> bool {
-    !(SWITCHES.contains(&kind) || [DOORS, LIFTS, TAGS].contains(&kind))
-}
-
-/// Whether `kind` is still pre-credited as done on exit until interactive targets exist (vents and destructible
-/// objects; enemies `1..=14` are counted at runtime from kills).
-pub fn pre_credited(kind: u8) -> bool {
-    !(1..=14).contains(&kind) && needs_shooting(kind)
-}
+/// The map objects a mission can ask destroyed: everything the game places besides the switches and the decorative
+/// props, kinds 20 to 31 (the campaign itself asks only 20, 21, 23 and 25).
+pub const OBJECTS: [u8; 8] = [20, 21, 23, 25, 28, 29, 30, 31];
 
 /// What mission `mission` asks the player to do.
 pub fn objectives(mission: usize) -> &'static [u8] {
@@ -222,16 +214,13 @@ mod tests {
         assert_eq!(time(9), Some(30.0));
         assert_eq!(time(0), None);
         assert_eq!(objectives(4), [TAGS]);
-        assert!(
-            needs_shooting(5) && needs_shooting(20) && !needs_shooting(22) && !needs_shooting(TAGS)
-        );
-        assert!(
-            !pre_credited(5)
-                && !pre_credited(6)
-                && pre_credited(16)
-                && pre_credited(20)
-                && !pre_credited(22)
-                && !pre_credited(TAGS)
+        assert_eq!(
+            (
+                OBJECTS.contains(&20),
+                OBJECTS.contains(&31),
+                SWITCHES.contains(&22)
+            ),
+            (true, true, true)
         );
         assert_eq!(objectives(99), []);
         assert_eq!(
