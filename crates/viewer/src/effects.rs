@@ -44,6 +44,8 @@ pub enum EffectKind {
     Flame,
     Smoke,
     Glass,
+    /// A player's round in flight: a small bright quad (the placeholder's bullet band).
+    Bullet,
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +201,7 @@ impl Effects {
                 let out = effect.age
                     >= match effect.kind {
                         EffectKind::Glass => GLASS_LIFE,
+                        EffectKind::Bullet => 28,
                         _ => EFFECT_LIFE,
                     };
                 if !out {
@@ -269,7 +272,7 @@ impl Effect {
         match self.kind {
             EffectKind::Flame => Some(11 + usize::from(self.age).min(6 * 2) / 2),
             EffectKind::Smoke => Some(32 + usize::from(self.age).min(2 * 6) / 6),
-            EffectKind::Glass => None,
+            EffectKind::Glass | EffectKind::Bullet => None,
         }
     }
 
@@ -293,6 +296,7 @@ impl Effect {
             EffectKind::Flame => 128.0 + f32::from(self.age) * 32.0,
             EffectKind::Smoke => 128.0 + f32::from(self.age) * 16.0,
             EffectKind::Glass => GLASS_SIZE * 0.5,
+            EffectKind::Bullet => 16.0,
         };
         let rise = match self.kind {
             EffectKind::Smoke => f32::from(self.age) * 8.0,
@@ -321,6 +325,7 @@ impl Effect {
                     EffectKind::Flame => (0.0, 0.25),
                     EffectKind::Smoke => (0.25, 0.5),
                     EffectKind::Glass => (0.5, 0.75),
+                    EffectKind::Bullet => (0.75, 1.0),
                 };
                 [[u0, 1.0], [u1, 1.0], [u1, 0.0], [u0, 0.0]]
             }

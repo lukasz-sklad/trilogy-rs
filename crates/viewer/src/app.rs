@@ -1524,6 +1524,9 @@ impl Viewer {
                 audio.play_cue(cue);
             }
         }
+        if !changes.said.is_empty() {
+            self.tell(&changes.said);
+        }
         // A barrel's blast there can kill the player, as enemy attacks and floors can elsewhere.
         if !was_dead && self.scene.inventory.dead {
             self.died = true;

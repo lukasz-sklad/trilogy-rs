@@ -70,6 +70,10 @@ pub struct Scene {
     pub effects: Effects,
     /// The sounds the scene asked for since the app last drained them.
     pub cues: Vec<Cue>,
+    /// The player's rounds in flight.
+    pub projectiles: Vec<Projectile>,
+    /// What the shots said while they flew through action cells (drained with [`Changes`]).
+    pub projectile_said: Vec<Said>,
     /// The destructible map objects (crates, barrels, barriers and the rest), their models or faces among
     /// `vertices`, and destruction tallies.
     pub props: Props,
@@ -117,6 +121,23 @@ pub struct Changes {
     pub pickups: Option<Range<usize>>,
     pub objects: Vec<Range<usize>>,
     pub cues: Vec<Cue>,
+    /// What shots said while they flew through action cells (the exit ends the mission).
+    pub said: Vec<Said>,
+}
+
+/// A round in flight, by the game's own recovered rules (speeds, lifetimes, damages and the late-flight half
+/// damage).
+#[derive(Debug, Clone, Copy)]
+pub struct Projectile {
+    /// The game's projectile kind: 0 pistol, 1 shotgun, 2 pulse, 3 flame, 4 smartgun.
+    pub kind: u8,
+    /// The weapon that fired it (for the objects' damage rules).
+    pub weapon: usize,
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
+    pub life: u8,
+    pub max_life: u8,
+    pub damage: i32,
 }
 
 impl Scene {
@@ -183,7 +204,7 @@ impl Scene {
         &mut self,
         origin: [f32; 3],
         direction: [f32; 3],
-        damage: i32,
+        _damage: i32,
         weapon: usize,
     ) -> Vec<Said> {
         // The weapon's own sound: a new fire cuts the same sound's tail; the flamethrower's is a looping stream.
@@ -199,80 +220,169 @@ impl Scene {
         if dir.length_squared() == 0.0 {
             return Vec::new();
         }
-        const RANGE: f32 = 12_288.0;
-        let mut actions = Vec::new();
-        let mut object_cells = Vec::new();
-        let (wall_t, _) =
-            crate::walk::trace_ray(&self.grid, origin, dir, RANGE, |x, z, cell, t| {
-                let action = cell.action();
-                if action != 0 {
-                    actions.push((t, action));
-                }
-                if cell.blocked_by_object() {
-                    object_cells.push((t, (x, z)));
-                }
-            });
-        // The first object whose cell the shot enters low enough to reach it stops it (a shot above a crate
-        // passes over); barriers stop it at any height.
-        let object_hit = object_cells.into_iter().find_map(|(t, (x, z))| {
-            let cell = self.grid.cell(x, z)?;
-            let index = self.props.at_cell(&self.grid, x, z)?;
-            let y = origin[1] + dir.y * t;
-            objects::Props::reaches(self.props.items[index].as_ref()?.kind, y, cell.floor())
-                .then_some((t, x, z, index, y, cell.floor()))
-        });
-        let limit = object_hit.map_or(wall_t, |(t, _, _, _, _, _)| t.min(wall_t));
-        let enemy_hit = self.enemies.find_hit(origin, dir, limit, &self.grid);
-        let vent_hit = self.vents.find_hit(origin, dir, limit);
-        let (hit_enemy, hit_vent, stop_t) = match (enemy_hit, vent_hit) {
-            (Some((enemy, t)), Some((_vent, vent_t))) if t <= vent_t => (Some(enemy), None, t),
-            (Some(_), Some((vent, vent_t))) => (None, Some(vent), vent_t),
-            (Some((enemy, t)), None) => (Some(enemy), None, t),
-            (None, Some((vent, t))) => (None, Some(vent), t),
-            (None, None) => (None, None, limit),
+        // The game's own constructors: kinds, damages, lifetimes and staggered speeds per weapon.
+        let (kind, damage, life, speeds): (u8, i32, u8, &[f32]) = match weapon {
+            0 => (0, 16, 20, &[256.0]),
+            1 => (1, 80, 16, &[256.0]),
+            2 => (2, 96, 28, &[256.0, 384.0, 512.0]),
+            3 => (3, 80, 15, &[160.0, 192.0]),
+            _ => (4, 160, 28, &[256.0, 384.0, 512.0]),
         };
-        let mut said = Vec::new();
-        let mut exited = false;
-        for (t_enter, action) in actions {
-            if t_enter > stop_t {
-                break;
-            }
-            let (logic, mut world) = self.world();
-            let step_said = logic.shot_into(action, &mut world);
-            if step_said.contains(&Said::Exit) {
-                exited = true;
-            }
-            said.extend(step_said);
-            if exited {
-                break;
-            }
+        for (index, &speed) in speeds.iter().enumerate() {
+            let velocity = [dir.x * speed, dir.y * speed, dir.z * speed];
+            let position = [
+                origin[0] + dir.x * (index as f32 * 32.0),
+                origin[1] + dir.y * (index as f32 * 32.0),
+                origin[2] + dir.z * (index as f32 * 32.0),
+            ];
+            let max_life = life.saturating_sub(index as u8);
+            self.projectiles.push(Projectile {
+                kind,
+                weapon,
+                position,
+                velocity,
+                life: max_life,
+                max_life,
+                damage,
+            });
+            self.effects.spawn(EffectKind::Bullet, position, [0.0; 3]);
         }
-        if !exited {
-            if let Some(enemy) = hit_enemy {
-                let enemy_at = self.enemies.position(enemy);
-                let died = self.enemies.damage_enemy(enemy, damage, &self.grid);
-                // A dying facehugger or chestburster cries out where it fell (with or without a drop).
-                if died.is_some()
-                    && matches!(self.enemies.kind(enemy), Some(2 | 3))
-                    && let Some([x, z]) = enemy_at
+        Vec::new()
+    }
+
+    /// Steps the player's rounds on at 30 Hz: they fly, trigger the action cells they pass, stop at walls,
+    /// damage objects and enemies they reach (the damage halves past half their life, as the game has it), and
+    /// the late-flight effects follow them.
+    pub fn step_projectiles(&mut self) {
+        let mut next = Vec::with_capacity(self.projectiles.len());
+        for mut projectile in std::mem::take(&mut self.projectiles) {
+            projectile.life = projectile.life.saturating_sub(1);
+            if projectile.life == 0 {
+                continue;
+            }
+            let steps = projectile
+                .velocity
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0f32, f32::max)
+                .div_euclid(32.0)
+                .max(1.0) as usize;
+            let dir = Vec3::from(projectile.velocity).normalize_or_zero();
+            let step_len = (projectile.velocity[0].powi(2)
+                + projectile.velocity[1].powi(2)
+                + projectile.velocity[2].powi(2))
+            .sqrt()
+                / steps as f32;
+            let mut hit = false;
+            for _ in 0..steps {
+                let [dx, dy, dz] = projectile.velocity;
+                let before = projectile.position;
+                projectile.position = [
+                    before[0] + dx / steps as f32,
+                    before[1] + dy / steps as f32,
+                    before[2] + dz / steps as f32,
+                ];
+                let (x, z) = (
+                    projectile.position[0].round() as i32,
+                    projectile.position[2].round() as i32,
+                );
+                // Outside the level the round just keeps flying until it comes in.
+                let Some((cell, _, _)) = self.grid.cell_at(x, z) else {
+                    continue;
+                };
+                let Some((cx, cz)) = self.grid.locate(x, z) else {
+                    continue;
+                };
+                let action = cell.action();
+                let solid = cell.solid();
+                let occupant = cell.0[12];
+                let ceiling = cell.ceiling();
+                let _ = cell;
+                if solid {
+                    hit = true;
+                    break;
+                }
+                // The floor and ceiling at this exact spot (half-steps and ramps raise them along the cell).
+                let floor = crate::walk::floor(&self.grid, [x as f32, z as f32]).unwrap_or(0);
+                if ceiling <= floor
+                    || projectile.position[1] < floor as f32
+                    || projectile.position[1] > ceiling as f32
                 {
-                    self.cues.push(Cue::PlayAt {
-                        name: "1605dies",
-                        x,
-                        z,
-                    });
+                    hit = true;
+                    break;
                 }
-                if let Some(Some((pickup, at))) = died {
-                    self.pickups
-                        .drop_at(pickup, at, &self.grid, &mut self.vertices);
+                if action != 0 {
+                    let (logic, mut world) = self.world();
+                    let step_said = logic.shot_into(action, &mut world);
+                    let exited = step_said.contains(&Said::Exit);
+                    self.projectile_said.extend(step_said);
+                    if exited {
+                        hit = true;
+                        break;
+                    }
                 }
-            } else if let Some(vent) = hit_vent {
-                self.vents.damage(vent, damage);
-            } else if let Some((_, _, _, index, y, floor)) = object_hit {
-                self.props.hit(index, y, floor, damage, weapon);
+                // An object in the cell stops the round at its own height (barriers, windows and grates at any).
+                if occupant != 0 && occupant < 255 {
+                    let limit = match occupant {
+                        21 | 28 | 29 => i32::MAX,
+                        25 => 1024,
+                        _ => 512,
+                    };
+
+                    if (projectile.position[1] - floor as f32).abs() <= limit as f32
+                        && let Some(index) = self.props.at_cell(&self.grid, cx, cz)
+                    {
+                        self.props.hit(
+                            index,
+                            projectile.position[1],
+                            floor,
+                            projectile.damage,
+                            projectile.weapon,
+                        );
+                        hit = true;
+                        break;
+                    }
+                }
+                // A vent pipe in the way takes the shot (the game's own way is an area blast; shots breaking
+                // intact pipes is this viewer's rule since stage 4.4).
+                if let Some((vent, _)) = self.vents.find_hit(before, dir, step_len + 1.0) {
+                    self.vents.damage(vent, projectile.damage);
+                }
+                // A living enemy stops the round and takes the game's damage (half past half the life).
+                if let Some((enemy, _)) =
+                    self.enemies
+                        .find_hit(before, dir, step_len + 1.0, &self.grid)
+                {
+                    let damage = if projectile.life >= projectile.max_life / 2 {
+                        projectile.damage
+                    } else {
+                        projectile.damage / 2
+                    };
+                    let enemy_at = self.enemies.position(enemy);
+                    let died = self.enemies.damage_enemy(enemy, damage, &self.grid);
+                    if died.is_some()
+                        && matches!(self.enemies.kind(enemy), Some(2 | 3))
+                        && let Some([ex, ez]) = enemy_at
+                    {
+                        self.cues.push(Cue::PlayAt {
+                            name: "1605dies",
+                            x: ex,
+                            z: ez,
+                        });
+                    }
+                    if let Some(Some((pickup, at))) = died {
+                        self.pickups
+                            .drop_at(pickup, at, &self.grid, &mut self.vertices);
+                    }
+                    hit = true;
+                    break;
+                }
+            }
+            if !hit {
+                next.push(projectile);
             }
         }
-        said
+        self.projectiles = next;
     }
 
     /// What the mission assessment shows when the level's exit is reached, in percent (`TRILOGY.EXE` at 0x3c430):
@@ -606,6 +716,8 @@ impl Scene {
             }
             self.blast_at((cx, cz), player, &mut drops);
         }
+        // The player's rounds fly.
+        self.step_projectiles();
         // Vents blow; their puffs fly and hurt, and the broken pipes hiss and roar.
         objects.extend(self.vents.update(
             seconds,
@@ -662,6 +774,7 @@ impl Scene {
             pickups,
             objects,
             cues: std::mem::take(&mut self.cues),
+            said: std::mem::take(&mut self.projectile_said),
         }
     }
 
@@ -716,6 +829,7 @@ impl Scene {
                     .is_some_and(|cell| blast_cell_open(cell, floor))
             });
         }
+        self.blast_cell((cx, cz), floor, false, player, drops);
         for at in ring.into_iter().filter_map(|(dx, dz)| cell_at(dx, dz)) {
             self.blast_cell(at, floor, false, player, drops);
         }
@@ -1630,6 +1744,13 @@ fn open_direction(map: &Map) -> f32 {
 mod tests {
     use super::*;
     use trilogy_formats::iff;
+
+    /// Runs the scene on for a while, so the player's rounds fly where they were aimed.
+    fn tick(scene: &mut Scene) {
+        for _ in 0..12 {
+            scene.update(1.0 / 30.0, [0.0; 3]);
+        }
+    }
     use trilogy_formats::level::{self, build};
 
     fn texture_file() -> TextureFile {
@@ -2137,6 +2258,7 @@ mod tests {
         // Remove the wall: shot reaches cell 2 and triggers pickup 0.
         scene.grid.cell_mut(1, 0).unwrap().0[10] = 0;
         scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16, 0);
+        tick(&mut scene);
         assert!(scene.pickups.items[0].as_ref().unwrap().lying());
     }
 
@@ -2163,18 +2285,23 @@ mod tests {
         map.grid.cell_mut(1, 0).unwrap().0[15] = 1;
         let mut scene = build(&map, &Models::default(), &texture_file());
 
-        // Corner-grazing shot from [-448, 640, -54] along [1, 0, -1] clips (1, 1) and must not reach (1, 0).
+        // A shot grazing the corner of the solid cell (1, 1) from [-448, 640, -54] along [1, 0, -1] steps past
+        // it, as the game's own per-step collision does, and reaches the action cell (1, 0).
         scene.shoot([-448.0, 640.0, -54.0], [1.0, 0.0, -1.0], 16, 0);
-        assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
+        tick(&mut scene);
+        assert!(scene.pickups.items[0].as_ref().unwrap().lying());
 
-        // Replace (1, 1) with diagonal wall kind 28 (solid where lx + lz >= 511):
-        // shooting from cell (1, 2) through the solid half stops in (1, 1) and never reaches (1, 0).
+        // A diagonal wall kind 28 is a face across its cell, not the cell's whole column: a shot at y = 640
+        // flies through its open half (the game's own collision checks only the cell's floor and ceiling) and
+        // reaches (1, 0).
         scene.grid.cell_mut(1, 1).unwrap().0[10] = 28;
         scene.shoot([100.0, 640.0, 300.0], [0.0, 0.0, -1.0], 16, 0);
-        assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
+        tick(&mut scene);
+        assert!(scene.pickups.items[0].as_ref().unwrap().lying());
 
         // From [-250, 640, -250] inside cell (1, 1) (lx=6, lz=6, open half) along [0, 0, -1] reaches (1, 0).
         scene.shoot([-250.0, 640.0, -250.0], [0.0, 0.0, -1.0], 16, 0);
+        tick(&mut scene);
         assert!(scene.pickups.items[0].as_ref().unwrap().lying());
     }
 
@@ -2203,11 +2330,13 @@ mod tests {
 
         // Shot clears both entry (716.8 > 704) and exit (870.1 > 832), yet intersects the riser at lx=256 (793.75 <= 832).
         scene.shoot([-512.0, 640.0, 0.0], [1.0, 0.3, 0.0], 16, 0);
+        tick(&mut scene);
         assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
 
         // Ramp kind 51 (rises +lx/4 up to +127): clears entry (704.10 > 704) and exit (831.10 > 831) yet hits midpoint step (767.60 <= 768).
         scene.grid.cell_mut(1, 0).unwrap().0[10] = 51;
         scene.shoot([-512.0, 640.6, 0.0], [1.0, 127.0 / 512.0, 0.0], 16, 0);
+        tick(&mut scene);
         assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
     }
 
@@ -2249,7 +2378,11 @@ mod tests {
 
         // Two tags can come out (one through the action), neither collected yet.
         assert_eq!(scene.objectives(&[campaign::TAGS]), 0);
-        let said = scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16, 0);
+        scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16, 0);
+        let mut said = Vec::new();
+        for _ in 0..12 {
+            said.extend(scene.update(1.0 / 30.0, [0.0; 3]).said);
+        }
         assert!(said.contains(&Said::Exit));
         // Cell 2's action behind the EXIT cell must not run.
         assert!(!scene.pickups.items[2].as_ref().unwrap().lying());
@@ -2289,17 +2422,20 @@ mod tests {
 
         // Non-lethal 16 dmg hits the alien and stops the ray before cell 2.
         scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16, 0);
+        tick(&mut scene);
         assert_eq!(scene.enemies.items[0].as_ref().unwrap().health, 16);
         assert!(!scene.pickups.items[0].as_ref().unwrap().lying());
         assert_eq!(scene.assessment(&[6]), [0, 100, 0]);
 
         // Lethal 16 dmg kills the alien, updating assessment and objectives to 100%.
         scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16, 0);
+        tick(&mut scene);
         assert_eq!(scene.enemies.killed(6), 1);
         assert_eq!(scene.assessment(&[6]), [100, 100, 100]);
 
         // Once dying/dead, shots pass through to cell 2 behind it.
         scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16, 0);
+        tick(&mut scene);
         assert!(scene.pickups.items[0].as_ref().unwrap().lying());
     }
 
@@ -2328,7 +2464,11 @@ mod tests {
         map.grid.cell_mut(1, 0).unwrap().0[15] = 1;
         let mut scene = build(&map, &Models::default(), &texture_file());
 
-        let said = scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32, 0);
+        scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32, 0);
+        let mut said = Vec::new();
+        for _ in 0..12 {
+            said.extend(scene.update(1.0 / 30.0, [0.0; 3]).said);
+        }
         assert_eq!(said, [Said::Exit]);
         assert_eq!(scene.enemies.items[0].as_ref().unwrap().health, 16);
         assert_eq!(scene.enemies.killed_aliens(), 0);
@@ -2374,7 +2514,9 @@ mod tests {
         let (x1, _, z1) = scene.grid.cell_centre(1, 0);
         scene.walk_into([x1 as f32, z1 as f32]);
         scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32, 0);
+        tick(&mut scene);
         scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32, 0);
+        tick(&mut scene);
         assert_eq!(scene.enemies.killed(6), 2);
         assert_eq!(scene.objectives(&[6]), 100);
         assert_eq!(scene.assessment(&[6])[0], 100);
@@ -2412,6 +2554,9 @@ mod tests {
 
         // A shotgun blast starts the countdown; the crate still stands and blocks.
         scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 80, 1);
+        for _ in 0..4 {
+            scene.update(1.0 / 30.0, [0.0; 3]);
+        }
         assert!(scene.props.items[0].as_ref().unwrap().health <= 0);
         assert!(scene.grid.cell(1, 0).unwrap().blocked_by_object());
         // After the delay it goes out: the cell is free, the hidden battery lies where it stood.
@@ -2456,9 +2601,11 @@ mod tests {
 
         // The 9mm bounces off the barrel's shell.
         scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16, 0);
+        tick(&mut scene);
         assert_eq!(scene.props.items[0].as_ref().unwrap().health, 16);
         // The shotgun blows it up; its blast kills the enemy next to it and hurts the player in the next cell.
         scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 80, 1);
+        tick(&mut scene);
         for _ in 0..=objects::DESTRUCTION_TICKS {
             scene.update(1.0 / 30.0, [-768.0, 512.0, 0.0]);
         }
@@ -2505,6 +2652,7 @@ mod tests {
 
         // Bullets never dent a reinforced barricade; a seismic charge's blast starts its destruction.
         scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 80, 1);
+        tick(&mut scene);
         assert_eq!(scene.props.items[0].as_ref().unwrap().health, 16);
         scene.inventory.charges = 1;
         assert!(scene.throw_grenade([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0]));
@@ -2584,6 +2732,7 @@ mod tests {
         }
         let mut scene = build(&map, &Models::default(), &texture_file());
         scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 80, 1);
+        tick(&mut scene);
         for _ in 0..=objects::DESTRUCTION_TICKS {
             scene.update(1.0 / 30.0, [0.0; 3]);
         }
@@ -2654,6 +2803,7 @@ mod tests {
 
         // A shot breaks the pipe (32 health); that does not count as shut, and the pipe now blows.
         scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32, 0);
+        tick(&mut scene);
         assert_eq!(scene.vents.items[0].as_ref().unwrap().health, 0);
         assert_eq!(scene.objectives(&[16]), 0);
         // The valve closes it all the same, and the mission counts it.
@@ -2695,6 +2845,7 @@ mod tests {
         assert_eq!(scene.objectives(&[campaign::TAGS]), 0);
 
         scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32, 0);
+        tick(&mut scene);
         assert_eq!(scene.enemies.killed(11), 1);
         let tag = scene.pickups.items[1].as_ref().unwrap();
         assert!(tag.lying());
@@ -2757,12 +2908,71 @@ mod tests {
         // Without map faces there is no level layer: the art's and the placeholder's only.
         assert_eq!(scene.layers.len(), 2);
         scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 80, 1);
+        tick(&mut scene);
         for _ in 0..=objects::DESTRUCTION_TICKS {
             scene.update(1.0 / 30.0, [0.0; 3]);
         }
         // The smoke the crate left uses one of the art's frames on its layer, not the placeholder colours.
         let placeholder = scene.layers.len() as u32 - 1;
-        let smoke = scene.vertices[scene.effects.base()].layer;
+        let smoke = scene.vertices[scene.effects.base() + 4].layer;
         assert_ne!(smoke, placeholder);
+    }
+    #[test]
+    fn weapons_fire_the_games_own_rounds_and_damage_halves_late_in_flight() {
+        // A 4x1 strip with an alien (kind 6, 64 hp) at cell 3.
+        let mut data = build::map(&[[0, 0, 0]], &[], 4, 1);
+        let mut alien = [0u8; 20];
+        alien[0] = 6;
+        alien[1] = 3;
+        alien[5] = 3; // (3 + 1) * 16 = 64 hp
+        build::all(
+            &mut data,
+            &build::Tables {
+                enemies: &[alien],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..4 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        let mut scene = build(&map, &Models::default(), &texture_file());
+
+        // The pistol fires one 256-unit round with 16 damage; the pulse fires its burst of three staggered
+        // rounds, the flamethrower its two streams.
+        scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 0, 0);
+        assert_eq!(scene.projectiles.len(), 1);
+        assert_eq!(scene.projectiles[0].damage, 16);
+        assert_eq!(scene.projectiles[0].max_life, 20);
+        scene.projectiles.clear();
+        scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 0, 2);
+        assert_eq!(
+            scene
+                .projectiles
+                .iter()
+                .map(|p| p.velocity[0])
+                .collect::<Vec<_>>(),
+            [256.0, 384.0, 512.0]
+        );
+        scene.projectiles.clear();
+        scene.shoot([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0], 0, 3);
+        assert_eq!(scene.projectiles.len(), 2);
+
+        // A round reaching its target late in flight deals half damage, as the game has it: past half its life
+        // a pistol round hurts for 8 instead of 16.
+        scene.projectiles.clear();
+        scene.projectiles.push(Projectile {
+            kind: 0,
+            weapon: 0,
+            position: [300.0, 512.0, 0.0],
+            velocity: [256.0, 0.0, 0.0],
+            life: 5,
+            max_life: 20,
+            damage: 16,
+        });
+        for _ in 0..4 {
+            scene.update(1.0 / 30.0, [0.0; 3]);
+        }
+        assert_eq!(scene.enemies.items[0].as_ref().unwrap().health, 56);
     }
 }
