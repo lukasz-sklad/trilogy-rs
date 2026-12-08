@@ -72,6 +72,8 @@ pub struct Scene {
     pub cues: Vec<Cue>,
     /// The player's rounds in flight.
     pub projectiles: Vec<Projectile>,
+    /// The rounds' own 30 Hz clock: however many frames pass, the flight ticks with the game.
+    projectile_clock: Clock,
     /// What the shots said while they flew through action cells (drained with [`Changes`]).
     pub projectile_said: Vec<Said>,
     /// The destructible map objects (crates, barrels, barriers and the rest), their models or faces among
@@ -138,6 +140,8 @@ pub struct Projectile {
     pub life: u8,
     pub max_life: u8,
     pub damage: i32,
+    /// The cell whose BY_SHOT action this round last ran (once per cell, whatever its substeps).
+    pub last_action: Option<(u16, u16)>,
 }
 
 impl Scene {
@@ -244,15 +248,16 @@ impl Scene {
                 life: max_life,
                 max_life,
                 damage,
+                last_action: None,
             });
             self.effects.spawn(EffectKind::Bullet, position, [0.0; 3]);
         }
         Vec::new()
     }
 
-    /// Steps the player's rounds on at 30 Hz: they fly, trigger the action cells they pass, stop at walls,
-    /// damage objects and enemies they reach (the damage halves past half their life, as the game has it), and
-    /// the late-flight effects follow them.
+    /// Steps the player's rounds on at 30 Hz: they fly, trigger the action cells they pass, stop at walls and
+    /// damage the objects and enemies they reach. A round past half its life hurts enemies for half its damage,
+    /// as the game has it (its objects take the full damage).
     pub fn step_projectiles(&mut self) {
         let mut next = Vec::with_capacity(self.projectiles.len());
         for mut projectile in std::mem::take(&mut self.projectiles) {
@@ -298,30 +303,10 @@ impl Scene {
                 let occupant = cell.0[12];
                 let ceiling = cell.ceiling();
                 let _ = cell;
-                if solid {
-                    hit = true;
-                    break;
-                }
                 // The floor and ceiling at this exact spot (half-steps and ramps raise them along the cell).
                 let floor = crate::walk::floor(&self.grid, [x as f32, z as f32]).unwrap_or(0);
-                if ceiling <= floor
-                    || projectile.position[1] < floor as f32
-                    || projectile.position[1] > ceiling as f32
-                {
-                    hit = true;
-                    break;
-                }
-                if action != 0 {
-                    let (logic, mut world) = self.world();
-                    let step_said = logic.shot_into(action, &mut world);
-                    let exited = step_said.contains(&Said::Exit);
-                    self.projectile_said.extend(step_said);
-                    if exited {
-                        hit = true;
-                        break;
-                    }
-                }
-                // An object in the cell stops the round at its own height (barriers, windows and grates at any).
+                // An object in the cell stops the round at its own height (barriers, windows and grates at any);
+                // this comes before the wall stop, so a barrel standing in a wall cell still takes the shot.
                 if occupant != 0 && occupant < 255 {
                     let limit = match occupant {
                         21 | 28 | 29 => i32::MAX,
@@ -343,10 +328,32 @@ impl Scene {
                         break;
                     }
                 }
+                if solid
+                    || ceiling <= floor
+                    || projectile.position[1] < floor as f32
+                    || projectile.position[1] > ceiling as f32
+                {
+                    hit = true;
+                    break;
+                }
+                // A cell's BY_SHOT action runs once, when the round enters it.
+                if action != 0 && projectile.last_action != Some((cx, cz)) {
+                    projectile.last_action = Some((cx, cz));
+                    let (logic, mut world) = self.world();
+                    let step_said = logic.shot_into(action, &mut world);
+                    let exited = step_said.contains(&Said::Exit);
+                    self.projectile_said.extend(step_said);
+                    if exited {
+                        hit = true;
+                        break;
+                    }
+                }
                 // A vent pipe in the way takes the shot (the game's own way is an area blast; shots breaking
                 // intact pipes is this viewer's rule since stage 4.4).
                 if let Some((vent, _)) = self.vents.find_hit(before, dir, step_len + 1.0) {
                     self.vents.damage(vent, projectile.damage);
+                    hit = true;
+                    break;
                 }
                 // A living enemy stops the round and takes the game's damage (half past half the life).
                 if let Some((enemy, _)) =
@@ -377,6 +384,10 @@ impl Scene {
                     hit = true;
                     break;
                 }
+            }
+            if !hit && projectile.kind != 3 {
+                self.effects
+                    .spawn(EffectKind::Bullet, projectile.position, [0.0; 3]);
             }
             if !hit {
                 next.push(projectile);
@@ -716,8 +727,10 @@ impl Scene {
             }
             self.blast_at((cx, cz), player, &mut drops);
         }
-        // The player's rounds fly.
-        self.step_projectiles();
+        // The player's rounds fly, one game tick each however the frames come.
+        for _ in 0..self.projectile_clock.run(seconds) {
+            self.step_projectiles();
+        }
         // Vents blow; their puffs fly and hurt, and the broken pipes hiss and roar.
         objects.extend(self.vents.update(
             seconds,
@@ -1630,6 +1643,7 @@ pub fn build_with_enemies(
     // The effects' placeholder layer and their quad pool (blasts, smoke, glass and the thrown grenades).
     let effect_layer = placed.pixels.len() as u32;
     placed.pixels.push(Effects::layer());
+    scene.projectile_clock = Clock::default();
     scene.effects = Effects::new(
         effect_layer,
         effect_art,
@@ -2801,7 +2815,10 @@ mod tests {
         assert_eq!(scene.vents.total(16), 1);
         assert_eq!(scene.objectives(&[16]), 0);
 
-        // A shot breaks the pipe (32 health); that does not count as shut, and the pipe now blows.
+        // Two shots break the pipe (32 health); a round stops at it, so it takes one hit each. That does not
+        // count as shut, and the pipe now blows.
+        scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32, 0);
+        tick(&mut scene);
         scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32, 0);
         tick(&mut scene);
         assert_eq!(scene.vents.items[0].as_ref().unwrap().health, 0);
@@ -2914,8 +2931,8 @@ mod tests {
         }
         // The smoke the crate left uses one of the art's frames on its layer, not the placeholder colours.
         let placeholder = scene.layers.len() as u32 - 1;
-        let smoke = scene.vertices[scene.effects.base() + 4].layer;
-        assert_ne!(smoke, placeholder);
+        let pool = scene.effects.base()..scene.vertices.len();
+        assert!(scene.vertices[pool].iter().any(|v| v.layer != placeholder));
     }
     #[test]
     fn weapons_fire_the_games_own_rounds_and_damage_halves_late_in_flight() {
@@ -2969,6 +2986,7 @@ mod tests {
             life: 5,
             max_life: 20,
             damage: 16,
+            last_action: None,
         });
         for _ in 0..4 {
             scene.update(1.0 / 30.0, [0.0; 3]);
