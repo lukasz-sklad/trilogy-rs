@@ -20,6 +20,7 @@ mod lighting;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod locate;
 mod logic;
+mod objects;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod overlay;
 pub mod pad;
@@ -28,6 +29,7 @@ mod pickups;
 pub mod render;
 pub mod saves;
 pub mod scene;
+mod vents;
 mod walk;
 pub mod weapons;
 #[cfg(target_arch = "wasm32")]

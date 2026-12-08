@@ -103,14 +103,14 @@ wciśnięciu.
 
 Wyjście z poziomu kończy misję. Misje idą w kolejności odpraw z płyty (`LANGUAGE/MISSION?.TXT`), a gra ocenia, ile
 zrobiono z tego, czego misja wymaga: włączonych paneli, otwartych zamków, uruchomionych wind, zebranych
-identyfikatorów, zabitych wrogów, zniszczonych skrzyń. Kto zrobi dość (w pierwszych misjach 16%, potem 26%, na
-końcu 46%), idzie do następnej; kto za mało, zaczyna misję od nowa, z tym, co miał na jej początku. Z 85% gra
-wpuszcza do misji dodatkowej na czas (30 do 60 sekund), która kończy się wyjściem albo z upływem czasu; pozostałe
-sekundy widać w lewym górnym rogu, zielone, a od 17 migające na czerwono i żółto. Na następny
-poziom przechodzą zdrowie, pancerz, broń, amunicja, granaty i ładunki; baterie, lampy, gogle, identyfikatory i mapa
-zostają na poprzednim. Cele wymagające niszczenia skrzyń, beczek i zapór oraz identyfikatory, które wypadają
-tylko ze skrzyń i z wrogów, liczą się jeszcze jako wykonane, natomiast zabici wrogowie zliczają się już na bieżąco.
-Poziomy spoza kampanii (np. `9xx`) nigdzie nie prowadzą.
+identyfikatorów, zabitych wrogów, zniszczonych skrzyń, beczek i zapór oraz zamkniętych wentów. Kto zrobi dość (w
+pierwszych misjach 16%, potem 26%, na końcu 46%), idzie do następnej; kto za mało, zaczyna misję od nowa, z tym, co
+miał na jej początku. Z 85% gra wpuszcza do misji dodatkowej na czas (30 do 60 sekund), która kończy się wyjściem
+albo z upływem czasu; pozostałe sekundy widać w lewym górnym rogu, zielone, a od 17 migające na czerwono i żółto.
+Na następny poziom przechodzą zdrowie, pancerz, broń, amunicja, granaty i ładunki; baterie, lampy, gogle,
+identyfikatory i mapa zostają na poprzednim. Wszystko liczy się na bieżąco, tak jak w grze; identyfikatory, które
+wypadają tylko ze skrzyń i z wrogów, liczą się w sumie, dopóki ktoś może je wypuścić. Poziomy spoza kampanii
+(np. `9xx`) nigdzie nie prowadzą.
 
 Po misji gra pokazuje ocenę, jak na PC: na tle menu (`GFX/LOGOSGFX.BND`) trzy wiersze, czyli zabici obcy, odkryte
 sekretne miejsca i wykonana część misji, każdy z procentem liczonym w górę i paskiem w barwach od czerwieni do
@@ -135,9 +135,14 @@ numer poziomu albo dotychczasowa nazwa), a drugi Enter zapisuje. Esc albo B wych
 Przedmioty (modele z `GFX/PICKMOD.BND`, tekstury z `GFX/PICKGFX.BND`) leżą na środku swoich komórek i powoli się
 obracają: broń, amunicja, baterie, apteczki, pancerze i reszta. Podnosi się je, przechodząc obok, ale tylko te, które
 się przydadzą: amunicji ponad zapas, apteczki przy pełnym zdrowiu czy słabszego pancerza gra nie zabiera. Część
-przedmiotów pojawia się dopiero, gdy akcje poziomu je wywołają. Te ze skrzyń i od pokonanych wrogów przyjdą razem ze
-strzelaniem. Przełączniki na baterie zużywają jedną baterię; gdy ich akcja się nie uda (np. winda jest w drodze),
-bateria wraca. Hipo leczy co najmniej do 100 i daje 30 s nietykalności (kolejne odnawia licznik). Buty ochronne dają
+przedmiotów pojawia się dopiero, gdy akcje poziomu je wywołają, albo gdy zniszczona skrzynia czy pokonany wróg je
+upuści. Skrzynie, beczki, zapory, okna i kraty (modele z `GFX/OBJ3D.BND`, zapory to ściany mapy) stoją w swoich
+komórkach, blokują je i strzały, a po zniszczeniu znikają po chwili, uwalniając komórki i wypuszczając ukrytą
+zawartość; beczka wybucha i razi to, co stoi wokół. Dziewięciomilimetrowy pistolet odbija się od beczek i
+wzmocnionych zapór, jak w grze. Wenty pary i ognia zamyka się zaworami, które liczą się do misji; strzał niszczy
+wentyl, ale misja liczy tylko zamknięte. Przełączniki na baterie zużywają jedną baterię; gdy ich akcja się nie uda
+(np. winda jest w drodze), bateria wraca. Hipo leczy co najmniej do 100 i daje 30 s nietykalności (kolejne odnawia
+licznik). Buty ochronne dają
 po 30 s ochrony przed szkodliwymi podłogami i dodają się do czasu; szkodliwe podłogi (stojąc na nich) odbierają 5, 10
 albo 1 punkt na sekundę najpierw z pancerza, a potem ze zdrowia, natomiast śmiertelna podłoga (rodzaj 10) zabija
 zawsze — po śmierci misja zaczyna się od nowa z ekwipunkiem z jej początku. Klawisz `L` (albo wciśnięta prawa gałka)

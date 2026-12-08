@@ -225,7 +225,7 @@ pub fn open(grid: &Grid, x: i32, z: i32, floor: i32) -> bool {
     let Some((cell, lx, lz)) = grid.cell_at(x, z) else {
         return false;
     };
-    if cell.face().is_none() || cell.solid() {
+    if cell.face().is_none() || cell.solid() || cell.blocked_by_object() {
         return false;
     }
     let kind = cell.kind();

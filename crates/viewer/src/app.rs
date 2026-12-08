@@ -81,12 +81,7 @@ pub fn judge(campaign: &Campaign, scene: &Scene, code: &str) -> Option<After> {
     let kinds = campaign::objectives(mission);
     let percent = scene.objectives(kinds);
     let after = campaign.after(mission, percent);
-    let shooting = if kinds.iter().any(|&kind| campaign::pre_credited(kind)) {
-        " (vents and destructibles counted as done)"
-    } else {
-        ""
-    };
-    let done = format!("{percent}% of what it asks done{shooting}");
+    let done = format!("{percent}% of what it asks done");
     let next = match after {
         After::Next(next) => format!(
             "on to {}",
@@ -211,22 +206,22 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
         lifts: read_models(path, "lift", lifts.iter().map(|l| l.model), |n| {
             file.lift_model(n)
         }),
-        // Without them, switches and pickups are not drawn; they still work.
+        // Without them, switches, objects and pickups are not drawn; they still work.
         switches: read_switches(game, code.starts_with('3'))
-            .inspect_err(|error| note(&format!("switches not drawn: {error:#}")))
+            .inspect_err(|error| note(&format!("switches and objects not drawn: {error:#}")))
             .ok(),
         pickups: read_pickups(game)
             .inspect_err(|error| note(&format!("pickups not drawn: {error:#}")))
             .ok(),
     };
     let enemy_art = read_enemies(game, &map);
-    let scene = scene::build_with_enemies(&map, &models, &pages, &enemy_art);
+    let scene = scene::build_with_enemies(&map, &models, &pages, &enemy_art, code == "161");
     for problem in &scene.problems {
         note(&format!("{path}: {problem}"));
     }
     note(&format!(
         "{path}: {}×{} cells, {} triangles ({} see-through), {} faces left out, {} doors, {} lifts, {} pickups, \
-         {} enemies, {} texture layers",
+         {} enemies, {} vents, {} objects, {} texture layers",
         map.grid.width,
         map.grid.depth,
         scene.indices.len() / 3,
@@ -236,6 +231,8 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
         scene.lifts.len(),
         scene.pickups.items.iter().flatten().count(),
         scene.enemies.items.iter().flatten().count(),
+        scene.vents.items.iter().flatten().count(),
+        scene.props.items.iter().flatten().count(),
         scene.layers.len()
     ));
     Ok(scene)
@@ -674,10 +671,16 @@ impl Camera {
         )
     }
 
-    /// Fires a shot along the camera's forward direction. Returns what the player is told.
+    /// Fires a shot of the weapon in hand along the camera's forward direction. Returns what the player is told.
     pub fn shoot(&self, scene: &mut Scene) -> Vec<Said> {
-        let damage = weapons::damage(scene.inventory.weapon);
-        scene.shoot(self.position.to_array(), self.forward().to_array(), damage)
+        let weapon = scene.inventory.weapon;
+        let damage = weapons::damage(weapon);
+        scene.shoot(
+            self.position.to_array(),
+            self.forward().to_array(),
+            damage,
+            weapon,
+        )
     }
 
     /// Moves the doors and lifts on, the doors the camera stands in kept open; `moved` hears of the vertices of
@@ -1417,7 +1420,12 @@ impl Viewer {
                 self.tell(&said);
             }
         }
-        let changes = self.scene.update(elapsed);
+        let was_dead = self.scene.inventory.dead;
+        let changes = self.scene.update(elapsed, self.camera.position.to_array());
+        // A barrel's blast there can kill the player, as enemy attacks and floors can elsewhere.
+        if !was_dead && self.scene.inventory.dead {
+            self.died = true;
+        }
         if let Some(left) = &mut self.time_left {
             *left = left.saturating_sub(self.clock.run(elapsed));
             if *left == 0 {
@@ -1454,6 +1462,7 @@ impl Viewer {
                 .panels
                 .into_iter()
                 .chain(changes.pickups)
+                .chain(changes.objects)
                 .chain(enemy_verts)
             {
                 gpu.renderer

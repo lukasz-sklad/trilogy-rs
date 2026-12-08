@@ -739,6 +739,7 @@ pub struct Enemy {
     counted: u8,
     needs: u8,
     pub attainable: bool,
+    pub drop_pickup: Option<usize>,
     on_ceiling: bool,
     light: u32,
     frame: usize,
@@ -799,6 +800,7 @@ impl Enemy {
             counted,
             needs: record.needs(),
             attainable: true,
+            drop_pickup: record.drop_pickup(),
             on_ceiling,
             light: u32::from(cell.0[6] & 127) * 4,
             frame: 0,
@@ -1037,6 +1039,10 @@ impl Enemies {
         let Some(enemy) = slot else {
             return true;
         };
+        // Negative deltas belong to vents (16..=19); ignore if aimed at an alien.
+        if (delta as i8) <= 0 {
+            return true;
+        }
         enemy.counted = enemy.counted.saturating_add(delta).min(enemy.needs);
         if enemy.state == State::Waiting && enemy.counted >= enemy.needs && enemy.health > 0 {
             let floor = grid
@@ -1053,6 +1059,66 @@ impl Enemies {
             self.dirty = true;
         }
         true
+    }
+
+    /// Spawns waiting enemy `index` at world `(x, z)` when released from a destroyed crate.
+    pub fn spawn_at(
+        &mut self,
+        index: usize,
+        at: [f32; 2],
+        grid: &Grid,
+        vertices: &mut [Vertex],
+    ) -> Option<Range<usize>> {
+        let enemy = self.items.get_mut(index)?.as_mut()?;
+        enemy.counted = enemy.counted.saturating_add(1).min(enemy.needs);
+        if enemy.state == State::Waiting && enemy.counted >= enemy.needs && enemy.health > 0 {
+            enemy.position[0] = at[0];
+            enemy.position[2] = at[1];
+            // Grounded enemies land on the crate cell's floor, ceiling crawlers hang from its ceiling.
+            if enemy.on_ceiling {
+                enemy.position[1] = grid
+                    .cell_at(at[0].round() as i32, at[1].round() as i32)
+                    .map_or(enemy.position[1], |(cell, _, _)| cell.ceiling() as f32);
+            } else {
+                let floor = grid
+                    .floor_at(at[0].round() as i32, at[1].round() as i32)
+                    .unwrap_or(0);
+                enemy.position[1] = floor as f32;
+            }
+            enemy.attainable = true;
+            enemy.set_state(State::Idle);
+            enemy.place_quad(&self.atlas, vertices, self.last_right);
+            self.dirty = true;
+            return Some(enemy.vertices.clone());
+        }
+        None
+    }
+
+    /// Living enemies currently standing inside grid cell `(cx, cz)`.
+    pub fn living_in_cell(&self, grid: &Grid, cx: u16, cz: u16) -> Vec<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let enemy = slot.as_ref()?;
+                if !enemy.alive() {
+                    return None;
+                }
+                let cell = grid.locate(
+                    enemy.position[0].round() as i32,
+                    enemy.position[2].round() as i32,
+                )?;
+                (cell == (cx, cz)).then_some(idx)
+            })
+            .collect()
+    }
+
+    /// Whether enemy `idx` is an Alien Queen (`kind == 7`), which is immune to barrel explosions.
+    pub fn is_queen(&self, idx: usize) -> bool {
+        self.items
+            .get(idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| e.kind == 7)
     }
 
     /// Marks which waiting enemies can reach `needs` using the reachable `Command::ENEMY` supply on the level.
@@ -1186,15 +1252,20 @@ impl Enemies {
     }
 
     /// Applies `damage` to enemy `idx`, transitioning it into pain or dying and incrementing kill counters.
-    pub fn damage_enemy(&mut self, idx: usize, damage: i32, grid: &Grid) -> bool {
-        let Some(enemy) = self.items.get_mut(idx).and_then(Option::as_mut) else {
-            return false;
-        };
+    /// Returns `Some(Some((pickup, [x, z])))` when killed with a dropped pickup, `Some(None)` when hit/killed
+    /// without a drop, or `None` when not alive/out of range.
+    pub fn damage_enemy(
+        &mut self,
+        idx: usize,
+        damage: i32,
+        grid: &Grid,
+    ) -> Option<Option<(usize, [f32; 2])>> {
+        let enemy = self.items.get_mut(idx)?.as_mut()?;
         if !enemy.alive() {
-            return false;
+            return None;
         }
         enemy.health -= damage;
-        if enemy.health <= 0 {
+        let drop = if enemy.health <= 0 {
             enemy.health = 0;
             enemy.unfold(grid, &self.atlas);
             enemy.set_state(State::Dying);
@@ -1203,15 +1274,19 @@ impl Enemies {
             {
                 *counter += 1;
             }
+            enemy
+                .drop_pickup
+                .map(|pickup| (pickup, [enemy.position[0], enemy.position[2]]))
         } else {
             enemy.unfold(grid, &self.atlas);
             if matches!(enemy.state, State::Idle | State::Chase | State::Attack) {
                 enemy.set_state(State::Pain);
                 enemy.pain_ticks = if enemy.kind == 7 { 18 } else { 16 };
             }
-        }
+            None
+        };
         self.dirty = true;
-        true
+        Some(drop)
     }
 
     /// Tests a shot ray `(origin, dir)` up to distance `max_t` against all living enemies, applying `damage` to
@@ -1454,7 +1529,7 @@ fn has_line_of_sight(grid: &Grid, from: [f32; 3], to: [f32; 3]) -> bool {
     !blocked
 }
 
-fn intersect_cylinder(
+pub(crate) fn intersect_cylinder(
     origin: [f32; 3],
     dir: Vec3,
     max_t: f32,

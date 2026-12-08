@@ -255,7 +255,7 @@ mod desktop {
                 steps_on_level += 1;
                 let standing_floor = camera.standing_floor(&scene.grid);
                 scene.update_player(tick, standing_floor);
-                scene.update(tick);
+                scene.update(tick, camera.position.to_array());
                 scene.update_enemies(tick, camera.position.to_array(), camera.right());
                 hud.update(tick);
                 if !scene.inventory.dead {

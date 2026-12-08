@@ -166,6 +166,29 @@ impl Cell {
     pub fn solid(&self) -> bool {
         matches!(self.kind(), 1 | 20..=24)
     }
+
+    /// Whether an intact map object (crate, barrel, barrier, prop) occupies this cell and blocks walking.
+    pub fn blocked_by_object(&self) -> bool {
+        self.0[12] != 0
+    }
+
+    /// The map object occupying this cell, by its number in the map's objects table (byte 4, as the game writes it
+    /// when it places the object). Meaningful only while [`Cell::blocked_by_object`].
+    pub fn object(&self) -> Option<u8> {
+        (self.0[4] != 255).then_some(self.0[4])
+    }
+
+    /// Marks the cell as occupied by map object `index` of `kind` (bytes 4 and 12), blocking walking and shots.
+    pub fn set_object(&mut self, index: u8, kind: u8) {
+        self.0[4] = index;
+        self.0[12] = kind;
+    }
+
+    /// Clears the occupancy mark (byte 12) when the object is destroyed; the object's number stays, as the game
+    /// leaves it.
+    pub fn clear_object(&mut self) {
+        self.0[12] = 0;
+    }
 }
 
 /// The grid of cells, which says where the floor and ceiling are: what walking goes by.
@@ -239,6 +262,13 @@ impl Grid {
         }
         self.cells
             .get_mut(usize::from(z) * usize::from(self.width) + usize::from(x))
+    }
+
+    /// Clears stale file object-block bytes across the grid before runtime prop placement.
+    pub fn clear_object_blocks(&mut self) {
+        for cell in &mut self.cells {
+            cell.0[12] = 0;
+        }
     }
 
     /// The floor's height at a world position: the cell's floor, a step higher on the raised half of a half
@@ -549,6 +579,59 @@ impl MapObject {
     pub fn takes_a_battery(&self) -> bool {
         matches!(self.kind, 22 | 26)
     }
+
+    /// Record flags (byte 3); bit 1 (`2`) indicates `drop1` spawns a waiting enemy rather than a pickup.
+    pub fn flags(&self) -> u8 {
+        self.bytes[3]
+    }
+
+    /// Whether destroying this object spawns a waiting enemy (`drop1`) instead of dropping a pickup.
+    pub fn spawns_enemy(&self) -> bool {
+        self.bytes[3] & 2 != 0
+    }
+
+    /// Base hit-point factor (byte 4).
+    pub fn health_base(&self) -> u8 {
+        self.bytes[4]
+    }
+
+    /// Primary drop index (byte 6), or `None` when 255.
+    pub fn drop1(&self) -> Option<usize> {
+        (self.bytes[6] != 255).then_some(usize::from(self.bytes[6]))
+    }
+
+    /// Secondary pickup drop index (byte 7), or `None` when 255.
+    pub fn drop2(&self) -> Option<usize> {
+        (self.bytes[7] != 255).then_some(usize::from(self.bytes[7]))
+    }
+
+    /// Cell footprint `(width, depth)` for multi-cell barriers (`21`, `28`, `29`), at least `(1, 1)`.
+    pub fn footprint(&self) -> (u8, u8) {
+        (self.bytes[8].max(1), self.bytes[9].max(1))
+    }
+
+    /// Range of level map faces belonging to this object (bytes 10..14).
+    pub fn faces(&self) -> Range<usize> {
+        let first = usize::from(u16::from_le_bytes([self.bytes[10], self.bytes[11]]));
+        let count = usize::from(u16::from_le_bytes([self.bytes[12], self.bytes[13]]));
+        first..first.saturating_add(count)
+    }
+
+    /// Whether this object is a destructible target (crate, canister, barrel, barrier, screen, grate).
+    pub fn destructible(&self) -> bool {
+        matches!(self.kind, 20 | 21 | 23 | 25 | 28 | 29)
+    }
+
+    /// Whether this object is built from level map faces rather than an `OBJ3D.BND` model.
+    pub fn barrier(&self) -> bool {
+        matches!(self.kind, 21 | 28 | 29)
+    }
+
+    /// Whether this object is a decorative 3D prop (`33..=37`), which no mission counts; the game can still wreck
+    /// them, as it does any object standing in a cell.
+    pub fn decorative(&self) -> bool {
+        matches!(self.kind, 33..=37)
+    }
 }
 
 /// Something to pick up (8 bytes): a weapon, ammunition, a battery, a medikit... Those with [`Pickup::needs`] 0 lie
@@ -618,6 +701,27 @@ impl Enemy {
     /// Preferred engagement / attack range in world units.
     pub fn attack_range(&self) -> u16 {
         u16::from_le_bytes([self.bytes[18], self.bytes[19]])
+    }
+
+    /// Whether this record is a steam or flame vent (`16..=19`).
+    pub fn is_vent(&self) -> bool {
+        matches!(self.kind, 16..=19)
+    }
+
+    /// Pickup record dropped on death (byte 6), `None` for eggs (`1`), Queen (`7`), vents, or `255`.
+    pub fn drop_pickup(&self) -> Option<usize> {
+        (!matches!(self.kind, 1 | 7) && (1..=14).contains(&self.kind) && self.bytes[6] != 255)
+            .then_some(usize::from(self.bytes[6]))
+    }
+
+    /// Signed vertical placement offset in 32-unit steps for vents (`16..=19`, byte 6).
+    pub fn vent_offset(&self) -> i8 {
+        self.bytes[6] as i8
+    }
+
+    /// Vent nozzle orientation octant (`0..8`, byte 4).
+    pub fn vent_facing(&self) -> u8 {
+        self.bytes[4]
     }
 }
 
@@ -1548,5 +1652,83 @@ mod tests {
         let mut huge = good;
         huge[0..8].copy_from_slice(&[0xff; 8]);
         assert!(parse_map(&huge).is_err());
+    }
+
+    #[test]
+    fn object_vent_and_cell_block_accessors_match_record_bytes() {
+        let mut bytes = [0u8; 16];
+        bytes[0] = 3;
+        bytes[1] = 4;
+        bytes[2] = 21;
+        bytes[3] = 2;
+        bytes[4] = 50;
+        bytes[6] = 12;
+        bytes[7] = 255;
+        bytes[8] = 2;
+        bytes[9] = 4;
+        bytes[10..12].copy_from_slice(&40u16.to_le_bytes());
+        bytes[12..14].copy_from_slice(&9u16.to_le_bytes());
+        let obj = MapObject {
+            cell: (3, 4),
+            kind: 21,
+            rotation: 0,
+            bytes,
+        };
+        assert_eq!(obj.flags(), 2);
+        assert!(obj.spawns_enemy());
+        assert_eq!(obj.health_base(), 50);
+        assert_eq!(obj.drop1(), Some(12));
+        assert_eq!(obj.drop2(), None);
+        assert_eq!(obj.footprint(), (2, 4));
+        assert_eq!(obj.faces(), 40..49);
+        assert!(obj.destructible() && obj.barrier() && !obj.decorative());
+
+        let mut vent_bytes = [0u8; 20];
+        vent_bytes[0] = 18;
+        vent_bytes[4] = 3;
+        vent_bytes[6] = (-4i8) as u8;
+        let vent = Enemy {
+            kind: 18,
+            bytes: vent_bytes,
+        };
+        assert!(vent.is_vent());
+        assert_eq!(vent.drop_pickup(), None);
+        assert_eq!(vent.vent_offset(), -4);
+        assert_eq!(vent.vent_facing(), 3);
+
+        let mut alien_bytes = [0u8; 20];
+        alien_bytes[0] = 11;
+        alien_bytes[6] = 15;
+        let guard = Enemy {
+            kind: 11,
+            bytes: alien_bytes,
+        };
+        assert_eq!(guard.drop_pickup(), Some(15));
+        let egg = Enemy {
+            kind: 1,
+            bytes: alien_bytes,
+        };
+        assert_eq!(egg.drop_pickup(), None);
+        let queen = Enemy {
+            kind: 7,
+            bytes: alien_bytes,
+        };
+        assert_eq!(queen.drop_pickup(), None);
+
+        let mut grid = Grid {
+            width: 2,
+            depth: 1,
+            cells: vec![Cell([0; 16]); 2],
+        };
+        grid.cell_mut(0, 0).unwrap().set_object(3, 20);
+        assert!(grid.cell(0, 0).unwrap().blocked_by_object());
+        assert_eq!(grid.cell(0, 0).unwrap().object(), Some(3));
+        grid.cell_mut(0, 0).unwrap().clear_object();
+        assert!(!grid.cell(0, 0).unwrap().blocked_by_object());
+        // The file can leave occupancy marks behind (255, where the player starts): the grid clears them all.
+        grid.cell_mut(1, 0).unwrap().0[12] = 255;
+        grid.clear_object_blocks();
+        assert!(!grid.cell(0, 0).unwrap().blocked_by_object());
+        assert!(!grid.cell(1, 0).unwrap().blocked_by_object());
     }
 }
