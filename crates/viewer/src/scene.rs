@@ -631,6 +631,14 @@ impl Scene {
                     x: at[0],
                     z: at[1],
                 });
+                if let Some(&(cx, cz)) = cells.first()
+                    && self
+                        .grid
+                        .locate(player[0].round() as i32, player[2].round() as i32)
+                        == Some((cx, cz))
+                {
+                    self.inventory.hurt(50);
+                }
                 self.blast(&cells, player, &mut drops);
                 continue;
             }
@@ -842,7 +850,6 @@ impl Scene {
                     .is_some_and(|cell| blast_cell_open(cell, floor))
             });
         }
-        self.blast_cell((cx, cz), floor, false, player, drops);
         for at in ring.into_iter().filter_map(|(dx, dz)| cell_at(dx, dz)) {
             self.blast_cell(at, floor, false, player, drops);
         }
