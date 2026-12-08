@@ -475,6 +475,8 @@ impl Vents {
                                 "0503-fla"
                             },
                             active: false,
+                            x: vent.position[0],
+                            z: vent.position[2],
                         });
                     }
                     continue;
@@ -492,6 +494,8 @@ impl Vents {
                                 "0503-fla"
                             },
                             active: false,
+                            x: vent.position[0],
+                            z: vent.position[2],
                         });
                     }
                     continue;
@@ -505,6 +509,8 @@ impl Vents {
                         id: index as u32,
                         name: if steam { "1203-nit" } else { "0503-fla" },
                         active: sounding,
+                        x: vent.position[0],
+                        z: vent.position[2],
                     });
                 }
                 if !sounding {

@@ -7,8 +7,9 @@
 //!
 //! The mixer follows the game's recovered host mixer: a fixed pool of voices, stereo pan from the listener's
 //! yaw, distance gain `1/(1 + d/1400)` for placed sounds, the weapon rule that re-fires cut their own tail and
-//! stop looping ones, and ambient sounds keyed by their source. On the web there is no audio yet: the module
-//! compiles to a quiet stub.
+//! stop looping ones, and ambient sounds keyed by their source. Pausing silences the gameplay voices without
+//! forgetting them (a vent keeps hissing when the window comes back). On the web there is no audio yet: the
+//! module compiles to a quiet stub.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use trilogy_formats::sound::{self, Wav};
 
 pub use cue::Cue;
 
-/// The host mixer's output rate.
+/// The mixer's own output rate when the device has none to say.
 pub const OUTPUT_RATE: u32 = 48_000;
 /// The game's own sample rate for the RAW effects.
 pub const SAMPLE_RATE: u32 = 11_025;
@@ -58,9 +59,9 @@ impl Sound {
         }
     }
 
-    /// The sound's length in seconds.
-    pub fn seconds(&self) -> f64 {
-        self.samples.len() as f64 / self.channels as f64 / self.rate as f64
+    /// The sound's length in frames (samples per channel).
+    pub fn frames(&self) -> usize {
+        self.samples.len() / usize::from(self.channels)
     }
 }
 
@@ -85,12 +86,14 @@ impl Bank {
             bank.by_name
                 .entry(entry.file.trim_end_matches(".RAW").to_ascii_lowercase())
                 .or_insert(slot);
-            let Some(bytes) = read(&format!("SFX/{entry_file}", entry_file = entry.file)) else {
+            let Some(bytes) = read(&format!("SFX/{}", entry.file)) else {
                 bank.slots.push(None);
                 bank.missing += 1;
                 continue;
             };
-            bank.slots.push(Some(Arc::new(Sound::from_raw(&bytes))));
+            let sound = Sound::from_raw(&bytes);
+            bank.slots
+                .push((sound.frames() > 0).then(|| Arc::new(sound)));
         }
         bank
     }
@@ -116,9 +119,25 @@ struct Voice {
 }
 
 impl Voice {
+    fn frames(&self) -> usize {
+        self.sound.frames()
+    }
+
     fn finished(&self) -> bool {
-        !self.looping
-            && self.position >= self.sound.samples.len() as f64 / self.sound.channels as f64
+        !self.looping && self.position >= self.frames() as f64
+    }
+
+    /// The gain after the distance falloff (the ambient pool compares these).
+    fn effective_gain(&self, listener_x: f32, listener_z: f32) -> f32 {
+        match self.spatial {
+            Some((x, z)) => {
+                let dx = x - listener_x;
+                let dz = z - listener_z;
+                let distance = (dx * dx + dz * dz).sqrt().max(1.0);
+                self.gain / (1.0 + distance / 1400.0)
+            }
+            None => self.gain,
+        }
     }
 }
 
@@ -128,15 +147,29 @@ pub struct Mixer {
     voices: Vec<Voice>,
     music: Option<Arc<Sound>>,
     music_playing: bool,
+    /// Where the music plays on, across output buffers.
+    music_position: f64,
     pub sfx_volume: f32,
     pub music_volume: f32,
     paused: bool,
+    /// The output device's rate (the mix resamples to it).
+    pub output_rate: u32,
     listener_x: f32,
     listener_z: f32,
     listener_yaw: f32,
 }
 
 impl Mixer {
+    /// The mixer at its usual rate.
+    pub fn new() -> Self {
+        Self {
+            output_rate: OUTPUT_RATE,
+            sfx_volume: 1.0,
+            music_volume: 1.0,
+            ..Self::default()
+        }
+    }
+
     /// Where the listener stands and looks (the camera), for pan and distance.
     pub fn set_listener(&mut self, x: f32, z: f32, yaw: f32) {
         self.listener_x = x;
@@ -144,7 +177,7 @@ impl Mixer {
         self.listener_yaw = yaw;
     }
 
-    /// Pauses gameplay audio (menus keep playing); `false` resumes.
+    /// Pauses the gameplay audio (menus keep playing); `false` resumes. The voices stay: a vent keeps its loop.
     pub fn pause(&mut self, value: bool) {
         self.paused = value;
     }
@@ -154,40 +187,56 @@ impl Mixer {
         self.music_playing = value;
     }
 
-    /// The looping track to play (a CD track rip); `None` clears it.
+    /// The looping track to play (a CD track rip); `None` clears it and its cursor.
     pub fn set_music(&mut self, track: Option<Arc<Sound>>) {
-        self.music = track;
+        self.music = track.filter(|sound| sound.frames() > 0);
+        self.music_position = 0.0;
+    }
+
+    /// Pushes a voice; when the pool is full, a priority voice takes the oldest one's place.
+    fn push(&mut self, voice: Voice, priority: bool) {
+        if self.voices.len() >= VOICES {
+            if !priority {
+                return;
+            }
+            self.voices.remove(0);
+        }
+        self.voices.push(voice);
     }
 
     /// One centred effect at `gain` and `pan`, from the bank's slot.
     pub fn play(&mut self, bank: &Bank, name: &str, gain: f32, pan: f32) {
-        let Some(slot) = bank.slot(name) else { return };
-        let Some(sound) = bank.slots.get(slot).and_then(Option::as_ref) else {
+        let Some(sound) = bank
+            .slot(name)
+            .and_then(|slot| bank.slots.get(slot).and_then(Option::as_ref))
+        else {
             return;
         };
-        if self.voices.len() >= VOICES {
-            return;
-        }
-        self.voices.push(Voice {
-            sound: Arc::clone(sound),
-            position: 0.0,
-            gain,
-            pan,
-            looping: false,
-            weapon: false,
-            menu: false,
-            ambient: None,
-            spatial: None,
-        });
+        self.push(
+            Voice {
+                sound: Arc::clone(sound),
+                position: 0.0,
+                gain,
+                pan,
+                looping: false,
+                weapon: false,
+                menu: false,
+                ambient: None,
+                spatial: None,
+            },
+            false,
+        );
     }
 
     /// One effect placed in the world, panned and faded by where the listener stands.
     pub fn play_at(&mut self, bank: &Bank, name: &str, x: f32, z: f32) {
-        let Some(slot) = bank.slot(name) else { return };
-        let Some(sound) = bank.slots.get(slot).and_then(Option::as_ref) else {
+        let Some(sound) = bank
+            .slot(name)
+            .and_then(|slot| bank.slots.get(slot).and_then(Option::as_ref))
+        else {
             return;
         };
-        if self.paused || self.voices.len() >= VOICES {
+        if self.paused {
             return;
         }
         let dx = x - self.listener_x;
@@ -205,24 +254,29 @@ impl Mixer {
         if same >= 2 {
             return;
         }
-        self.voices.push(Voice {
-            sound: Arc::clone(sound),
-            position: 0.0,
-            gain: 0.24,
-            pan: 0.0,
-            looping: false,
-            weapon: false,
-            menu: false,
-            ambient: None,
-            spatial: Some((x, z)),
-        });
+        self.push(
+            Voice {
+                sound: Arc::clone(sound),
+                position: 0.0,
+                gain: 0.24,
+                pan: 0.0,
+                looping: false,
+                weapon: false,
+                menu: false,
+                ambient: None,
+                spatial: Some((x, z)),
+            },
+            false,
+        );
     }
 
     /// A weapon sound: a new fire cuts the same sound's tail and ends a looping one (the flamethrower's stop),
-    /// but lets a different weapon's sound finish.
+    /// but lets a different weapon's sound finish. The pool never grows past its limit: a fire makes way.
     pub fn weapon(&mut self, bank: &Bank, name: &str, looping: bool) {
-        let Some(slot) = bank.slot(name) else { return };
-        let Some(sound) = bank.slots.get(slot).and_then(Option::as_ref) else {
+        let Some(sound) = bank
+            .slot(name)
+            .and_then(|slot| bank.slots.get(slot).and_then(Option::as_ref))
+        else {
             return;
         };
         if self.paused {
@@ -230,17 +284,32 @@ impl Mixer {
         }
         self.voices
             .retain(|voice| !(voice.weapon && (voice.looping || Arc::ptr_eq(&voice.sound, sound))));
-        self.voices.push(Voice {
-            sound: Arc::clone(sound),
-            position: 0.0,
-            gain: 0.24,
-            pan: 0.0,
-            looping,
-            weapon: true,
-            menu: false,
-            ambient: None,
-            spatial: None,
-        });
+        self.push(
+            Voice {
+                sound: Arc::clone(sound),
+                position: 0.0,
+                gain: 0.24,
+                pan: 0.0,
+                looping,
+                weapon: true,
+                menu: false,
+                ambient: None,
+                spatial: None,
+            },
+            true,
+        );
+    }
+
+    /// Ends a weapon's looping stream (the flamethrower's stop when the trigger is released).
+    pub fn weapon_stop(&mut self, bank: &Bank, name: &str) {
+        let Some(sound) = bank
+            .slot(name)
+            .and_then(|slot| bank.slots.get(slot).and_then(Option::as_ref))
+        else {
+            return;
+        };
+        self.voices
+            .retain(|voice| !(voice.weapon && Arc::ptr_eq(&voice.sound, sound)));
     }
 
     /// The menu's own clicks (its two first slots).
@@ -249,21 +318,24 @@ impl Mixer {
             return;
         };
         self.voices.retain(|voice| !voice.menu);
-        self.voices.push(Voice {
-            sound: Arc::clone(sound),
-            position: 0.0,
-            gain: 0.24,
-            pan: 0.0,
-            looping: false,
-            weapon: false,
-            menu: true,
-            ambient: None,
-            spatial: None,
-        });
+        self.push(
+            Voice {
+                sound: Arc::clone(sound),
+                position: 0.0,
+                gain: 0.24,
+                pan: 0.0,
+                looping: false,
+                weapon: false,
+                menu: true,
+                ambient: None,
+                spatial: None,
+            },
+            true,
+        );
     }
 
-    /// An ambient loop keyed by its source (a vent): started, moved or stopped; at most [`AMBIENT`] of them,
-    /// the quietest making way.
+    /// An ambient loop keyed by its source (a vent): started, moved or stopped; at most [`AMBIENT`] of them, and
+    /// a new source replaces the quietest one only when it is louder (after the distance falloff).
     pub fn ambient(&mut self, bank: &Bank, id: u32, name: &str, active: bool, x: f32, z: f32) {
         let found = self
             .voices
@@ -275,14 +347,25 @@ impl Mixer {
             }
             return;
         }
-        let Some(slot) = bank.slot(name) else { return };
-        let Some(sound) = bank.slots.get(slot).and_then(Option::as_ref) else {
+        let Some(sound) = bank
+            .slot(name)
+            .and_then(|slot| bank.slots.get(slot).and_then(Option::as_ref))
+        else {
             return;
         };
+        let candidate = Voice {
+            sound: Arc::clone(sound),
+            position: 0.0,
+            gain: 0.3,
+            pan: 0.0,
+            looping: true,
+            weapon: false,
+            menu: false,
+            ambient: Some(id),
+            spatial: Some((x, z)),
+        };
         if let Some(index) = found {
-            let voice = &mut self.voices[index];
-            voice.gain = 0.3;
-            voice.spatial = Some((x, z));
+            self.voices[index] = candidate;
             return;
         }
         if self.voices.len() >= VOICES {
@@ -294,47 +377,50 @@ impl Mixer {
             .filter(|voice| voice.ambient.is_some())
             .count();
         if ambient >= AMBIENT {
+            let candidate_gain = candidate.effective_gain(self.listener_x, self.listener_z);
             let quietest = self
                 .voices
                 .iter()
                 .enumerate()
                 .filter(|(_, voice)| voice.ambient.is_some())
-                .min_by(|a, b| a.1.gain.total_cmp(&b.1.gain))
-                .map(|(index, voice)| (index, voice.gain));
-            if let Some((index, gain)) = quietest
-                && gain >= 0.3
-            {
-                self.voices.remove(index);
-            } else {
-                return;
+                .min_by(|a, b| {
+                    a.1.effective_gain(self.listener_x, self.listener_z)
+                        .total_cmp(&b.1.effective_gain(self.listener_x, self.listener_z))
+                })
+                .map(|(index, voice)| {
+                    (
+                        index,
+                        voice.effective_gain(self.listener_x, self.listener_z),
+                    )
+                });
+            if let Some((index, gain)) = quietest {
+                if candidate_gain > gain {
+                    self.voices.remove(index);
+                } else {
+                    return;
+                }
             }
         }
-        self.voices.push(Voice {
-            sound: Arc::clone(sound),
-            position: 0.0,
-            gain: 0.3,
-            pan: 0.0,
-            looping: true,
-            weapon: false,
-            menu: false,
-            ambient: Some(id),
-            spatial: Some((x, z)),
-        });
+        self.voices.push(candidate);
     }
 
-    /// Mixes `frames` of interleaved stereo into `out`, at [`OUTPUT_RATE`].
+    /// Mixes `frames` of interleaved stereo into `out`, at the device's rate.
     pub fn fill(&mut self, out: &mut [f32], frames: usize) {
+        let rate = self.output_rate as f64;
         for frame in 0..frames {
             let mut mixed = [0.0f32; 2];
             let mut index = 0;
             while index < self.voices.len() {
-                let voice = &self.voices[index];
-                if voice.finished() || (self.paused && !voice.menu) {
+                if self.voices[index].finished() {
                     self.voices.remove(index);
                     continue;
                 }
-                let sound = &voice.sound;
-                let frames_total = sound.samples.len() / sound.channels as usize;
+                if self.paused && !self.voices[index].menu {
+                    index += 1;
+                    continue;
+                }
+                let voice = &self.voices[index];
+                let frames_total = voice.frames();
                 let a = voice.position as usize;
                 let b = (a + 1).min(frames_total - 1);
                 let t = (voice.position - a as f64) as f32;
@@ -351,39 +437,46 @@ impl Mixer {
                 let left = (1.0 - pan.max(0.0)) * gain;
                 let right = (1.0 + pan.min(0.0)) * gain;
                 let volume =
-                    if voice.menu || voice.looping && !voice.weapon && voice.ambient.is_none() {
+                    if voice.menu || (voice.looping && !voice.weapon && voice.ambient.is_none()) {
                         self.music_volume
                     } else {
                         self.sfx_volume
                     };
-                if sound.channels == 2 {
-                    mixed[0] += sound.samples[a * 2] * left * volume;
-                    mixed[1] += sound.samples[a * 2 + 1] * right * volume;
+                if voice.sound.channels == 2 {
+                    mixed[0] += voice.sound.samples[a * 2] * left * volume;
+                    mixed[1] += voice.sound.samples[a * 2 + 1] * right * volume;
                 } else {
-                    let sample = sound.samples[a] + (sound.samples[b] - sound.samples[a]) * t;
+                    let sample = voice.sound.samples[a]
+                        + (voice.sound.samples[b] - voice.sound.samples[a]) * t;
                     mixed[0] += sample * left * volume;
                     mixed[1] += sample * right * volume;
                 }
-                self.voices[index].position += sound.rate as f64 / OUTPUT_RATE as f64;
+                let step = voice.sound.rate as f64 / rate;
+                self.voices[index].position += step;
+                if self.voices[index].looping {
+                    self.voices[index].position %= frames_total as f64;
+                }
                 index += 1;
             }
             if self.music_playing
+                && !self.paused
                 && let Some(track) = &self.music
             {
-                let frames_total = track.samples.len() / track.channels as usize;
-                let position =
-                    (frame as f64 * track.rate as f64 / OUTPUT_RATE as f64) % frames_total as f64;
+                let frames_total = track.frames();
+                let position = self.music_position;
                 let a = position as usize;
                 let b = (a + 1).min(frames_total - 1);
                 let t = (position - a as f64) as f32;
-                if track.channels == 2 {
-                    mixed[0] += track.samples[a * 2] * 0.22 * self.music_volume;
-                    mixed[1] += track.samples[a * 2 + 1] * 0.22 * self.music_volume;
+                let (left, right) = if track.channels == 2 {
+                    (track.samples[a * 2], track.samples[a * 2 + 1])
                 } else {
                     let sample = track.samples[a] + (track.samples[b] - track.samples[a]) * t;
-                    mixed[0] += sample * 0.22 * self.music_volume;
-                    mixed[1] += sample * 0.22 * self.music_volume;
-                }
+                    (sample, sample)
+                };
+                mixed[0] += left * 0.22 * self.music_volume;
+                mixed[1] += right * 0.22 * self.music_volume;
+                self.music_position =
+                    (self.music_position + track.rate as f64 / rate) % frames_total as f64;
             }
             out[frame * 2] = mixed[0].clamp(-1.0, 1.0);
             out[frame * 2 + 1] = mixed[1].clamp(-1.0, 1.0);
@@ -416,19 +509,23 @@ pub fn music_track(code: &str) -> u32 {
 /// What the game's logic asks the audio to do; the scene collects these and the app plays them.
 pub mod cue {
     /// One sound event, by the bank's file name (without the extension, as the level list spells it).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq)]
     pub enum Cue {
         /// A centred effect (picking something up, a switch, a menu click).
         Play(&'static str),
-        /// An effect placed in the world (an explosion, a door, a creature).
-        PlayAt(&'static str),
+        /// An effect placed in the world (an explosion, a door, a creature), panned and faded from there.
+        PlayAt { name: &'static str, x: f32, z: f32 },
         /// A weapon sound: firing cuts the same sound's tail, a looping one is the flamethrower's stream.
         Weapon { name: &'static str, looping: bool },
+        /// Ends a weapon's looping stream (the flamethrower's stop when the trigger is released).
+        WeaponStop(&'static str),
         /// An ambient loop keyed by its source (a vent), started, moved or stopped.
         Ambient {
             id: u32,
             name: &'static str,
             active: bool,
+            x: f32,
+            z: f32,
         },
     }
 }
@@ -456,11 +553,11 @@ mod native {
             let host = cpal::default_host();
             let device = host.default_output_device()?;
             let config = device.default_output_config().ok()?;
-            let channels = config.channels().max(2) as usize;
+            let channels = config.channels() as usize;
+            let rate = config.sample_rate().0;
             let mixer = Arc::new(Mutex::new(Mixer {
-                sfx_volume: 1.0,
-                music_volume: 1.0,
-                ..Mixer::default()
+                output_rate: rate,
+                ..Mixer::new()
             }));
             let stream = match config.sample_format() {
                 cpal::SampleFormat::F32 => {
@@ -470,7 +567,7 @@ mod native {
                             &config.config(),
                             move |out: &mut [f32], _| {
                                 let mut mixer = mixer.lock().unwrap();
-                                mixer.fill(out, out.len() / channels);
+                                mix_into(&mut mixer, out, channels);
                             },
                             |error| eprintln!("audio: {error}"),
                             None,
@@ -485,10 +582,23 @@ mod native {
                             move |out: &mut [i16], _| {
                                 let mut mixer = mixer.lock().unwrap();
                                 let frames = (out.len() / channels).min(4096);
-                                let mut buffer = [0.0f32; 4096 * 2];
-                                mixer.fill(&mut buffer[..frames * 2], frames);
-                                for (sample, value) in out.iter_mut().zip(&buffer[..frames * 2]) {
-                                    *sample = (value.clamp(-1.0, 1.0) * 32767.0) as i16;
+                                let mut stereo = [0.0f32; 4096 * 2];
+                                mixer.fill(&mut stereo[..frames * 2], frames);
+                                for (frame, samples) in out.chunks_exact_mut(channels).enumerate() {
+                                    let left = if channels == 1 {
+                                        (stereo[frame * 2] + stereo[frame * 2 + 1]) * 0.5
+                                    } else {
+                                        stereo[frame * 2]
+                                    };
+                                    samples[0] = (left.clamp(-1.0, 1.0) * 32767.0) as i16;
+                                    if channels >= 2 {
+                                        samples[1] = (stereo[frame * 2 + 1].clamp(-1.0, 1.0)
+                                            * 32767.0)
+                                            as i16;
+                                    }
+                                    for sample in samples.iter_mut().skip(2) {
+                                        *sample = 0;
+                                    }
                                 }
                             },
                             |error| eprintln!("audio: {error}"),
@@ -505,14 +615,14 @@ mod native {
             })
         }
 
-        /// Swaps in the level's sound bank.
+        /// Swaps in the level's sound bank (the old voices go out with it; the device and pause stay).
         pub fn set_bank(&mut self, bank: Bank) {
             if let Ok(mut mixer) = self.mixer.lock() {
-                let sfx = mixer.sfx_volume;
-                let music_volume = mixer.music_volume;
                 *mixer = Mixer {
-                    sfx_volume: sfx,
-                    music_volume,
+                    output_rate: mixer.output_rate,
+                    sfx_volume: mixer.sfx_volume,
+                    music_volume: mixer.music_volume,
+                    paused: mixer.paused,
                     ..Mixer::default()
                 };
             }
@@ -522,14 +632,18 @@ mod native {
         /// Plays one cue from the scene.
         pub fn play_cue(&self, cue: Cue) {
             let mut mixer = self.mixer.lock().unwrap();
-            let (x, z) = (mixer.listener_x, mixer.listener_z);
             match cue {
                 Cue::Play(name) => mixer.play(&self.bank, name, 0.24, 0.0),
-                Cue::PlayAt(name) => mixer.play_at(&self.bank, name, x, z),
+                Cue::PlayAt { name, x, z } => mixer.play_at(&self.bank, name, x, z),
                 Cue::Weapon { name, looping } => mixer.weapon(&self.bank, name, looping),
-                Cue::Ambient { id, name, active } => {
-                    mixer.ambient(&self.bank, id, name, active, x, z)
-                }
+                Cue::WeaponStop(name) => mixer.weapon_stop(&self.bank, name),
+                Cue::Ambient {
+                    id,
+                    name,
+                    active,
+                    x,
+                    z,
+                } => mixer.ambient(&self.bank, id, name, active, x, z),
             }
         }
 
@@ -565,6 +679,28 @@ mod native {
         pub fn pause(&self, value: bool) {
             if let Ok(mut mixer) = self.mixer.lock() {
                 mixer.pause(value);
+            }
+        }
+    }
+
+    /// Mixes the stereo frames into a device buffer of any channel count: mono averages, extra channels are quiet.
+    fn mix_into(mixer: &mut Mixer, out: &mut [f32], channels: usize) {
+        let frames = (out.len() / channels).min(4096);
+        let mut stereo = [0.0f32; 4096 * 2];
+        mixer.fill(&mut stereo[..frames * 2], frames);
+        for (frame, samples) in out.chunks_exact_mut(channels).enumerate() {
+            let left = stereo[frame * 2];
+            let right = stereo[frame * 2 + 1];
+            samples[0] = if channels == 1 {
+                (left + right) * 0.5
+            } else {
+                left
+            };
+            if channels >= 2 {
+                samples[1] = right;
+            }
+            for sample in samples.iter_mut().skip(2) {
+                *sample = 0.0;
             }
         }
     }
@@ -620,30 +756,34 @@ mod tests {
         assert_eq!(sound.samples.len(), 6);
         assert_eq!(sound.rate, SAMPLE_RATE);
         assert!((sound.samples[2] - 127.0 / 128.0).abs() < 1e-3);
+        // An empty RAW file makes a silent slot, not a panicking one.
+        let mut read = |name: &str| match name {
+            "SFX/TONE.RAW" => Some(Vec::new()),
+            _ => None,
+        };
+        let bank = Bank::load("X:cd\\sfx\\tone.raw 0\n", &mut read);
+        assert!(bank.slots[0].is_none());
     }
 
     #[test]
     fn the_mixer_pans_and_fades_placed_sounds_and_respects_the_pool() {
         let bank = bank();
-        let mut mixer = Mixer {
-            sfx_volume: 1.0,
-            music_volume: 1.0,
-            ..Mixer::default()
-        };
+        let mut mixer = Mixer::new();
         mixer.set_listener(0.0, 0.0, 0.0);
         mixer.play_at(&bank, "tone", 1400.0, 0.0);
         assert_eq!(mixer.voices.len(), 1);
         let mut out = vec![0.0f32; 4096 * 2];
         mixer.fill(&mut out, 4096);
-        // One voice, heard on both ears, and some signal.
+        // Some signal, and the sound's tail is gone after it plays out.
         assert!(out.iter().any(|sample| *sample != 0.0));
+        assert!(mixer.voices.is_empty());
         // Too many voices at once: the pool stops taking more.
-        for _ in 0..VOICES {
+        for _ in 0..VOICES + 2 {
             mixer.play_at(&bank, "tone", 1400.0, 0.0);
         }
         assert!(mixer.voices.len() <= VOICES);
         // A placed sound too far away is not started.
-        let mut mixer = Mixer::default();
+        let mut mixer = Mixer::new();
         mixer.set_listener(0.0, 0.0, 0.0);
         mixer.play_at(&bank, "tone", REACH + 1.0, 0.0);
         assert!(mixer.voices.is_empty());
@@ -652,22 +792,34 @@ mod tests {
     #[test]
     fn a_new_weapon_fire_cuts_its_own_tail_and_stops_a_looping_stream() {
         let bank = bank();
-        let mut mixer = Mixer::default();
+        let mut mixer = Mixer::new();
         mixer.weapon(&bank, "tone", false);
         mixer.fill(&mut [0.0f32; 32], 16);
         mixer.weapon(&bank, "tone", false);
         assert_eq!(mixer.voices.len(), 1);
         assert!(mixer.voices[0].position < 16.0 * SAMPLE_RATE as f64 / OUTPUT_RATE as f64);
         mixer.weapon(&bank, "tone", true);
-        mixer.weapon(&bank, "tone", false);
+        mixer.weapon_stop(&bank, "tone");
+        assert!(mixer.voices.is_empty());
+    }
+
+    #[test]
+    fn a_looping_voice_wraps_instead_of_running_past_its_samples() {
+        let bank = bank();
+        let mut mixer = Mixer::new();
+        mixer.weapon(&bank, "tone", true);
+        for _ in 0..3 {
+            let mut out = vec![0.0f32; 4096 * 2];
+            mixer.fill(&mut out, 4096);
+        }
         assert_eq!(mixer.voices.len(), 1);
-        assert!(!mixer.voices[0].looping);
+        assert!(mixer.voices[0].position < mixer.voices[0].frames() as f64);
     }
 
     #[test]
     fn ambient_loops_are_keyed_by_their_source_and_stop_on_command() {
         let bank = bank();
-        let mut mixer = Mixer::default();
+        let mut mixer = Mixer::new();
         mixer.ambient(&bank, 7, "tone", true, 0.0, 0.0);
         assert_eq!(mixer.voices.len(), 1);
         mixer.ambient(&bank, 7, "tone", true, 100.0, 0.0);
@@ -677,29 +829,43 @@ mod tests {
     }
 
     #[test]
-    fn music_loops_at_the_tracks_rate_and_pause_keeps_menus() {
+    fn pausing_silences_but_keeps_gameplay_voices_and_menus_keep_sounding() {
         let bank = bank();
-        let mut mixer = Mixer {
-            music_volume: 1.0,
-            ..Mixer::default()
-        };
+        let mut mixer = Mixer::new();
+        mixer.ambient(&bank, 7, "tone", true, 0.0, 0.0);
+        mixer.pause(true);
+        let mut out = vec![1.0f32; 64];
+        mixer.fill(&mut out, 32);
+        // The ambient voice survives the pause, and the output was silence.
+        assert_eq!(mixer.voices.len(), 1);
+        assert!(out.iter().all(|sample| *sample == 0.0));
+        mixer.menu(&bank, 0);
+        let mut out = vec![0.0f32; 64];
+        mixer.fill(&mut out, 32);
+        assert!(out.iter().any(|sample| *sample != 0.0));
+    }
+
+    #[test]
+    fn music_plays_on_across_buffers_and_pauses_with_the_game() {
+        let mut mixer = Mixer::new();
         let track = Arc::new(Sound {
-            samples: vec![1.0, -1.0],
+            samples: vec![1.0, -1.0, 0.5, -0.5, 0.25, -0.25, 0.75, -0.75],
             rate: OUTPUT_RATE,
             channels: 1,
         });
         mixer.set_music(Some(Arc::clone(&track)));
         mixer.music(true);
-        let mut out = vec![0.0f32; 32];
-        mixer.fill(&mut out, 16);
-        assert!(out.iter().any(|sample| *sample > 0.0));
-        // The game's own pauses silence gameplay audio; the menu keeps sounding.
+        let mut first = vec![0.0f32; 8];
+        let mut second = vec![0.0f32; 8];
+        mixer.fill(&mut first, 4);
+        mixer.fill(&mut second, 4);
+        // The second buffer continues the track at its fifth sample.
+        assert!((second[0] - 0.25 * 0.22).abs() < 1e-3);
+        // Pausing silences the music too.
         mixer.pause(true);
-        mixer.menu(&bank, 0);
-        assert_eq!(mixer.voices.iter().filter(|voice| voice.menu).count(), 1);
-        let mut out = vec![0.0f32; 64];
-        mixer.fill(&mut out, 32);
-        assert!(mixer.voices.iter().all(|voice| !voice.finished()));
+        let mut out = vec![1.0f32; 8];
+        mixer.fill(&mut out, 4);
+        assert!(out.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]

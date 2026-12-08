@@ -1128,6 +1128,14 @@ impl Enemies {
             .is_some_and(|e| e.kind == 7)
     }
 
+    /// Where the enemy stands (before it dies, for the sound of its death).
+    pub fn position(&self, idx: usize) -> Option<[f32; 2]> {
+        self.items
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map(|e| [e.position[0], e.position[2]])
+    }
+
     /// The enemy's kind, for the sound of its death.
     pub fn kind(&self, idx: usize) -> Option<u8> {
         self.items.get(idx).and_then(Option::as_ref).map(|e| e.kind)

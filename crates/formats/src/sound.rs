@@ -78,8 +78,8 @@ pub struct Wav {
     pub channels: u16,
 }
 
-/// Reads a PCM WAV file's samples (for the game's ripped CD tracks: `trackNN.wav`).
-pub fn parse_wav(bytes: &[u8]) -> Option<Wav> {
+/// Reads a PCM WAV file's samples (for the game's ripped CD tracks: `trackNN.wav`). Fails saying what is wrong.
+pub fn parse_wav(bytes: &[u8]) -> Result<Wav> {
     let word = |o: usize| -> Option<u16> {
         Some(u16::from_le_bytes(bytes.get(o..o + 2)?.try_into().ok()?))
     };
@@ -89,7 +89,7 @@ pub fn parse_wav(bytes: &[u8]) -> Option<Wav> {
         Some(low | (high << 16))
     };
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return None;
+        return Err(Error::new("not a PCM WAV file"));
     }
     let mut rate = 0;
     let mut channels = 0;
@@ -97,19 +97,27 @@ pub fn parse_wav(bytes: &[u8]) -> Option<Wav> {
     let mut samples: Vec<u8> = Vec::new();
     let mut o = 12;
     while o + 8 <= bytes.len() {
-        let length = dword(o + 4)? as usize;
-        let end = o.checked_add(8)?.checked_add(length)?;
+        let length = dword(o + 4)
+            .ok_or_else(|| Error::new("a WAV chunk length runs off the file"))?
+            as usize;
+        let end = o
+            .checked_add(8)
+            .and_then(|e| e.checked_add(length))
+            .ok_or_else(|| Error::new("a WAV chunk length overflows"))?;
         if end > bytes.len() {
-            return None;
+            return Err(Error::new(format!(
+                "the WAV chunk at byte {o} runs past the file's end"
+            )));
         }
         match &bytes[o..o + 4] {
             b"fmt " if length >= 16 => {
                 if word(o + 8) != Some(1) {
-                    return None; // PCM only
+                    return Err(Error::new("the WAV file is not PCM"));
                 }
-                channels = word(o + 10)?;
-                rate = dword(o + 12)?;
-                bits = word(o + 22)?;
+                channels =
+                    word(o + 10).ok_or_else(|| Error::new("a WAV header runs off the file"))?;
+                rate = dword(o + 12).ok_or_else(|| Error::new("a WAV header runs off the file"))?;
+                bits = word(o + 22).ok_or_else(|| Error::new("a WAV header runs off the file"))?;
             }
             b"data" => samples.extend_from_slice(&bytes[o + 8..end]),
             _ => {}
@@ -117,11 +125,15 @@ pub fn parse_wav(bytes: &[u8]) -> Option<Wav> {
         o = end + (length & 1);
     }
     if rate == 0 || !matches!(channels, 1 | 2) || !matches!(bits, 8 | 16) {
-        return None;
+        return Err(Error::new(format!(
+            "unsupported WAV layout: {rate} Hz, {channels} channels, {bits} bits"
+        )));
     }
     let frame = channels as usize * bits as usize / 8;
     if frame == 0 || !samples.len().is_multiple_of(frame) {
-        return None;
+        return Err(Error::new(
+            "the WAV file's samples do not fill whole frames",
+        ));
     }
     let decoded: Vec<f32> = match bits {
         8 => samples
@@ -135,7 +147,7 @@ pub fn parse_wav(bytes: &[u8]) -> Option<Wav> {
             .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
             .collect(),
     };
-    Some(Wav {
+    Ok(Wav {
         samples: decoded,
         rate,
         channels,
@@ -184,7 +196,7 @@ mod wav_tests {
     fn reads_pcm_wav_files() {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(&38u32.to_le_bytes());
         bytes.extend_from_slice(b"WAVEfmt ");
         bytes.extend_from_slice(&16u32.to_le_bytes());
         bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
@@ -200,6 +212,6 @@ mod wav_tests {
         assert_eq!(wav.rate, 22050);
         assert_eq!(wav.channels, 1);
         assert_eq!(wav.samples, [0.0, -1.0]);
-        assert!(parse_wav(b"not a wav").is_none());
+        assert!(parse_wav(b"not a wav").is_err());
     }
 }

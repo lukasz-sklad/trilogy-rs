@@ -187,10 +187,13 @@ impl Scene {
         weapon: usize,
     ) -> Vec<Said> {
         // The weapon's own sound: a new fire cuts the same sound's tail; the flamethrower's is a looping stream.
-        self.cues.push(Cue::Weapon {
-            name: ["0101sele", "0201ripl", "0301puls", "0501flam", "0601hand"][weapon],
-            looping: weapon == 3,
-        });
+        if let Some(name) = ["0101sele", "0201ripl", "0301puls", "0501flam", "0601hand"].get(weapon)
+        {
+            self.cues.push(Cue::Weapon {
+                name,
+                looping: weapon == 3,
+            });
+        }
         self.lights.flash();
         let dir = Vec3::from(direction).normalize_or_zero();
         if dir.length_squared() == 0.0 {
@@ -246,15 +249,22 @@ impl Scene {
         }
         if !exited {
             if let Some(enemy) = hit_enemy {
-                if let Some(Some((pickup, at))) =
-                    self.enemies.damage_enemy(enemy, damage, &self.grid)
+                let enemy_at = self.enemies.position(enemy);
+                let died = self.enemies.damage_enemy(enemy, damage, &self.grid);
+                // A dying facehugger or chestburster cries out where it fell (with or without a drop).
+                if died.is_some()
+                    && matches!(self.enemies.kind(enemy), Some(2 | 3))
+                    && let Some([x, z]) = enemy_at
                 {
+                    self.cues.push(Cue::PlayAt {
+                        name: "1605dies",
+                        x,
+                        z,
+                    });
+                }
+                if let Some(Some((pickup, at))) = died {
                     self.pickups
                         .drop_at(pickup, at, &self.grid, &mut self.vertices);
-                    // A dead facehugger or chestburster cries out where it fell.
-                    if matches!(self.enemies.kind(enemy), Some(2 | 3)) {
-                        self.cues.push(Cue::PlayAt("1605dies"));
-                    }
                 }
             } else if let Some(vent) = hit_vent {
                 self.vents.damage(vent, damage);
@@ -286,7 +296,11 @@ impl Scene {
     /// door in front of them. Returns what they are told.
     pub fn use_ahead(&mut self, at: [f32; 2], feet: f32, ahead: [f32; 2]) -> Vec<Said> {
         let (logic, mut world) = self.world();
-        logic.use_ahead(at, feet, ahead, &mut world)
+        let said = logic.use_ahead(at, feet, ahead, &mut world);
+        if said.contains(&Said::VentClosed) {
+            self.cues.push(Cue::Play("1202-nit"));
+        }
+        said
     }
 
     /// How much of what a mission asks (`kinds`, [`campaign::objectives`]) the player has done here, in percent.
@@ -491,15 +505,19 @@ impl Scene {
             if exploded {
                 self.effects
                     .spawn(EffectKind::Flame, [at[0], floor, at[1]], [0.0; 3]);
-                self.cues.push(Cue::PlayAt("5001barr"));
+                self.cues.push(Cue::PlayAt {
+                    name: "5001barr",
+                    x: at[0],
+                    z: at[1],
+                });
                 self.blast(&cells, player, &mut drops);
                 continue;
             }
-            self.cues.push(Cue::PlayAt(if kind == 28 {
-                "5003watr"
-            } else {
-                "5003brik"
-            }));
+            self.cues.push(Cue::PlayAt {
+                name: if kind == 28 { "5003watr" } else { "5003brik" },
+                x: at[0],
+                z: at[1],
+            });
             self.effects
                 .spawn(EffectKind::Smoke, [at[0], floor, at[1]], [0.0; 3]);
             // A broken window throws its shards.
@@ -554,7 +572,11 @@ impl Scene {
             let Some((cx, cz)) = explosion.cell else {
                 continue;
             };
-            self.cues.push(Cue::PlayAt("5002seis"));
+            self.cues.push(Cue::PlayAt {
+                name: "5002seis",
+                x: explosion.at[0],
+                z: explosion.at[2],
+            });
             // What stands in the cell takes the direct hit (the blast itself reaches only the cells around): the
             // object by its owner (the cell's byte holds 255 past the 255th, the owners map the full index), and
             // the enemies standing there by their own positions.
@@ -566,7 +588,19 @@ impl Scene {
                 if self.enemies.is_queen(index) {
                     continue;
                 }
-                if let Some(Some((pickup, at))) = self.enemies.damage_enemy(index, 16, &self.grid) {
+                let enemy_at = self.enemies.position(index);
+                let died = self.enemies.damage_enemy(index, 16, &self.grid);
+                if died.is_some()
+                    && matches!(self.enemies.kind(index), Some(2 | 3))
+                    && let Some([x, z]) = enemy_at
+                {
+                    self.cues.push(Cue::PlayAt {
+                        name: "1605dies",
+                        x,
+                        z,
+                    });
+                }
+                if let Some(Some((pickup, at))) = died {
                     drops.push((pickup, at));
                 }
             }

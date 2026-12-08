@@ -186,7 +186,7 @@ fn read_models<'a>(
 }
 
 /// Loads the level's sound bank and its CD track into `audio` (nothing when there is no audio).
-pub fn load_audio(game: &mut GameData, path: &str, audio: Option<&mut Audio>) {
+pub fn load_audio(game: &mut GameData, path: &str, music_on: bool, audio: Option<&mut Audio>) {
     let Some(audio) = audio else { return };
     let code = code(path);
     let text = game
@@ -202,15 +202,14 @@ pub fn load_audio(game: &mut GameData, path: &str, audio: Option<&mut Audio>) {
         let music = ["Music/trackNN.wav", "trackNN.wav"]
             .iter()
             .map(|pattern| pattern.replace("NN", &format!("{track:02}")))
-            .find(|candidate| game.files().contains(candidate))
-            .and_then(|candidate| game.read(&candidate).ok())
-            .and_then(|bytes| trilogy_formats::sound::parse_wav(&bytes))
+            .find_map(|candidate| game.read(&candidate).ok())
+            .and_then(|bytes| trilogy_formats::sound::parse_wav(&bytes).ok())
             .map(|wav| std::sync::Arc::new(audio::Sound::from_wav(wav)));
         audio.set_music(music);
     } else {
         audio.set_music(None);
     }
-    audio.music(true);
+    audio.music(music_on);
 }
 
 pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
@@ -868,6 +867,8 @@ struct Viewer {
     audio: Option<Audio>,
     /// The music plays (M toggles it).
     music_on: bool,
+    /// The flamethrower's looping stream is sounding.
+    flame_on: bool,
     game: GameData,
     /// Where the copy was opened from (on the desktop): the menu opens there.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -921,7 +922,7 @@ impl Viewer {
     /// `game` at level `current` of `levels`.
     fn new(mut game: GameData, levels: Vec<String>, current: usize) -> Result<Self> {
         let mut audio = Audio::new();
-        load_audio(&mut game, &levels[current], audio.as_mut());
+        load_audio(&mut game, &levels[current], true, audio.as_mut());
         let mut scene = load_scene(&mut game, &levels[current])?;
         let hud = read_hud(&mut game, &levels[current]);
         let weapons_art = read_weapons(&mut game);
@@ -931,6 +932,7 @@ impl Viewer {
         let mut viewer = Self {
             game,
             music_on: true,
+            flame_on: false,
             audio,
             copy: None,
             levels,
@@ -1373,7 +1375,6 @@ impl Viewer {
         inventory: Option<Inventory>,
     ) -> Result<()> {
         let mut scene = load_scene(&mut self.game, &self.levels[index])?;
-        load_audio(&mut self.game, &self.levels[index], self.audio.as_mut());
         if let Some(inventory) = inventory {
             scene.inventory = inventory;
         }
@@ -1382,6 +1383,12 @@ impl Viewer {
         if let Some(gpu) = gpu {
             gpu.renderer.load(&gpu.device, &gpu.queue, &scene)?;
         }
+        load_audio(
+            &mut self.game,
+            &self.levels[index],
+            self.music_on,
+            self.audio.as_mut(),
+        );
         self.hud = read_hud(&mut self.game, &self.levels[index]);
         self.scene = scene;
         self.current = index;
@@ -1469,6 +1476,16 @@ impl Viewer {
         let firing =
             (mouse_fire || held(&[KeyCode::ControlLeft, KeyCode::ControlRight]) || pad.fire)
                 && can_fire;
+        // The flamethrower's stream stops when the trigger is released or the weapon is put away.
+        let flame_firing = firing && self.scene.inventory.weapon == 3;
+        if self.flame_on && !flame_firing {
+            self.flame_on = false;
+            if let Some(audio) = &self.audio {
+                audio.play_cue(crate::audio::Cue::WeaponStop("0503-fla"));
+            }
+        } else if flame_firing {
+            self.flame_on = true;
+        }
         let moving = self.walking && motion.length_squared() > 0.0;
         for _ in 0..self.weapon_state.run_ticks(elapsed) {
             if self.finished || self.scene.inventory.dead {
