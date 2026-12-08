@@ -747,6 +747,8 @@ pub struct Enemy {
     pain_ticks: u8,
     cooldown: u8,
     struck: bool,
+    /// A facehugger or chestburster released from a crate leaps out: ticks left and how many the leap takes.
+    pub leap: Option<(u8, u8)>,
     vertices: Range<usize>,
 }
 
@@ -808,6 +810,7 @@ impl Enemy {
             pain_ticks: 0,
             cooldown: 0,
             struck: false,
+            leap: None,
             vertices,
         })
     }
@@ -1087,6 +1090,10 @@ impl Enemies {
             }
             enemy.attainable = true;
             enemy.set_state(State::Idle);
+            // As the PlayStation: a facehugger or chestburster leaps out of its crate.
+            if matches!(enemy.kind, 2 | 3) {
+                enemy.leap = Some((16, 16));
+            }
             enemy.place_quad(&self.atlas, vertices, self.last_right);
             self.dirty = true;
             return Some(enemy.vertices.clone());
@@ -1200,7 +1207,7 @@ impl Enemies {
     fn sync_floors(&mut self, grid: &Grid) -> bool {
         let mut changed = false;
         for enemy in self.items.iter_mut().flatten() {
-            if enemy.state == State::Waiting || enemy.on_ceiling {
+            if enemy.state == State::Waiting || enemy.on_ceiling || enemy.leap.is_some() {
                 continue;
             }
             if let Some(floor) = grid.floor_at(
@@ -1364,6 +1371,22 @@ impl Enemies {
         for (idx, slot) in self.items.iter_mut().enumerate() {
             let Some(enemy) = slot else { continue };
             if enemy.state == State::Waiting {
+                continue;
+            }
+            // A released crate hatchling arcs out of its crate before it moves on its own.
+            if let Some((left, total)) = &mut enemy.leap {
+                let progress = f32::from(total.saturating_sub(*left));
+                let height = 160.0 * (std::f32::consts::PI * progress / f32::from(*total)).sin();
+                if let Some(floor) = grid.floor_at(
+                    enemy.position[0].round() as i32,
+                    enemy.position[2].round() as i32,
+                ) {
+                    enemy.position[1] = floor as f32 + height;
+                }
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    enemy.leap = None;
+                }
                 continue;
             }
             if enemy.cooldown > 0 {

@@ -29,6 +29,8 @@ pub enum Action {
     NextWeapon,
     /// Switch on a shoulder lamp, or night-vision goggles when carrying no lamp.
     Light,
+    /// Throw one secondary weapon (a grenade, or a seismic charge).
+    Throw,
     ToggleFlying,
     NextLevel,
     PreviousLevel,

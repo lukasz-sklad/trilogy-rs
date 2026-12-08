@@ -63,7 +63,8 @@ i w prawo między miejscami a folderem); Enter albo A: otwórz; Backspace albo B
 gry. Teksty menu są po polsku, gdy system jest po polsku, a po angielsku w pozostałych przypadkach.
 
 Sterowanie: kliknięcie w okno włącza rozglądanie myszą, a lewy przycisk myszy (gdy rozglądanie jest włączone)
-albo Ctrl strzela (Esc wyłącza rozglądanie, drugi Esc zamyka okno); W A S D albo
+albo Ctrl strzela, prawy przycisk myszy albo G rzuca granat / ładunek (Esc wyłącza rozglądanie, drugi Esc zamyka
+okno); W A S D albo
 strzałki: ruch (strzałki w lewo i w prawo obracają, gdy mysz nie jest przechwycona); Shift: szybciej; Spacja:
 użycie przełącznika albo drzwi przed sobą; L: lampa na ramię albo gogle noktowizyjne; F: latanie przez
 ściany i z powrotem do chodzenia (w locie Spacja / E: w górę, C / Q: w dół); N / Page Down: następny poziom,
@@ -138,9 +139,14 @@ się przydadzą: amunicji ponad zapas, apteczki przy pełnym zdrowiu czy słabsz
 przedmiotów pojawia się dopiero, gdy akcje poziomu je wywołają, albo gdy zniszczona skrzynia czy pokonany wróg je
 upuści. Skrzynie, beczki, zapory, okna i kraty (modele z `GFX/OBJ3D.BND`, zapory to ściany mapy) stoją w swoich
 komórkach, blokują je i strzały, a po zniszczeniu znikają po chwili, uwalniając komórki i wypuszczając ukrytą
-zawartość; beczka wybucha i razi to, co stoi wokół. Dziewięciomilimetrowy pistolet odbija się od beczek i
-wzmocnionych zapór, jak w grze. Wenty pary i ognia zamyka się zaworami, które liczą się do misji; strzał niszczy
-wentyl, ale misja liczy tylko zamknięte. Przełączniki na baterie zużywają jedną baterię; gdy ich akcja się nie uda
+zawartość; beczka wybucha i razi to, co stoi wokół, a po zniszczeniu zostaje dym (po wybuchu ogień), po oknach
+odłamki szkła. Dziewięciomilimetrowy pistolet odbija się od beczek, a wzmocnionych zapór nie ruszą żadne pociski —
+tylko wybuch beczki albo ładunku sejsmicznego. Wenty pary i ognia zamyka się zaworami, które liczą się do misji;
+rozbity przewód dmucha dalej (strzał nie liczy się do misji): para odbiera 5, ogień 10 punktów, gdy gracz jest w
+drodze podmuchu (wentyl podłogowy pary dmucha co 3 takty, pozostałe co 2). Broń dodatkowa: G albo prawy przycisk
+myszy rzuca granat karabinu pulsacyjnego (z nim w ręku) albo
+ładunek sejsmiczny (z każdą inną bronią); leci łukiem i wybucha, gdzie trafi lub spadnie. Przełączniki na baterie
+zużywają jedną baterię; gdy ich akcja się nie uda
 (np. winda jest w drodze), bateria wraca. Hipo leczy co najmniej do 100 i daje 30 s nietykalności (kolejne odnawia
 licznik). Buty ochronne dają
 po 30 s ochrony przed szkodliwymi podłogami i dodają się do czasu; szkodliwe podłogi (stojąc na nich) odbierają 5, 10

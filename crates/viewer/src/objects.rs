@@ -7,9 +7,9 @@
 //!
 //! What a shot does to an object is the game's recovered rule: a shot reaches a crate or barrel up to 512 above the
 //! cell's floor (a canister, 1024), barriers and windows at any height, and the 9mm pistol bounces off the barrels'
-//! protective shells and the reinforced barricades (the briefing tells of the former; `TRILOGY.EXE` of the PC
-//! version, observed through the remastered engine's self-tests). The original breaks kind-21 walls only with
-//! seismic charges; until grenades exist here, heavier weapons damage them so that mission 1.6.2 stays playable.
+//! protective shells (the briefing tells of it; `TRILOGY.EXE` of the PC version, observed through the remastered
+//! engine's self-tests). Bullets never dent the reinforced kind-21 barricades: only a blast — a barrel's, or a
+//! seismic charge's — wrecks those.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -178,7 +178,9 @@ impl Props {
         if prop.dying || prop.removed || !Self::reaches(prop.kind, y, floor) {
             return false;
         }
-        if weapon == 0 && matches!(prop.kind, 21 | 23) {
+        // The pistol bounces off the barrels' protective shells; bullets never dent the reinforced barricades —
+        // only a blast (a barrel's, or a seismic charge's) wrecks those, as the game has it.
+        if prop.kind == 21 || (weapon == 0 && prop.kind == 23) {
             return false;
         }
         prop.health -= damage;
@@ -307,16 +309,18 @@ mod tests {
         assert_eq!(props.at_cell(&grid, 0, 0), Some(0));
         assert_eq!(props.at_cell(&grid, 1, 0), None);
 
-        // The pistol bounces off barrels and reinforced barricades; heavy weapons do not.
+        // The pistol bounces off barrels; no bullet dents the reinforced barricade (only a blast does).
         assert!(!props.hit(1, 100.0, 0, 16, 0));
         assert!(!props.hit(2, 100.0, 0, 16, 0));
+        assert!(!props.hit(2, 100.0, 0, 16, 1));
+        assert!(!props.hit(2, 2000.0, 0, 16, 1));
         assert!(props.hit(1, 100.0, 0, 16, 1));
-        assert!(props.hit(2, 100.0, 0, 16, 1));
         // A crate takes damage up to 512 above the floor; above that the shot passes over it.
         assert!(props.hit(0, 511.0, 0, 16, 1));
         assert!(!props.hit(0, 513.0, 0, 16, 1));
-        // A barrier stops shots at any height.
-        assert!(props.hit(2, 2000.0, 0, 16, 1));
+        // A blast starts a barrier's destruction regardless of its height or the weapon.
+        props.start_destruction(2, DESTRUCTION_TICKS);
+        assert!(props.items[2].as_ref().unwrap().health <= 0);
     }
 
     #[test]

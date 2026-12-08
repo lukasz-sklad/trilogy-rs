@@ -290,6 +290,23 @@ impl Inventory {
         }
     }
 
+    /// Uses one secondary charge: the pulse rifle throws one of its grenades, every other weapon a seismic charge.
+    /// Returns whether there was one to use.
+    pub fn use_secondary(&mut self, weapon: usize) -> bool {
+        if weapon == 2 {
+            if self.grenades == 0 {
+                return false;
+            }
+            self.grenades -= 1;
+        } else {
+            if self.charges == 0 {
+                return false;
+            }
+            self.charges -= 1;
+        }
+        true
+    }
+
     /// Applies `damage` to the player (`TRILOGY.EXE` at 0x65fa0), returning whether it took effect. No hit lands
     /// while dead, during `hurt_pause`, or while hypo protection is active; armour absorbs the hit without spilling
     /// over into health.
@@ -676,6 +693,28 @@ mod tests {
         assert_eq!(inventory.hypo, 0);
         assert_eq!(inventory.hurt_pause, 0);
         assert!(!inventory.hurt(10));
+    }
+
+    #[test]
+    fn use_secondary_spends_the_pulse_rifles_grenade_or_an_explosive_charge() {
+        let mut inventory = Inventory {
+            charges: 3,
+            grenades: 2,
+            ..Default::default()
+        };
+        // The pulse rifle throws its own grenades; everything else a seismic charge.
+        assert!(inventory.use_secondary(2));
+        assert_eq!(inventory.grenades, 1);
+        assert_eq!(inventory.charges, 3);
+        assert!(inventory.use_secondary(0));
+        assert_eq!(inventory.charges, 2);
+        // Nothing is spent when the right pile is empty.
+        inventory.grenades = 0;
+        assert!(!inventory.use_secondary(2));
+        assert_eq!(inventory.charges, 2);
+        inventory.charges = 0;
+        assert!(!inventory.use_secondary(0));
+        assert!(!inventory.use_secondary(2));
     }
 
     #[test]

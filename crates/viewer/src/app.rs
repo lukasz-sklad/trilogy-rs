@@ -683,6 +683,11 @@ impl Camera {
         )
     }
 
+    /// Throws one secondary weapon (the pulse rifle's grenade, or a seismic charge) along the camera's view.
+    pub fn throw_grenade(&self, scene: &mut Scene) -> bool {
+        scene.throw_grenade(self.position.to_array(), self.forward().to_array())
+    }
+
     /// Moves the doors and lifts on, the doors the camera stands in kept open; `moved` hears of the vertices of
     /// each model that moved (from which one, and the vertices from there).
     pub fn move_doors_and_lifts(
@@ -1208,6 +1213,11 @@ impl Viewer {
     fn use_ahead(&mut self) {
         let said = self.camera.use_ahead(&mut self.scene);
         self.tell(&said);
+    }
+
+    /// Throws one secondary weapon along the camera's view; returns whether one was thrown.
+    fn throw_grenade(&mut self) -> bool {
+        self.camera.throw_grenade(&mut self.scene)
     }
 
     /// Picks up what lies near the player and they want, telling them what.
@@ -1750,6 +1760,11 @@ impl App {
                 }
             }
             Action::ToggleFlying => viewer.toggle_walking(),
+            Action::Throw if viewer.walking => {
+                if !viewer.throw_grenade() {
+                    note("no grenades or charges to throw");
+                }
+            }
             Action::NextLevel | Action::PreviousLevel => {
                 let step = if action == Action::NextLevel { 1 } else { -1 };
                 viewer.switch(step, self.gpu.as_mut());
@@ -2368,6 +2383,7 @@ impl App {
             KeyCode::F9 => self.act(Action::Load),
             KeyCode::KeyF => self.act(Action::ToggleFlying),
             KeyCode::KeyL => self.act(Action::Light),
+            KeyCode::KeyG => self.act(Action::Throw),
             KeyCode::Space => self.act(Action::Use),
             KeyCode::Digit1
             | KeyCode::Digit2
@@ -2501,6 +2517,20 @@ impl ApplicationHandler for App {
                 }
                 ElementState::Released => self.mouse_fire = false,
             },
+            // The right button throws a grenade or a seismic charge, as the original's secondary fire.
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if self.looking
+                    && let Some(viewer) = &mut self.viewer
+                    && !viewer.covered()
+                    && viewer.walking
+                {
+                    viewer.throw_grenade();
+                }
+            }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 if !focused {
