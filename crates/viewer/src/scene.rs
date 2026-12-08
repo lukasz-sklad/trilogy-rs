@@ -789,12 +789,12 @@ fn blast_cell_open(cell: &trilogy_formats::level::Cell, floor: i32) -> bool {
 
 /// Where a texture is: its layer and the rectangle on it, in texture coordinates.
 #[derive(Debug, Clone, Copy)]
-struct Placed {
-    layer: u32,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
+pub struct Placed {
+    pub layer: u32,
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
 }
 
 /// Turns texture numbers into layers, making each layer the first time a page and bank are used. The level's
@@ -1040,7 +1040,7 @@ fn table<T: Default>(
 /// The scene of a level: its map (faces, doors, lifts, lights, animated textures), the models of its doors and
 /// lifts (a door without one still closes its cells, a lift without one still carries them) and its textures.
 pub fn build(map: &Map, models: &Models, textures: &TextureFile) -> Scene {
-    build_with_enemies(map, models, textures, &EnemyArt::default(), false)
+    build_with_enemies(map, models, textures, &EnemyArt::default(), false, None)
 }
 
 /// [`build`], also packing decoded enemy sprites onto texture layers and placing enemy billboards in the scene.
@@ -1052,6 +1052,7 @@ pub fn build_with_enemies(
     textures: &TextureFile,
     enemy_art: &EnemyArt,
     walk_through_organic: bool,
+    effects: Option<&TextureFile>,
 ) -> Scene {
     let mut files = vec![textures];
     // The switches' textures and the pickups', when there are, after the level's.
@@ -1059,7 +1060,16 @@ pub fn build_with_enemies(
     files.extend(models.switches.as_ref().map(|switches| &switches.textures));
     let pickup_file = files.len();
     files.extend(models.pickups.as_ref().map(|pickups| &pickups.textures));
+    // The effects' art (GFX/EXPLGFX.BND), when there is: one frame per rectangle, in the file's page order.
+    let effect_file = files.len();
+    files.extend(effects);
     let mut placed = Textures::new(files);
+    let effect_art = effects.map(|file| {
+        (0..file.pages.iter().map(|page| page.rects.len()).sum())
+            .map(|texture| placed.place_in(effect_file, texture as u16))
+            .collect::<Vec<_>>()
+    });
+
     let mut problems = Vec::new();
     let enemies = table(&mut problems, "enemies", map.enemies());
     let pickups = table(&mut problems, "pickups", map.pickups());
@@ -1498,6 +1508,7 @@ pub fn build_with_enemies(
             &enemies,
             &scene.grid,
             vent_layer,
+            effect_art.clone(),
             &mut scene.vertices,
             &mut see_through,
         );
@@ -1505,7 +1516,12 @@ pub fn build_with_enemies(
     // The effects' placeholder layer and their quad pool (blasts, smoke, glass and the thrown grenades).
     let effect_layer = placed.pixels.len() as u32;
     placed.pixels.push(Effects::layer());
-    scene.effects = Effects::new(effect_layer, &mut scene.vertices, &mut see_through);
+    scene.effects = Effects::new(
+        effect_layer,
+        effect_art,
+        &mut scene.vertices,
+        &mut see_through,
+    );
     let opaque = scene.indices.len() as u32;
     scene.indices.extend(see_through);
     scene.opaque = 0..opaque;
@@ -2688,5 +2704,65 @@ mod tests {
         scene.pick_up([x2 as f32, 0.0, z2 as f32]);
         assert_eq!(scene.inventory.tags, 1);
         assert_eq!(scene.objectives(&[campaign::TAGS]), 50);
+    }
+    #[test]
+    fn the_explgfx_frames_draw_the_effects_on_their_own_layers() {
+        use trilogy_formats::psxt::{Depth, Page};
+        // A synthetic 8-bit effect file: one page, 45 frames of 8x8 pixels.
+        let mut art = psxt::TextureFile {
+            info: vec![0; 16],
+            pages: vec![Page {
+                number: 0,
+                depth: Depth::Bits8,
+                indices: vec![1; PAGE_SIZE * PAGE_SIZE],
+                banks: vec![vec![0x7fff; 256]],
+                rects: Vec::new(),
+            }],
+        };
+        art.pages[0].rects = (0..45)
+            .map(|i| psxt::Rect {
+                x: (i as u8 % 16) * 8,
+                y: (i as u8 / 16) * 8,
+                width: 8,
+                height: 8,
+                palette: 0,
+            })
+            .collect();
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
+        let mut a_crate = [0u8; 16];
+        a_crate[0] = 1;
+        a_crate[2] = 20;
+        a_crate[4] = 5;
+        a_crate[6] = 255;
+        a_crate[7] = 255;
+        build::all(
+            &mut data,
+            &build::Tables {
+                objects: &[a_crate],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..3 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        let mut scene = build_with_enemies(
+            &map,
+            &Models::default(),
+            &texture_file(),
+            &EnemyArt::default(),
+            false,
+            Some(&art),
+        );
+        // Without map faces there is no level layer: the art's and the placeholder's only.
+        assert_eq!(scene.layers.len(), 2);
+        scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 80, 1);
+        for _ in 0..=objects::DESTRUCTION_TICKS {
+            scene.update(1.0 / 30.0, [0.0; 3]);
+        }
+        // The smoke the crate left uses one of the art's frames on its layer, not the placeholder colours.
+        let placeholder = scene.layers.len() as u32 - 1;
+        let smoke = scene.vertices[scene.effects.base()].layer;
+        assert_ne!(smoke, placeholder);
     }
 }

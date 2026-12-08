@@ -22,7 +22,7 @@ use crate::audio::Cue;
 use crate::clock::Clock;
 use crate::enemies::intersect_cylinder;
 use crate::inventory::Inventory;
-use crate::scene::{EYE_HEIGHT, Vertex};
+use crate::scene::{EYE_HEIGHT, Placed, Vertex};
 
 /// How near the middle of its cell a vent stands, and how tall its hazard body is (the game's own hitbox).
 const RADIUS: f32 = 256.0;
@@ -32,8 +32,6 @@ const WIDTH: f32 = 256.0;
 /// The most puffs flying at once, and how long each lives (the game's own projectile life).
 const PUFFS: usize = 96;
 const PUFF_LIFE: u8 = 32;
-/// The placeholder puff quad's size.
-const PUFF_SIZE: f32 = 128.0;
 /// How near a player a vent keeps blowing (the game's own 7680).
 const EMIT_REACH: f32 = 7680.0;
 /// A puff touches the player this near, and this high above their feet.
@@ -218,8 +216,19 @@ struct Puff {
 }
 
 impl Puff {
+    /// The EXPLGFX frame the game's own effect dispatch shows for this puff's age (steam 24..29, flames 11..16).
+    fn frame(&self) -> usize {
+        (if self.steam { 24 } else { 11 }) + usize::from(self.age / 5).min(5)
+    }
+
     /// Puts the puff's quad where it is, or together at a point when it is out.
-    fn place(&self, vertices: &mut [Vertex], visible: bool) {
+    fn place(
+        &self,
+        art: &Option<Vec<Option<Placed>>>,
+        placeholder: u32,
+        vertices: &mut [Vertex],
+        visible: bool,
+    ) {
         let [x, y, z] = self.position;
         if !visible {
             for vertex in &mut vertices[self.vertices.clone()] {
@@ -227,24 +236,60 @@ impl Puff {
             }
             return;
         }
-        let half = PUFF_SIZE * 0.5;
+        // The game's own sizes: steam grows wider, flames taller.
+        let age = f32::from(self.age);
+        let (half_width, half_height) = if self.steam {
+            (64.0 + age * 3.0, 40.0 + age * 2.0)
+        } else {
+            (64.0 + age * 2.0, 96.0 + age * 3.0)
+        };
         let yaw = f32::from(self.facing) * std::f32::consts::FRAC_PI_4;
         let (sin, cos) = yaw.sin_cos();
         let across = [cos, 0.0, -sin];
         let corners: [[f32; 3]; 4] = [
-            [x - across[0] * half, y - half, z - across[2] * half],
-            [x + across[0] * half, y - half, z + across[2] * half],
-            [x + across[0] * half, y + half, z + across[2] * half],
-            [x - across[0] * half, y + half, z - across[2] * half],
+            [
+                x - across[0] * half_width,
+                y - half_height,
+                z - across[2] * half_width,
+            ],
+            [
+                x + across[0] * half_width,
+                y - half_height,
+                z + across[2] * half_width,
+            ],
+            [
+                x + across[0] * half_width,
+                y + half_height,
+                z + across[2] * half_width,
+            ],
+            [
+                x - across[0] * half_width,
+                y + half_height,
+                z - across[2] * half_width,
+            ],
         ];
-        let (u0, u1) = if self.steam { (0.0, 0.5) } else { (0.5, 1.0) };
-        let uvs = [[u0, 1.0], [u1, 1.0], [u1, 0.0], [u0, 0.0]];
+        let frame = art
+            .as_ref()
+            .and_then(|frames| frames.get(self.frame()).copied().flatten());
+        let uvs = match frame {
+            Some(frame) => [
+                [frame.left, frame.bottom],
+                [frame.right, frame.bottom],
+                [frame.right, frame.top],
+                [frame.left, frame.top],
+            ],
+            None => {
+                let (u0, u1) = if self.steam { (0.0, 0.5) } else { (0.5, 1.0) };
+                [[u0, 1.0], [u1, 1.0], [u1, 0.0], [u0, 0.0]]
+            }
+        };
         for (vertex, (position, uv)) in vertices[self.vertices.clone()]
             .iter_mut()
             .zip(corners.into_iter().zip(uvs))
         {
             vertex.position = position;
             vertex.uv = uv;
+            vertex.layer = frame.map_or(placeholder, |frame| frame.layer);
         }
     }
 }
@@ -252,6 +297,10 @@ impl Puff {
 /// All vents of a level, by their number in the enemies table, their placeholder quads, and the puffs they blow.
 #[derive(Debug, Clone, Default)]
 pub struct Vents {
+    /// The EXPLGFX frames for the puffs (`None` without the file: the placeholder colours).
+    art: Option<Vec<Option<Placed>>>,
+    /// The placeholder colours' layer, used when a frame is missing.
+    placeholder: u32,
     pub items: Vec<Option<Vent>>,
     pub vertices: Range<usize>,
     /// Closed vents by `kind - 16`.
@@ -271,6 +320,7 @@ impl Vents {
         records: &[level::Enemy],
         grid: &Grid,
         layer: u32,
+        art: Option<Vec<Option<Placed>>>,
         vertices: &mut Vec<Vertex>,
         see_through: &mut Vec<u32>,
     ) -> Self {
@@ -311,6 +361,8 @@ impl Vents {
             puffs.push(None);
         }
         let mut vents = Self {
+            art,
+            placeholder: layer,
             items,
             vertices: range,
             shut: [0; 4],
@@ -571,7 +623,7 @@ impl Vents {
                     }
                 }
                 let range = puff.vertices.clone();
-                puff.place(vertices, !out);
+                puff.place(&self.art, self.placeholder, vertices, !out);
                 changed.push(range);
                 if out {
                     *slot = None;
@@ -606,7 +658,7 @@ impl Vents {
             vertices: range.clone(),
         };
         self.puffs[slot] = Some(puff.clone());
-        puff.place(vertices, true);
+        puff.place(&self.art, self.placeholder, vertices, true);
         changed.push(range);
     }
 }
@@ -669,7 +721,7 @@ mod tests {
         ];
         let mut vertices = Vec::new();
         let mut see_through = Vec::new();
-        let vents = Vents::new(&records, &grid, 3, &mut vertices, &mut see_through);
+        let vents = Vents::new(&records, &grid, 3, None, &mut vertices, &mut see_through);
         assert_eq!(vents.items.len(), 4);
         assert!(vents.items[3].is_none());
         assert_eq!(see_through.len(), (3 + PUFFS) * 6);
@@ -697,7 +749,7 @@ mod tests {
         ];
         let mut vertices = Vec::new();
         let mut see_through = Vec::new();
-        let mut vents = Vents::new(&records, &grid, 0, &mut vertices, &mut see_through);
+        let mut vents = Vents::new(&records, &grid, 0, None, &mut vertices, &mut see_through);
         // A negative count closes the first vent and counts it once.
         assert_eq!(vents.count(0, -1), Some((16, true)));
         assert_eq!(vents.count(0, -1), Some((16, false)));
@@ -731,7 +783,7 @@ mod tests {
         ];
         let mut vertices = Vec::new();
         let mut see_through = Vec::new();
-        let vents = Vents::new(&records, &grid, 0, &mut vertices, &mut see_through);
+        let vents = Vents::new(&records, &grid, 0, None, &mut vertices, &mut see_through);
         let hit = vents.find_hit([-700.0, 320.0, 0.0], Vec3::X, 2000.0);
         assert_eq!(hit.map(|(i, _)| i), Some(0));
         let miss = vents.find_hit([-700.0, 320.0, 0.0], Vec3::NEG_X, 2000.0);
@@ -746,7 +798,7 @@ mod tests {
         let records = [record(16, 1, 0, 0, 0, 0, 0, 20, 60)];
         let mut vertices = Vec::new();
         let mut see_through = Vec::new();
-        let mut vents = Vents::new(&records, &grid, 0, &mut vertices, &mut see_through);
+        let mut vents = Vents::new(&records, &grid, 0, None, &mut vertices, &mut see_through);
         let mut inventory = Inventory::default();
         let vent = vents.items[0].as_ref().unwrap().position;
         let player = [vent[0] + 512.0, vent[1] + EYE_HEIGHT - 64.0, vent[2]];
@@ -786,7 +838,7 @@ mod tests {
         let records = [record(16, 1, 0, 0, 0, 1, 1, 20, 60)];
         let mut vertices = Vec::new();
         let mut see_through = Vec::new();
-        let mut vents = Vents::new(&records, &grid, 0, &mut vertices, &mut see_through);
+        let mut vents = Vents::new(&records, &grid, 0, None, &mut vertices, &mut see_through);
         let mut inventory = Inventory::default();
         let vent = vents.items[0].as_ref().unwrap().position;
         let player = [vent[0] + 512.0, vent[1] + EYE_HEIGHT - 64.0, vent[2]];

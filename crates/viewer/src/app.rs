@@ -244,7 +244,25 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
             .ok(),
     };
     let enemy_art = read_enemies(game, &map);
-    let scene = scene::build_with_enemies(&map, &models, &pages, &enemy_art, code == "161");
+    // The effects' art (EXPLGFX.BND), when it can be read: a missing file is fine, a broken one is told.
+    let effects = match game.read("GFX/EXPLGFX.BND") {
+        Ok(bytes) => match psxt::parse(&bytes) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                note(&format!("effects not drawn: {error:#}"));
+                None
+            }
+        },
+        Err(_) => None,
+    };
+    let scene = scene::build_with_enemies(
+        &map,
+        &models,
+        &pages,
+        &enemy_art,
+        code == "161",
+        effects.as_ref(),
+    );
     for problem in &scene.problems {
         note(&format!("{path}: {problem}"));
     }
