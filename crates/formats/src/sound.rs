@@ -70,6 +70,78 @@ pub fn parse_sound_list(text: &str) -> Result<Vec<SoundListEntry>> {
         .collect()
 }
 
+/// One PCM WAV file, decoded to `f32` samples: 8- or 16-bit, mono or stereo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wav {
+    pub samples: Vec<f32>,
+    pub rate: u32,
+    pub channels: u16,
+}
+
+/// Reads a PCM WAV file's samples (for the game's ripped CD tracks: `trackNN.wav`).
+pub fn parse_wav(bytes: &[u8]) -> Option<Wav> {
+    let word = |o: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(bytes.get(o..o + 2)?.try_into().ok()?))
+    };
+    let dword = |o: usize| {
+        let low = word(o)? as u32;
+        let high = word(o.checked_add(2)?)? as u32;
+        Some(low | (high << 16))
+    };
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut rate = 0;
+    let mut channels = 0;
+    let mut bits = 0;
+    let mut samples: Vec<u8> = Vec::new();
+    let mut o = 12;
+    while o + 8 <= bytes.len() {
+        let length = dword(o + 4)? as usize;
+        let end = o.checked_add(8)?.checked_add(length)?;
+        if end > bytes.len() {
+            return None;
+        }
+        match &bytes[o..o + 4] {
+            b"fmt " if length >= 16 => {
+                if word(o + 8) != Some(1) {
+                    return None; // PCM only
+                }
+                channels = word(o + 10)?;
+                rate = dword(o + 12)?;
+                bits = word(o + 22)?;
+            }
+            b"data" => samples.extend_from_slice(&bytes[o + 8..end]),
+            _ => {}
+        }
+        o = end + (length & 1);
+    }
+    if rate == 0 || !matches!(channels, 1 | 2) || !matches!(bits, 8 | 16) {
+        return None;
+    }
+    let frame = channels as usize * bits as usize / 8;
+    if frame == 0 || !samples.len().is_multiple_of(frame) {
+        return None;
+    }
+    let decoded: Vec<f32> = match bits {
+        8 => samples
+            .into_iter()
+            .map(|sample| (sample as f32 - 128.0) / 128.0)
+            .collect(),
+        _ => samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
+            .collect(),
+    };
+    Some(Wav {
+        samples: decoded,
+        rate,
+        channels,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,5 +173,33 @@ mod tests {
         assert!(parse_sound_list("no-flag.raw").is_err());
         let ended = parse_sound_list("X:cd\\sfx\\0001test.raw 0\r\n\u{1a}").unwrap();
         assert_eq!(ended.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod wav_tests {
+    use super::*;
+
+    #[test]
+    fn reads_pcm_wav_files() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&22050u32.to_le_bytes());
+        bytes.extend_from_slice(&22050u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&[0x80, 0x00]);
+        let wav = parse_wav(&bytes).unwrap();
+        assert_eq!(wav.rate, 22050);
+        assert_eq!(wav.channels, 1);
+        assert_eq!(wav.samples, [0.0, -1.0]);
+        assert!(parse_wav(b"not a wav").is_none());
     }
 }

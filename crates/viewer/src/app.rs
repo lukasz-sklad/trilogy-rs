@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
+
+use crate::audio::{self, Audio, Bank};
 use glam::camera::rh::{proj, view};
 use glam::{Mat4, Vec3};
 use trilogy_formats::{bank, level, palette, psxt, text};
@@ -181,6 +183,34 @@ fn read_models<'a>(
         }
     }
     models
+}
+
+/// Loads the level's sound bank and its CD track into `audio` (nothing when there is no audio).
+pub fn load_audio(game: &mut GameData, path: &str, audio: Option<&mut Audio>) {
+    let Some(audio) = audio else { return };
+    let code = code(path);
+    let text = game
+        .read(&format!("SFX/{code}SFX.TXT"))
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    let bank = text.map_or_else(
+        |_| Bank::default(),
+        |text| Bank::load(&text, &mut |name| game.read(name).ok()),
+    );
+    audio.set_bank(bank);
+    let track = audio::music_track(code);
+    if track >= 2 {
+        let music = ["Music/trackNN.wav", "trackNN.wav"]
+            .iter()
+            .map(|pattern| pattern.replace("NN", &format!("{track:02}")))
+            .find(|candidate| game.files().contains(candidate))
+            .and_then(|candidate| game.read(&candidate).ok())
+            .and_then(|bytes| trilogy_formats::sound::parse_wav(&bytes))
+            .map(|wav| std::sync::Arc::new(audio::Sound::from_wav(wav)));
+        audio.set_music(music);
+    } else {
+        audio.set_music(None);
+    }
+    audio.music(true);
 }
 
 pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
@@ -834,6 +864,10 @@ struct Next {
 
 /// A copy of the game, and the level of it shown.
 struct Viewer {
+    /// The game's audio: `None` on machines without an output device (and on the web).
+    audio: Option<Audio>,
+    /// The music plays (M toggles it).
+    music_on: bool,
     game: GameData,
     /// Where the copy was opened from (on the desktop): the menu opens there.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -886,6 +920,8 @@ struct Viewer {
 impl Viewer {
     /// `game` at level `current` of `levels`.
     fn new(mut game: GameData, levels: Vec<String>, current: usize) -> Result<Self> {
+        let mut audio = Audio::new();
+        load_audio(&mut game, &levels[current], audio.as_mut());
         let mut scene = load_scene(&mut game, &levels[current])?;
         let hud = read_hud(&mut game, &levels[current]);
         let weapons_art = read_weapons(&mut game);
@@ -894,6 +930,8 @@ impl Viewer {
         scene.place_enemies(camera.right());
         let mut viewer = Self {
             game,
+            music_on: true,
+            audio,
             copy: None,
             levels,
             current,
@@ -1220,6 +1258,19 @@ impl Viewer {
         self.camera.throw_grenade(&mut self.scene)
     }
 
+    /// The music on or off (M).
+    fn toggle_music(&mut self) {
+        self.music_on = !self.music_on;
+        if let Some(audio) = &self.audio {
+            audio.music(self.music_on);
+        }
+        note(if self.music_on {
+            "music on"
+        } else {
+            "music off"
+        });
+    }
+
     /// Picks up what lies near the player and they want, telling them what.
     fn pick_up(&mut self) {
         let said = self.scene.pick_up(self.camera.feet());
@@ -1322,6 +1373,7 @@ impl Viewer {
         inventory: Option<Inventory>,
     ) -> Result<()> {
         let mut scene = load_scene(&mut self.game, &self.levels[index])?;
+        load_audio(&mut self.game, &self.levels[index], self.audio.as_mut());
         if let Some(inventory) = inventory {
             scene.inventory = inventory;
         }
@@ -1432,6 +1484,11 @@ impl Viewer {
         }
         let was_dead = self.scene.inventory.dead;
         let changes = self.scene.update(elapsed, self.camera.position.to_array());
+        for cue in changes.cues {
+            if let Some(audio) = &self.audio {
+                audio.play_cue(cue);
+            }
+        }
         // A barrel's blast there can kill the player, as enemy attacks and floors can elsewhere.
         if !was_dead && self.scene.inventory.dead {
             self.died = true;
@@ -1760,6 +1817,7 @@ impl App {
                 }
             }
             Action::ToggleFlying => viewer.toggle_walking(),
+            Action::ToggleMusic => viewer.toggle_music(),
             Action::Throw if viewer.walking => {
                 if !viewer.throw_grenade() {
                     note("no grenades or charges to throw");
@@ -2384,6 +2442,7 @@ impl App {
             KeyCode::KeyF => self.act(Action::ToggleFlying),
             KeyCode::KeyL => self.act(Action::Light),
             KeyCode::KeyG => self.act(Action::Throw),
+            KeyCode::KeyM => self.act(Action::ToggleMusic),
             KeyCode::Space => self.act(Action::Use),
             KeyCode::Digit1
             | KeyCode::Digit2
@@ -2538,8 +2597,15 @@ impl ApplicationHandler for App {
                     self.pad_fire = false;
                     if let Some(viewer) = &mut self.viewer {
                         viewer.weapon_state.clear_queued_fire();
+                        if let Some(audio) = &viewer.audio {
+                            audio.pause(true);
+                        }
                     }
                     self.set_looking(false);
+                } else if let Some(viewer) = &self.viewer
+                    && let Some(audio) = &viewer.audio
+                {
+                    audio.pause(false);
                 }
             }
             WindowEvent::RedrawRequested => {
