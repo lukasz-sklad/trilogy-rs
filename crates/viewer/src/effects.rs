@@ -64,20 +64,19 @@ struct Grenade {
 }
 
 /// Where a thrown grenade went off, for the scene to apply the blast. The blast itself reaches the cells around;
-/// what stands in the explosion's own cell takes the direct hit.
+/// what stands in the explosion's own cell takes the direct hit (the scene resolves it from the cell).
 #[derive(Debug, Clone, Copy)]
 pub struct Explosion {
-    pub cell: (u16, u16),
+    /// The cell there, or `None` outside the grid (no blast, as the game recycles the projectile quietly).
+    pub cell: Option<(u16, u16)>,
     pub at: [f32; 3],
-    /// The object standing in the cell (by its number), hit directly.
-    pub object: Option<usize>,
-    /// The enemy standing in the cell (by its index), hit directly.
-    pub enemy: Option<usize>,
 }
 
 /// The transient effects and the flying grenades, drawn from a shared pool of placeholder quads.
 #[derive(Debug, Clone, Default)]
 pub struct Effects {
+    /// Where the pool's quads begin among the scene's vertices (the level's geometry comes first).
+    base: usize,
     effects: Vec<Option<Effect>>,
     grenades: Vec<Option<Grenade>>,
     clock: Clock,
@@ -86,9 +85,10 @@ pub struct Effects {
 impl Effects {
     /// Allocates the placeholder quads (effects first, then grenades) and draws them at points until used.
     pub fn new(layer: u32, vertices: &mut Vec<Vertex>, see_through: &mut Vec<u32>) -> Self {
+        let base = vertices.len();
         let mut effects = Vec::with_capacity(EFFECTS);
         for _ in 0..EFFECTS + GRENADES {
-            let base = vertices.len() as u32;
+            let first = vertices.len() as u32;
             vertices.extend(
                 [Vertex {
                     position: [0.0; 3],
@@ -97,13 +97,14 @@ impl Effects {
                     light: 128 * 4,
                 }; 4],
             );
-            see_through.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+            see_through.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
             if effects.len() < EFFECTS {
                 effects.push(None);
             }
         }
         let grenades = vec![None; GRENADES];
         Self {
+            base,
             effects,
             grenades,
             ..Self::default()
@@ -129,7 +130,8 @@ impl Effects {
         let Some(slot) = self.effects.iter().position(Option::is_none) else {
             return false;
         };
-        let vertices = slot * 4..slot * 4 + 4;
+        let start = self.base + slot * 4;
+        let vertices = start..start + 4;
         let effect = Effect {
             kind,
             age: 0,
@@ -141,12 +143,18 @@ impl Effects {
         true
     }
 
+    /// Whether the grenade pool has a free slot for the next throw (checked before spending ammunition).
+    pub fn can_throw(&self) -> bool {
+        self.grenades.iter().any(Option::is_none)
+    }
+
     /// Throws a grenade from `position` with `velocity`; `false` when the pool is full.
     pub fn throw(&mut self, position: [f32; 3], velocity: [f32; 3]) -> bool {
         let Some(slot) = self.grenades.iter().position(Option::is_none) else {
             return false;
         };
-        let vertices = (EFFECTS + slot) * 4..(EFFECTS + slot) * 4 + 4;
+        let start = self.base + (EFFECTS + slot) * 4;
+        let vertices = start..start + 4;
         let grenade = Grenade {
             position,
             velocity,
@@ -281,7 +289,10 @@ impl Effect {
 }
 
 impl Grenade {
-    /// Whether the grenade at its position has hit a wall, an object or the floor.
+    /// Whether the grenade at its position has hit a wall, an object, the ceiling or the floor. As the game's
+    /// `collideBallisticWithMap`: walls and the ceiling stop it; the reinforced barricades, windows and grates
+    /// (cell occupants 21, 28, 29) at any height, the other objects only up to their own height (a canister,
+    /// 1024; the rest, 512).
     fn hit(&self, grid: &Grid) -> bool {
         let x = self.position[0].round() as i32;
         let z = self.position[2].round() as i32;
@@ -291,39 +302,32 @@ impl Grenade {
         if cell.solid() || cell.ceiling() <= cell.floor() {
             return true;
         }
+        let occupant = cell.0[12];
+        if matches!(occupant, 21 | 28 | 29) {
+            return true;
+        }
         if cell.blocked_by_object() {
-            let limit = if cell.0[12] == 25 { 1024.0 } else { 512.0 };
+            let limit = if occupant == 25 { 1024.0 } else { 512.0 };
             if self.position[1] <= cell.floor() as f32 + limit {
                 return true;
             }
         }
+        if self.position[1] >= cell.ceiling() as f32 {
+            return true;
+        }
         self.position[1] <= grid.floor_at(x, z).unwrap_or(cell.floor()) as f32
     }
 
-    /// The explosion where the grenade came to rest: at its position, in the cell there, with what stands in the
-    /// cell (the blast itself only reaches the cells around it).
+    /// The explosion where the grenade came to rest: at its position, in the cell there (`None` outside the grid,
+    /// where the game recycles the projectile quietly — no blast). What stands in the cell takes the direct hit
+    /// in the scene; the blast itself only reaches the cells around it.
     fn explosion(&self, grid: &Grid) -> Explosion {
         let x = self.position[0].round() as i32;
         let z = self.position[2].round() as i32;
-        let cell = grid.locate(x, z).unwrap_or((0, 0));
-        let (object, enemy) = grid
-            .cell(cell.0, cell.1)
-            .map(|c| {
-                let occupant = c.0[12];
-                if (20..=37).contains(&occupant) {
-                    (Some(usize::from(c.0[4])), None)
-                } else if (1..=15).contains(&occupant) {
-                    (None, Some(usize::from(c.0[4])))
-                } else {
-                    (None, None)
-                }
-            })
-            .unwrap_or((None, None));
+        let cell = grid.locate(x, z);
         Explosion {
             cell,
             at: self.position,
-            object,
-            enemy,
         }
     }
 
@@ -376,14 +380,25 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_is_allocated_as_hidden_quads() {
-        let mut vertices = Vec::new();
+    fn the_pool_is_allocated_as_hidden_quads_after_the_scenes_geometry() {
+        // The level's geometry comes first: the pool's quads begin after it, and an effect never touches it.
+        let mut vertices = vec![Vertex {
+            position: [1.0, 2.0, 3.0],
+            uv: [0.0, 0.0],
+            layer: 0,
+            light: 0,
+        }];
         let mut see_through = Vec::new();
-        let effects = Effects::new(3, &mut vertices, &mut see_through);
-        assert_eq!(vertices.len(), POOL_QUADS * 4);
+        let mut effects = Effects::new(3, &mut vertices, &mut see_through);
+        assert_eq!(vertices.len(), 1 + POOL_QUADS * 4);
         assert_eq!(see_through.len(), POOL_QUADS * 6);
         assert_eq!(effects.effects.len(), EFFECTS);
         assert_eq!(effects.grenades.len(), GRENADES);
+        assert!(effects.spawn(EffectKind::Flame, [9.0, 9.0, 9.0], [0.0; 3]));
+        effects.update(1.0 / 30.0, &grid(1, 1), &mut vertices);
+        // The geometry vertex is untouched; the flame went into the pool's first quad.
+        assert_eq!(vertices[0].position, [1.0, 2.0, 3.0]);
+        assert_ne!(vertices[1].position, [1.0, 2.0, 3.0]);
     }
 
     #[test]
@@ -399,9 +414,7 @@ mod tests {
             went_off.extend(explosions);
         }
         assert_eq!(went_off.len(), 1);
-        assert_eq!(went_off[0].cell, (2, 0));
-        assert!(went_off[0].object.is_none());
-        assert!(went_off[0].enemy.is_none());
+        assert_eq!(went_off[0].cell, Some((2, 0)));
         // The slot is free for another grenade.
         assert!(effects.throw([-512.0, 512.0, 0.0], [62.0, 51.0, 0.0]));
 
@@ -416,7 +429,7 @@ mod tests {
             went_off.extend(explosions);
         }
         assert_eq!(went_off.len(), 1);
-        assert_eq!(went_off[0].cell, (2, 0));
+        assert_eq!(went_off[0].cell, Some((2, 0)));
     }
 
     #[test]

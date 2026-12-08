@@ -4,10 +4,12 @@
 //! (as in the original) but does not count.
 //!
 //! A vent whose health is 0 blows from the start: floor vents (16, 17) puff horizontally along their facing,
-//! ceiling vents (18, 19) vertically, steam every 3 ticks and flames every 2 while the record's phase cycle is
-//! active (its speed word is the burst, its attack-range word the period). Puffs fly until a wall, their 32-tick
-//! life, or the player: steam takes 5 health, flames 10, with the game's own hurt cooldown. Vents have no art of
-//! their own in the map: until the real effect art exists, the nozzle and each puff are translucent placeholder
+//! ceiling vents (18, 19) vertically, the floor steam vent every 3 ticks and the rest every 2 while the record's
+//! phase cycle is active (its speed word is the burst, its attack-range word the period). Puffs fly until a
+//! kind-20 wall or a cell closed between floor and ceiling (the game's own cell rule, not the puff's height),
+//! their 32-tick life, or the player: steam takes 5 health, flames 10, with the game's own hurt cooldown. Vents
+//! have no art of their own in the map: until the real effect art exists, the nozzle and each puff are
+//! translucent placeholder
 //! quads in the hazard's colours.
 
 use std::ops::Range;
@@ -503,8 +505,11 @@ impl Vents {
                     ];
                     let x = puff.position[0].round() as i32;
                     let z = puff.position[2].round() as i32;
+                    // The game's own puff rule (the cells along the path, not the puff's height): a wall of kind
+                    // 20 or a cell closed between floor and ceiling stops it; everything else it flies through.
                     match grid.cell_at(x, z) {
-                        Some((cell, _, _)) if !cell.solid() && cell.ceiling() > cell.floor() => {}
+                        Some((cell, _, _))
+                            if cell.kind() != 20 && cell.ceiling() > cell.floor() => {}
                         _ => out = true,
                     }
                     if !out {
@@ -726,13 +731,21 @@ mod tests {
         let vent = vents.items[0].as_ref().unwrap().position;
         let player = [vent[0] + 512.0, vent[1] + EYE_HEIGHT - 64.0, vent[2]];
         for _ in 0..90 {
+            inventory.tick();
             vents.update(1.0 / 30.0, player, &grid, &mut inventory, &mut vertices);
         }
         assert!(inventory.health < 100);
-        // The valve closes it: no more puffs, no more damage.
+        // The valve closes it: the already flying puffs and the hurt cooldown run out...
         assert_eq!(vents.count(0, -1), Some((16, true)));
+        for _ in 0..40 {
+            inventory.tick();
+            vents.update(1.0 / 30.0, player, &grid, &mut inventory, &mut vertices);
+        }
+        assert!(vents.puffs.iter().all(Option::is_none));
+        // ...and with the cooldown fresh nothing else can hurt the player.
         let health = inventory.health;
         for _ in 0..120 {
+            inventory.tick();
             vents.update(1.0 / 30.0, player, &grid, &mut inventory, &mut vertices);
         }
         assert_eq!(inventory.health, health);

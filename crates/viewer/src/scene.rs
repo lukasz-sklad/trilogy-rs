@@ -322,6 +322,10 @@ impl Scene {
     /// The player, at `origin` looking along `direction`, throws one secondary weapon: the pulse rifle's
     /// grenade, or a seismic charge with anything else in hand. Returns whether one was thrown (one is spent).
     pub fn throw_grenade(&mut self, origin: [f32; 3], direction: [f32; 3]) -> bool {
+        // A full projectile pool would swallow the spent charge: refuse before spending it.
+        if !self.effects.can_throw() {
+            return false;
+        }
         let weapon = self.inventory.weapon;
         if !self.inventory.use_secondary(weapon) {
             return false;
@@ -518,17 +522,26 @@ impl Scene {
                 [explosion.at[0], floor, explosion.at[2]],
                 [0.0; 3],
             );
-            // What stands in the cell takes the direct hit (the blast itself reaches only the cells around).
-            if let Some(index) = explosion.object {
+            // Outside the grid the game recycles the projectile quietly: no blast, no direct hits.
+            let Some((cx, cz)) = explosion.cell else {
+                continue;
+            };
+            // What stands in the cell takes the direct hit (the blast itself reaches only the cells around): the
+            // object by its owner (the cell's byte holds 255 past the 255th, the owners map the full index), and
+            // the enemies standing there by their own positions.
+            if let Some(index) = self.props.at_cell(&self.grid, cx, cz) {
                 self.props
                     .start_destruction(index, objects::DESTRUCTION_TICKS);
             }
-            if let Some(index) = explosion.enemy
-                && let Some(Some((pickup, at))) = self.enemies.damage_enemy(index, 16, &self.grid)
-            {
-                drops.push((pickup, at));
+            for index in self.enemies.living_in_cell(&self.grid, cx, cz) {
+                if self.enemies.is_queen(index) {
+                    continue;
+                }
+                if let Some(Some((pickup, at))) = self.enemies.damage_enemy(index, 16, &self.grid) {
+                    drops.push((pickup, at));
+                }
             }
-            self.blast_at(explosion.cell, player, &mut drops);
+            self.blast_at((cx, cz), player, &mut drops);
         }
         // Vents blow; their puffs fly and hurt.
         objects.extend(self.vents.update(

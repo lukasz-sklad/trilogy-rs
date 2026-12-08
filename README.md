@@ -143,7 +143,8 @@ zawartość; beczka wybucha i razi to, co stoi wokół, a po zniszczeniu zostaje
 odłamki szkła. Dziewięciomilimetrowy pistolet odbija się od beczek, a wzmocnionych zapór nie ruszą żadne pociski —
 tylko wybuch beczki albo ładunku sejsmicznego. Wenty pary i ognia zamyka się zaworami, które liczą się do misji;
 rozbity przewód dmucha dalej (strzał nie liczy się do misji): para odbiera 5, ogień 10 punktów, gdy gracz jest w
-drodze podmuchu. Broń dodatkowa: G albo prawy przycisk myszy rzuca granat karabinu pulsacyjnego (z nim w ręku) albo
+drodze podmuchu (wentyl podłogowy pary dmucha co 3 takty, pozostałe co 2). Broń dodatkowa: G albo prawy przycisk
+myszy rzuca granat karabinu pulsacyjnego (z nim w ręku) albo
 ładunek sejsmiczny (z każdą inną bronią); leci łukiem i wybucha, gdzie trafi lub spadnie. Przełączniki na baterie
 zużywają jedną baterię; gdy ich akcja się nie uda
 (np. winda jest w drodze), bateria wraca. Hipo leczy co najmniej do 100 i daje 30 s nietykalności (kolejne odnawia
