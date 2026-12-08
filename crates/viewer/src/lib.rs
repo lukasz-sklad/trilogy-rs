@@ -12,6 +12,7 @@ pub mod campaign;
 pub mod choose;
 mod clock;
 mod doors;
+mod effects;
 pub mod enemies;
 pub mod hud;
 mod inventory;

@@ -13,6 +13,7 @@ use crate::animation::Animations;
 use crate::campaign;
 use crate::clock::Clock;
 use crate::doors::Door;
+use crate::effects::{self, EffectKind, Effects};
 use crate::enemies::{Enemies, EnemyArt, EnemyAtlas};
 use crate::inventory::{Inventory, Lit, kind};
 use crate::lifts::Lift;
@@ -62,8 +63,10 @@ pub struct Scene {
     pub pickups: Pickups,
     /// Level enemies (`1..=14`), their billboard quads among `vertices`, and kill tallies.
     pub enemies: Enemies,
-    /// Steam and flame vents (`16..=19`), their placeholder quads among `vertices`, and shut tallies.
+    /// Steam and flame vents (`16..=19`), their placeholder quads among `vertices`, their puffs and shut tallies.
     pub vents: Vents,
+    /// Transient effects (blasts, smoke, glass) and the player's thrown grenades.
+    pub effects: Effects,
     /// The destructible map objects (crates, barrels, barriers and the rest), their models or faces among
     /// `vertices`, and destruction tallies.
     pub props: Props,
@@ -316,6 +319,22 @@ impl Scene {
         campaign::percent(done, total)
     }
 
+    /// The player, at `origin` looking along `direction`, throws one secondary weapon: the pulse rifle's
+    /// grenade, or a seismic charge with anything else in hand. Returns whether one was thrown (one is spent).
+    pub fn throw_grenade(&mut self, origin: [f32; 3], direction: [f32; 3]) -> bool {
+        let weapon = self.inventory.weapon;
+        if !self.inventory.use_secondary(weapon) {
+            return false;
+        }
+        let dir = Vec3::from(direction).normalize_or_zero();
+        if dir.length_squared() == 0.0 {
+            return true;
+        }
+        let speed = effects::THROW_SPEED;
+        let velocity = [dir.x * speed, dir.y * speed + speed, dir.z * speed];
+        self.effects.throw(origin, velocity)
+    }
+
     /// The player, their feet at `feet`, picks up what lies near them and they want. Returns what they are told.
     pub fn pick_up(&mut self, feet: [f32; 3]) -> Vec<Said> {
         self.pickups
@@ -402,8 +421,8 @@ impl Scene {
         }
     }
 
-    /// Runs the lights, animated textures, switches, pickups, destructible objects and vents on by `seconds`.
-    /// `player` is where the player stands: a barrel's blast hurts them there.
+    /// Runs the lights, animated textures, switches, pickups, destructible objects, vents, effects and grenades on
+    /// by `seconds`. `player` is where the player stands: a barrel's blast and the vent hazards hurt them there.
     pub fn update(&mut self, seconds: f32, player: [f32; 3]) -> Changes {
         let lights = self.lights.update(seconds);
         let panels = self.panels.update(seconds, &mut self.vertices);
@@ -411,11 +430,11 @@ impl Scene {
         let slots = self.animations.update(seconds);
         let mut objects = Vec::new();
         // Objects whose destruction delay ran out: their cells freed, their vertices hidden, their contents
-        // dropped (or their blast applied).
+        // dropped (or their blast applied), their going out shown.
         let mut drops: Vec<(usize, [f32; 2])> = Vec::new();
         for finish in self.props.update(seconds) {
             let objects::Finish {
-                kind: _,
+                kind,
                 at,
                 cells,
                 vertices,
@@ -442,9 +461,27 @@ impl Scene {
                 }
                 objects.push(range);
             }
+            let floor = self.grid.floor_at(at[0] as i32, at[1] as i32).unwrap_or(0) as f32;
             if exploded {
-                self.barrel_blast(&cells, player, &mut drops);
+                self.effects
+                    .spawn(EffectKind::Flame, [at[0], floor, at[1]], [0.0; 3]);
+                self.blast(&cells, player, &mut drops);
                 continue;
+            }
+            self.effects
+                .spawn(EffectKind::Smoke, [at[0], floor, at[1]], [0.0; 3]);
+            // A broken window throws its shards.
+            if kind == 28 {
+                self.effects.spawn(
+                    EffectKind::Glass,
+                    [at[0], floor + 384.0, at[1]],
+                    [96.0, 128.0, 0.0],
+                );
+                self.effects.spawn(
+                    EffectKind::Glass,
+                    [at[0], floor + 384.0, at[1]],
+                    [-96.0, 128.0, 0.0],
+                );
             }
             if spawns_enemy {
                 if let Some(enemy) = drop1
@@ -462,6 +499,49 @@ impl Scene {
                 drops.push((pickup, at));
             }
         }
+        // Grenades fly; the ones that went off blast where they landed.
+        let (effect_ranges, explosions) =
+            self.effects.update(seconds, &self.grid, &mut self.vertices);
+        objects.extend(effect_ranges);
+        for explosion in explosions {
+            let floor = self
+                .grid
+                .floor_at(explosion.at[0] as i32, explosion.at[2] as i32)
+                .unwrap_or(0) as f32;
+            self.effects.spawn(
+                EffectKind::Flame,
+                [explosion.at[0], floor, explosion.at[2]],
+                [0.0; 3],
+            );
+            self.effects.spawn(
+                EffectKind::Smoke,
+                [explosion.at[0], floor, explosion.at[2]],
+                [0.0; 3],
+            );
+            // What stands in the cell takes the direct hit (the blast itself reaches only the cells around).
+            if let Some(index) = explosion.object {
+                self.props
+                    .start_destruction(index, objects::DESTRUCTION_TICKS);
+            }
+            if let Some(index) = explosion.enemy
+                && let Some(Some((pickup, at))) = self.enemies.damage_enemy(index, 16, &self.grid)
+            {
+                drops.push((pickup, at));
+            }
+            self.blast_at(explosion.cell, player, &mut drops);
+        }
+        // Vents blow; their puffs fly and hurt.
+        objects.extend(self.vents.update(
+            seconds,
+            player,
+            &self.grid,
+            &mut self.inventory,
+            &mut self.vertices,
+        ));
+        if let Some(range) = self.vents.place(&mut self.vertices) {
+            objects.push(range);
+        }
+        // Everything dropped this tick comes out now.
         for (pickup, at) in drops {
             if let Some(range) = self
                 .pickups
@@ -469,9 +549,6 @@ impl Scene {
             {
                 objects.push(range);
             }
-        }
-        if let Some(range) = self.vents.place(&mut self.vertices) {
-            objects.push(range);
         }
         let mut any = false;
         let mut moved = vec![false; slots.iter().max().map_or(0, |&s| s + 1)];
@@ -510,11 +587,11 @@ impl Scene {
         }
     }
 
-    /// A barrel's blast: it kills what stands in the cells around it (a Queen shrugs it off), starts the
-    /// destruction of the objects there, and hurts the player when they are in reach. The blast does not go
-    /// through walls, closed doors or far away in height, and a second ring of cells only where the first is
-    /// open.
-    fn barrel_blast(
+    /// A blast (a barrel's, or a grenade's): it kills what stands in the cells around it (a Queen shrugs it
+    /// off), starts the destruction of the objects there, and hurts the player when they are in reach. The blast
+    /// does not go through walls, closed doors or far away in height, and a second ring of cells only where the
+    /// first is open.
+    fn blast(
         &mut self,
         cells: &[(u16, u16)],
         player: [f32; 3],
@@ -523,6 +600,16 @@ impl Scene {
         let Some(&(cx, cz)) = cells.first() else {
             return;
         };
+        self.blast_at((cx, cz), player, drops);
+    }
+
+    /// [`Scene::blast`] about one cell.
+    fn blast_at(
+        &mut self,
+        (cx, cz): (u16, u16),
+        player: [f32; 3],
+        drops: &mut Vec<(usize, [f32; 2])>,
+    ) {
         let Some(source) = self.grid.cell(cx, cz) else {
             return;
         };
@@ -1337,6 +1424,10 @@ pub fn build_with_enemies(
             &mut see_through,
         );
     }
+    // The effects' placeholder layer and their quad pool (blasts, smoke, glass and the thrown grenades).
+    let effect_layer = placed.pixels.len() as u32;
+    placed.pixels.push(Effects::layer());
+    scene.effects = Effects::new(effect_layer, &mut scene.vertices, &mut see_through);
     let opaque = scene.indices.len() as u32;
     scene.indices.extend(see_through);
     scene.opaque = 0..opaque;
@@ -1580,13 +1671,13 @@ mod tests {
         let map = level::parse_map(&data).unwrap();
         let mut scene = build(&map, &Models::default(), &texture_file());
         assert_eq!(scene.opaque, 0..6);
-        assert_eq!(scene.see_through, 6..18);
+        assert_eq!(scene.see_through, 6..18 + effects::POOL_QUADS as u32 * 6);
         let opaque = scene.indices[..6].to_vec();
         // The first see-through face's vertices: its two triangles come first, in the map's order.
         let first: Vec<u32> = scene.indices[6..12].to_vec();
         let order = |scene: &Scene| -> Vec<bool> {
-            // For each see-through triangle: whether it is the first see-through face's.
-            scene.indices[6..]
+            // For each of the two faces' see-through triangles: whether it is the first see-through face's.
+            scene.indices[6..18]
                 .chunks(3)
                 .map(|t| first.contains(&t[0]))
                 .collect()
@@ -1628,11 +1719,15 @@ mod tests {
         let map = level::parse_map(&data).unwrap();
         let scene = build(&map, &Models::default(), &texture_file());
         assert_eq!(scene.skipped, 2);
-        assert_eq!(scene.vertices.len(), 4 + 3 + 4 + 4);
-        assert_eq!(scene.layers.len(), 1);
+        assert_eq!(
+            scene.vertices.len(),
+            4 + 3 + 4 + 4 + effects::POOL_QUADS * 4
+        );
+        // The level's layer, and the effects' placeholder layer after it.
+        assert_eq!(scene.layers.len(), 2);
         assert_eq!(scene.layers[0].len(), PAGE_SIZE * PAGE_SIZE * 4);
         assert_eq!(scene.opaque, 0..6 + 3 + 6);
-        assert_eq!(scene.see_through, 15..21);
+        assert_eq!(scene.see_through, 15..21 + effects::POOL_QUADS as u32 * 6);
         // Default quad: the first corner takes the rectangle's bottom left.
         let texel = |p: f32| (p + 0.5) / 256.0;
         assert_eq!(scene.vertices[0].uv, [texel(0.0), texel(31.0)]);
@@ -1695,13 +1790,14 @@ mod tests {
         let mut scene = build(&map, &Models::default(), &texture_file());
         assert!(scene.problems.is_empty());
         // Neither the damaged face nor the frame of the slot no face shows takes page 1.
-        assert_eq!(scene.layers.len(), 1);
+        assert_eq!(scene.layers.len(), 2);
         assert_eq!(scene.skipped, 1);
         assert_eq!(scene.animated_vertices, 4..8);
-        // Blended faces are drawn in the map's order, the animated one first.
+        // Blended faces are drawn in the map's order, the animated one first (the effects' pool follows).
         assert_eq!(scene.opaque, 0..0);
         let blended = &scene.indices[scene.see_through.start as usize..];
-        assert_eq!(blended, [4, 5, 6, 4, 6, 7, 0, 1, 2, 0, 2, 3]);
+        assert_eq!(&blended[..12], [4, 5, 6, 4, 6, 7, 0, 1, 2, 0, 2, 3]);
+        assert_eq!(blended.len(), 12 + effects::POOL_QUADS * 6);
         // No frame yet: its corners are together, nothing is drawn.
         assert!(scene.vertices[4..8].iter().all(|v| v.position == [0.0; 3]));
         assert_eq!(scene.update(1.0 / 30.0, [0.0; 3]).vertices, Some(4..8));
@@ -1843,8 +1939,8 @@ mod tests {
         let scene = build(&map, &models, &texture_file());
         assert_eq!(scene.lifts.len(), 1);
         assert_eq!(scene.lifts[0].vertices, 0..4);
-        // The one off the grid adds nothing, not even its model.
-        assert_eq!(scene.vertices.len(), 4);
+        // The one off the grid adds nothing, not even its model (the effects' pool is always there).
+        assert_eq!(scene.vertices.len(), 4 + effects::POOL_QUADS * 4);
         // Cell (1, 2) is centred on (-768, -256); the lift is up, at 40 steps of 32.
         assert_eq!(
             scene.vertices[0].position,
@@ -2281,7 +2377,7 @@ mod tests {
     }
 
     #[test]
-    fn a_barrier_shot_to_pieces_frees_its_cells_and_hides_its_faces() {
+    fn a_barrier_blasted_to_pieces_frees_its_cells_and_hides_its_faces() {
         // 3×1 strip: a barrier (kind 21, 16 hp) at cell 1, built from map faces 0 and 1.
         let vertices = [[0, 0, 0], [512, 0, 0], [512, 512, 0], [0, 512, 0]];
         let faces = [([0, 1, 2, 3], 0, 0), ([0, 1, 2, 3], 1, 0)];
@@ -2313,8 +2409,15 @@ mod tests {
         let ranges = scene.props.items[0].as_ref().unwrap().vertices.clone();
         assert_eq!(ranges, [0..4, 4..8]);
 
+        // Bullets never dent a reinforced barricade; a seismic charge's blast starts its destruction.
         scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 80, 1);
-        for _ in 0..=objects::DESTRUCTION_TICKS {
+        assert_eq!(scene.props.items[0].as_ref().unwrap().health, 16);
+        scene.inventory.charges = 1;
+        assert!(scene.throw_grenade([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0]));
+        assert_eq!(scene.inventory.charges, 0);
+        // The grenade flies into the barrier's cell and its direct hit starts the countdown; the blast reaches
+        // the cells around, the countdown runs out.
+        for _ in 0..40 {
             scene.update(1.0 / 30.0, [0.0; 3]);
         }
         assert_eq!(scene.objectives(&[21]), 100);
@@ -2325,13 +2428,116 @@ mod tests {
     }
 
     #[test]
-    fn a_valve_closes_a_vent_and_a_shot_destroys_one_without_counting_it() {
-        // 3×1 strip: an open vent (kind 16, needs 1 of 1) at cell 1; cell 0's action closes it.
+    fn a_thrown_grenade_blasts_what_stands_around_where_it_lands() {
+        // 3×1 strip: a guard (kind 11, 16 hp) stands at cell 1; a seismic charge from cell 0 arcs into cell 2
+        // and its blast kills the guard and singes the player standing at cell 0's centre (ring 1, 25).
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
+        let mut guard = [0u8; 20];
+        guard[0] = 11;
+        guard[1] = 1;
+        guard[2] = 0;
+        build::all(
+            &mut data,
+            &build::Tables {
+                enemies: &[guard],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..3 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        let mut scene = build(&map, &Models::default(), &texture_file());
+        scene.inventory.charges = 1;
+        assert!(scene.throw_grenade([-512.0, 512.0, 0.0], [1.0, -0.2, 0.0]));
+        assert_eq!(scene.inventory.charges, 0);
+        // Nothing left to throw.
+        assert!(!scene.throw_grenade([-512.0, 512.0, 0.0], [1.0, 0.0, 0.0]));
+        for _ in 0..40 {
+            scene.update(1.0 / 30.0, [-512.0, 0.0, 0.0]);
+        }
+        assert_eq!(scene.objectives(&[11]), 100);
+        assert_eq!(scene.inventory.health, 75);
+    }
+
+    #[test]
+    fn a_released_facehugger_leaps_out_of_its_crate() {
+        // 3×1 strip: a crate (kind 20) at cell 1 holds a facehugger (kind 2).
+        let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
+        let mut a_crate = [0u8; 16];
+        a_crate[0] = 1;
+        a_crate[2] = 20;
+        a_crate[3] = 2;
+        a_crate[4] = 5;
+        a_crate[6] = 0;
+        a_crate[7] = 255;
+        let mut hugger = [0u8; 20];
+        hugger[0] = 2;
+        hugger[1] = 1;
+        hugger[2] = 0;
+        hugger[8] = 1; // waits in its crate until the release counts it
+        build::all(
+            &mut data,
+            &build::Tables {
+                objects: &[a_crate],
+                enemies: &[hugger],
+                ..build::Tables::default()
+            },
+        );
+        let mut map = level::parse_map(&data).unwrap();
+        for x in 0..3 {
+            map.grid.cell_mut(x, 0).unwrap().0[..4].copy_from_slice(&0i32.to_le_bytes());
+        }
+        let mut scene = build(&map, &Models::default(), &texture_file());
+        scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 80, 1);
+        for _ in 0..=objects::DESTRUCTION_TICKS {
+            scene.update(1.0 / 30.0, [0.0; 3]);
+        }
+        let enemy = scene.enemies.items[0].as_ref().unwrap();
+        assert!(enemy.leap.is_some());
+        let floor = scene
+            .grid
+            .floor_at(enemy.position[0] as i32, enemy.position[2] as i32)
+            .unwrap() as f32;
+        // Halfway through the leap it is at the top of its arc.
+        for _ in 0..8 {
+            scene.enemies.update(
+                1.0 / 30.0,
+                [0.0; 3],
+                &scene.grid,
+                &mut scene.inventory,
+                &mut scene.vertices,
+                [0.0; 3],
+            );
+        }
+        let enemy = scene.enemies.items[0].as_ref().unwrap();
+        assert!(enemy.position[1] > floor + 128.0, "{}", enemy.position[1]);
+        // And it lands back on the floor.
+        for _ in 0..8 {
+            scene.enemies.update(
+                1.0 / 30.0,
+                [0.0; 3],
+                &scene.grid,
+                &mut scene.inventory,
+                &mut scene.vertices,
+                [0.0; 3],
+            );
+        }
+        let enemy = scene.enemies.items[0].as_ref().unwrap();
+        assert!(enemy.leap.is_none());
+        assert_eq!(enemy.position[1], floor);
+    }
+
+    #[test]
+    fn a_valve_closes_a_vent_and_a_shot_breaks_one_without_counting_it() {
+        // 3×1 strip: an intact open vent (kind 16, needs 1 of 1, base health 1) at cell 1; cell 0's action
+        // closes it.
         let mut data = build::map(&[[0, 0, 0]], &[], 3, 1);
         let mut vent = [0u8; 20];
         vent[0] = 16;
         vent[1] = 1;
         vent[2] = 0;
+        vent[5] = 1;
         vent[7] = 1;
         vent[8] = 1;
         build::all(
@@ -2352,9 +2558,9 @@ mod tests {
         assert_eq!(scene.vents.total(16), 1);
         assert_eq!(scene.objectives(&[16]), 0);
 
-        // A shot destroys the pipe; that does not count as shut.
-        scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 16, 0);
-        assert!(scene.vents.items[0].as_ref().unwrap().destroyed);
+        // A shot breaks the pipe (32 health); that does not count as shut, and the pipe now blows.
+        scene.shoot([-768.0, 512.0, 0.0], [1.0, 0.0, 0.0], 32, 0);
+        assert_eq!(scene.vents.items[0].as_ref().unwrap().health, 0);
         assert_eq!(scene.objectives(&[16]), 0);
         // The valve closes it all the same, and the mission counts it.
         let (x0, _, z0) = scene.grid.cell_centre(0, 0);
