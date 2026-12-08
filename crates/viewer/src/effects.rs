@@ -12,7 +12,7 @@ use trilogy_formats::level::Grid;
 use trilogy_formats::psxt::PAGE_SIZE;
 
 use crate::clock::Clock;
-use crate::scene::Vertex;
+use crate::scene::{Placed, Vertex};
 
 /// The most effects and grenades flying at once.
 const EFFECTS: usize = 48;
@@ -75,6 +75,8 @@ pub struct Explosion {
 /// The transient effects and the flying grenades, drawn from a shared pool of placeholder quads.
 #[derive(Debug, Clone, Default)]
 pub struct Effects {
+    /// The EXPLGFX frames: one placed rectangle per frame index (`None` without the file: placeholder colours).
+    art: Option<Vec<Option<Placed>>>,
     /// Where the pool's quads begin among the scene's vertices (the level's geometry comes first).
     base: usize,
     effects: Vec<Option<Effect>>,
@@ -84,7 +86,12 @@ pub struct Effects {
 
 impl Effects {
     /// Allocates the placeholder quads (effects first, then grenades) and draws them at points until used.
-    pub fn new(layer: u32, vertices: &mut Vec<Vertex>, see_through: &mut Vec<u32>) -> Self {
+    pub fn new(
+        layer: u32,
+        art: Option<Vec<Option<Placed>>>,
+        vertices: &mut Vec<Vertex>,
+        see_through: &mut Vec<u32>,
+    ) -> Self {
         let base = vertices.len();
         let mut effects = Vec::with_capacity(EFFECTS);
         for _ in 0..EFFECTS + GRENADES {
@@ -104,6 +111,7 @@ impl Effects {
         }
         let grenades = vec![None; GRENADES];
         Self {
+            art,
             base,
             effects,
             grenades,
@@ -141,6 +149,11 @@ impl Effects {
         };
         self.effects[slot] = Some(effect);
         true
+    }
+
+    /// Where the pool's quads begin among the scene's vertices.
+    pub fn base(&self) -> usize {
+        self.base
     }
 
     /// Whether the grenade pool has a free slot for the next throw (checked before spending ammunition).
@@ -196,7 +209,7 @@ impl Effects {
                     }
                 }
                 let range = effect.vertices.clone();
-                effect.place(vertices, !out);
+                effect.place(&self.art, vertices, !out);
                 changed.push(range);
                 if out {
                     *slot = None;
@@ -247,8 +260,18 @@ impl Effects {
 }
 
 impl Effect {
-    /// Puts the effect's quad where it is: flames and smoke grow as they age, glass flies; out, it is a point.
-    fn place(&self, vertices: &mut [Vertex], visible: bool) {
+    /// The EXPLGFX frame the game's own effect dispatch shows for this effect's age.
+    fn frame(&self) -> usize {
+        match self.kind {
+            EffectKind::Flame => 11 + usize::from(self.age).min(6 * 2) / 2,
+            EffectKind::Smoke => 32 + usize::from(self.age).min(2 * 6) / 6,
+            EffectKind::Glass => 32,
+        }
+    }
+
+    /// Puts the effect's quad where it is: flames and smoke grow as they age (the game's own frames and sizes),
+    /// glass flies; out, it is a point.
+    fn place(&self, art: &Option<Vec<Option<Placed>>>, vertices: &mut [Vertex], visible: bool) {
         let [x, y, z] = self.position;
         if !visible {
             for vertex in &mut vertices[self.vertices.clone()] {
@@ -272,18 +295,34 @@ impl Effect {
             [x + half, bottom + half * 2.0, z],
             [x - half, bottom + half * 2.0, z],
         ];
-        let (u0, u1) = match self.kind {
-            EffectKind::Flame => (0.0, 0.25),
-            EffectKind::Smoke => (0.25, 0.5),
-            EffectKind::Glass => (0.5, 0.75),
+        let frame = art
+            .as_ref()
+            .and_then(|frames| frames.get(self.frame()).copied().flatten());
+        let uvs = match frame {
+            Some(frame) => [
+                [frame.left, frame.bottom],
+                [frame.right, frame.bottom],
+                [frame.right, frame.top],
+                [frame.left, frame.top],
+            ],
+            None => {
+                let (u0, u1) = match self.kind {
+                    EffectKind::Flame => (0.0, 0.25),
+                    EffectKind::Smoke => (0.25, 0.5),
+                    EffectKind::Glass => (0.5, 0.75),
+                };
+                [[u0, 1.0], [u1, 1.0], [u1, 0.0], [u0, 0.0]]
+            }
         };
-        let uvs = [[u0, 1.0], [u1, 1.0], [u1, 0.0], [u0, 0.0]];
         for (vertex, (position, uv)) in vertices[self.vertices.clone()]
             .iter_mut()
             .zip(corners.into_iter().zip(uvs))
         {
             vertex.position = position;
             vertex.uv = uv;
+            if let Some(frame) = frame {
+                vertex.layer = frame.layer;
+            }
         }
     }
 }
@@ -389,7 +428,7 @@ mod tests {
             light: 0,
         }];
         let mut see_through = Vec::new();
-        let mut effects = Effects::new(3, &mut vertices, &mut see_through);
+        let mut effects = Effects::new(3, None, &mut vertices, &mut see_through);
         assert_eq!(vertices.len(), 1 + POOL_QUADS * 4);
         assert_eq!(see_through.len(), POOL_QUADS * 6);
         assert_eq!(effects.effects.len(), EFFECTS);
@@ -406,7 +445,7 @@ mod tests {
         let open = grid(3, 1);
         let mut vertices = Vec::new();
         let mut see_through = Vec::new();
-        let mut effects = Effects::new(0, &mut vertices, &mut see_through);
+        let mut effects = Effects::new(0, None, &mut vertices, &mut see_through);
         assert!(effects.throw([-512.0, 512.0, 0.0], [62.0, 51.0, 0.0]));
         let mut went_off = Vec::new();
         for _ in 0..60 {
@@ -421,7 +460,7 @@ mod tests {
         // A wall stops a grenade in its tracks.
         let mut walled = grid(3, 1);
         walled.cell_mut(2, 0).unwrap().0[10] = 20;
-        let mut effects = Effects::new(0, &mut vertices, &mut see_through);
+        let mut effects = Effects::new(0, None, &mut vertices, &mut see_through);
         assert!(effects.throw([-512.0, 512.0, 0.0], [62.0, 51.0, 0.0]));
         let mut went_off = Vec::new();
         for _ in 0..60 {
@@ -433,10 +472,37 @@ mod tests {
     }
 
     #[test]
+    fn the_games_own_explgfx_frames_follow_the_effects_ages() {
+        let flame = Effect {
+            kind: EffectKind::Flame,
+            age: 0,
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            vertices: 0..4,
+        };
+        assert_eq!(flame.frame(), 11);
+        let late = Effect {
+            age: 18,
+            ..flame.clone()
+        };
+        assert_eq!(late.frame(), 17);
+        let smoke = Effect {
+            kind: EffectKind::Smoke,
+            ..flame.clone()
+        };
+        assert_eq!(smoke.frame(), 32);
+        let late_smoke = Effect {
+            age: 18,
+            ..smoke.clone()
+        };
+        assert_eq!(late_smoke.frame(), 34);
+    }
+
+    #[test]
     fn effects_fly_grow_and_expire_back_into_the_pool() {
         let mut vertices = Vec::new();
         let mut see_through = Vec::new();
-        let mut effects = Effects::new(0, &mut vertices, &mut see_through);
+        let mut effects = Effects::new(0, None, &mut vertices, &mut see_through);
         assert!(effects.spawn(EffectKind::Flame, [0.0, 0.0, 0.0], [0.0; 3]));
         assert!(effects.spawn(EffectKind::Smoke, [0.0, 0.0, 0.0], [0.0; 3]));
         assert!(effects.spawn(EffectKind::Glass, [0.0, 384.0, 0.0], [64.0, 96.0, 0.0]));

@@ -244,7 +244,17 @@ pub fn load_scene(game: &mut GameData, path: &str) -> Result<Scene> {
             .ok(),
     };
     let enemy_art = read_enemies(game, &map);
-    let scene = scene::build_with_enemies(&map, &models, &pages, &enemy_art, code == "161");
+    // The effects' art (EXPLGFX.BND), when it can be read.
+    let effects = game.read("GFX/EXPLGFX.BND").ok();
+    let effects = effects.as_deref().and_then(|bytes| psxt::parse(bytes).ok());
+    let scene = scene::build_with_enemies(
+        &map,
+        &models,
+        &pages,
+        &enemy_art,
+        code == "161",
+        effects.as_ref(),
+    );
     for problem in &scene.problems {
         note(&format!("{path}: {problem}"));
     }
