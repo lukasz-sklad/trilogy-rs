@@ -8,8 +8,8 @@
 //! The mixer follows the game's recovered host mixer: a fixed pool of voices, stereo pan from the listener's
 //! yaw, distance gain `1/(1 + d/1400)` for placed sounds, the weapon rule that re-fires cut their own tail and
 //! stop looping ones, and ambient sounds keyed by their source. Pausing silences the gameplay voices without
-//! forgetting them (a vent keeps hissing when the window comes back). On the web there is no audio yet: the
-//! module compiles to a quiet stub.
+//! forgetting them (a vent keeps hissing when the window comes back). The browser uses the same mixer through
+//! Web Audio; playback starts after the player interacts with the game canvas.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -707,31 +707,18 @@ mod native {
 }
 
 #[cfg(target_arch = "wasm32")]
-mod stub {
-    use super::{Bank, Cue};
-
-    /// No audio in the browser yet: a quiet stand-in with the native interface.
-    pub struct Audio;
-
-    impl Audio {
-        pub fn new() -> Option<Self> {
-            None
-        }
-
-        pub fn set_bank(&mut self, _bank: Bank) {}
-        pub fn play_cue(&self, _cue: Cue) {}
-        pub fn menu(&self, _event: u32) {}
-        pub fn set_listener(&self, _x: f32, _z: f32, _yaw: f32) {}
-        pub fn set_music(&self, _track: Option<std::sync::Arc<super::Sound>>) {}
-        pub fn music(&self, _on: bool) {}
-        pub fn pause(&self, _value: bool) {}
-    }
-}
+#[path = "audio/web.rs"]
+mod web;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::Audio;
 #[cfg(target_arch = "wasm32")]
-pub use stub::Audio;
+pub use web::Audio;
+
+#[cfg(target_arch = "wasm32")]
+pub fn resume_web_audio() {
+    web::resume();
+}
 
 #[cfg(test)]
 mod tests {
