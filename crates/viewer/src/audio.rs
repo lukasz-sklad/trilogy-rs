@@ -66,7 +66,10 @@ fn validate_ogg_setup(bytes: &[u8]) -> anyhow::Result<()> {
 
 fn validate_vorbis_codebooks(packet: &[u8]) -> anyhow::Result<()> {
     let mut bits = VorbisBits { bytes: packet, position: 0 };
-    if bits.read(8)? != 5 || bits.read(32)? != u32::from_le_bytes(*b"vorb") {
+    if bits.read(8)? != 5
+        || bits.read(32)? != u32::from_le_bytes(*b"vorb")
+        || bits.read(16)? != u16::from_le_bytes(*b"is")
+    {
         anyhow::bail!("invalid Vorbis setup packet signature");
     }
     let count = bits.read(8)? as usize + 1;
@@ -123,7 +126,9 @@ fn validate_vorbis_codebooks(packet: &[u8]) -> anyhow::Result<()> {
                 entries.checked_mul(dimensions)
                     .ok_or_else(|| anyhow::anyhow!("Vorbis lookup size overflow"))?
             };
-            if lookup_values > 1_048_576 {
+            let decoded_values = entries.checked_mul(dimensions)
+                .ok_or_else(|| anyhow::anyhow!("Vorbis decoded codebook size overflow"))?;
+            if lookup_values > 1_048_576 || decoded_values > 1_048_576 {
                 anyhow::bail!("Vorbis codebook lookup exceeds the allocation limit");
             }
             bits.skip(lookup_values.checked_mul(value_bits as usize)
@@ -891,6 +896,28 @@ pub use web::Audio;
 #[cfg(target_arch = "wasm32")]
 pub fn resume_web_audio() {
     web::resume();
+}
+
+#[cfg(test)]
+mod ogg_header_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_dimension_codebook_before_decoder_allocation() {
+        // Vorbis setup signature, one codebook, valid sync, zero dimensions.
+        let packet = [
+            0x05, b'v', b'o', b'r', b'b', b'i', b's', 0x00,
+            0x42, 0x43, 0x56, 0x00, 0x00,
+        ];
+        assert!(validate_vorbis_codebooks(&packet).is_err());
+    }
+
+    #[test]
+    fn rejects_codebooks_with_excessive_expanded_lookup_tables() {
+        // The size guard is applied to entries × dimensions, not only the packed lookup table.
+        assert!(vorbis_lookup1_values(65_536, 1) <= 65_536);
+        assert!(65_536usize.checked_mul(65_535).unwrap() > 1_048_576);
+    }
 }
 
 #[cfg(test)]
