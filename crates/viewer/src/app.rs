@@ -205,15 +205,17 @@ pub fn load_audio(game: &mut GameData, path: &str, music_on: bool, audio: Option
         ];
         let mut decoded = None;
         for candidate in &ogg_names {
-            if let Ok(bytes) = game.read(candidate) {
-                match audio::Sound::from_ogg(&bytes) {
+            match game.read(candidate) {
+                Ok(bytes) => match audio::Sound::from_ogg(&bytes) {
                     Ok(sound) => {
                         note(&format!("music: loaded {candidate}"));
                         decoded = Some(Arc::new(sound));
                         break;
                     }
                     Err(error) => note(&format!("music: cannot decode {candidate}: {error:#}")),
-                }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => note(&format!("music: cannot read {candidate}: {error}")),
             }
         }
         if decoded.is_none() {
