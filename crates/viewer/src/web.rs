@@ -57,6 +57,12 @@ fn init() {
     std::panic::set_hook(Box::new(|info| show_problem(&info.to_string())));
 }
 
+/// Resumes Web Audio from a user gesture (browsers require an explicit interaction).
+#[wasm_bindgen(js_name = resumeAudio)]
+pub fn resume_audio() {
+    crate::audio::resume_web_audio();
+}
+
 /// Starts the viewer at `level` (its number, `311`) or the first, and in `cell` of it (`39,100`) or at its start.
 fn start(game: GameData, level: Option<String>, cell: Option<String>) -> Result<()> {
     let levels = app::levels(&game);
