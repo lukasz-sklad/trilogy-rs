@@ -67,8 +67,8 @@ impl Audio {
                     left_samples[frame] = stereo[frame * 2];
                     right_samples[frame] = stereo[frame * 2 + 1];
                 }
-                left.copy_from(&left_samples[..frames]);
-                right.copy_from(&right_samples[..frames]);
+                left[..frames].copy_from_slice(&left_samples[..frames]);
+                right[..frames].copy_from_slice(&right_samples[..frames]);
             }
         }) as Box<dyn FnMut(AudioProcessingEvent)>);
         node.set_onaudioprocess(Some(callback.as_ref().unchecked_ref()));
