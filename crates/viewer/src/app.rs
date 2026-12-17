@@ -205,16 +205,15 @@ pub fn load_audio(game: &mut GameData, path: &str, music_on: bool, audio: Option
         ];
         let mut decoded = None;
         for candidate in &ogg_names {
-            match game.read(candidate) {
-                Ok(bytes) => match audio::Sound::from_ogg(&bytes) {
+            if let Ok(bytes) = game.read(candidate) {
+                match audio::Sound::from_ogg(&bytes) {
                     Ok(sound) => {
                         note(&format!("music: loaded {candidate}"));
                         decoded = Some(Arc::new(sound));
                         break;
                     }
                     Err(error) => note(&format!("music: cannot decode {candidate}: {error:#}")),
-                },
-                Err(_) => {}
+                }
             }
         }
         if decoded.is_none() {
@@ -223,16 +222,15 @@ pub fn load_audio(game: &mut GameData, path: &str, music_on: bool, audio: Option
                 format!("track{track:02}.wav"),
             ];
             for candidate in &wav_names {
-                match game.read(candidate) {
-                    Ok(bytes) => match trilogy_formats::sound::parse_wav(&bytes) {
+                if let Ok(bytes) = game.read(candidate) {
+                    match trilogy_formats::sound::parse_wav(&bytes) {
                         Ok(wav) => {
                             note(&format!("music: loaded {candidate}"));
                             decoded = Some(Arc::new(audio::Sound::from_wav(wav)));
                             break;
                         }
                         Err(error) => note(&format!("music: cannot decode {candidate}: {error}")),
-                    },
-                    Err(_) => {}
+                    }
                 }
             }
         }
