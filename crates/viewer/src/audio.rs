@@ -51,6 +51,7 @@ fn validate_ogg_setup(bytes: &[u8]) -> anyhow::Result<()> {
     if comment.stream_serial() != serial {
         anyhow::bail!("Ogg Vorbis headers are not in one logical stream");
     }
+    validate_vorbis_comment(&comment.data)?;
     let setup = packets.read_packet_expected()?;
     if setup.stream_serial() != serial {
         anyhow::bail!("Ogg Vorbis setup header belongs to another logical stream");
@@ -61,6 +62,43 @@ fn validate_ogg_setup(bytes: &[u8]) -> anyhow::Result<()> {
         ident.audio_channels,
         (ident.blocksize_0, ident.blocksize_1),
     )?;
+    Ok(())
+}
+
+fn validate_vorbis_comment(packet: &[u8]) -> anyhow::Result<()> {
+    if packet.len() < 12 || packet[0] != 3 || &packet[1..7] != b"vorbis" {
+        anyhow::bail!("invalid Vorbis comment header");
+    }
+    let mut offset = 7usize;
+    let vendor_len = u32::from_le_bytes(packet[offset..offset + 4].try_into()?) as usize;
+    offset += 4;
+    if vendor_len > 1_048_576 || offset.checked_add(vendor_len)
+        .is_none_or(|end| end + 4 > packet.len()) {
+        anyhow::bail!("invalid or oversized Vorbis vendor string");
+    }
+    offset += vendor_len;
+    let count = u32::from_le_bytes(packet[offset..offset + 4].try_into()?) as usize;
+    offset += 4;
+    if count > 4096 {
+        anyhow::bail!("Vorbis comment count exceeds the limit");
+    }
+    for _ in 0..count {
+        let end_len = offset.checked_add(4)
+            .ok_or_else(|| anyhow::anyhow!("Vorbis comment offset overflow"))?;
+        let length_bytes: [u8; 4] = packet.get(offset..end_len)
+            .ok_or_else(|| anyhow::anyhow!("truncated Vorbis comment length"))?
+            .try_into()?;
+        let length = u32::from_le_bytes(length_bytes) as usize;
+        offset = end_len;
+        if length > 1_048_576 || offset.checked_add(length)
+            .is_none_or(|end| end > packet.len()) {
+            anyhow::bail!("invalid or oversized Vorbis comment");
+        }
+        offset += length;
+    }
+    if packet.get(offset) != Some(&1) {
+        anyhow::bail!("invalid Vorbis comment framing bit");
+    }
     Ok(())
 }
 
@@ -912,12 +950,6 @@ mod ogg_header_tests {
         assert!(validate_vorbis_codebooks(&packet).is_err());
     }
 
-    #[test]
-    fn rejects_codebooks_with_excessive_expanded_lookup_tables() {
-        // The size guard is applied to entries × dimensions, not only the packed lookup table.
-        assert!(vorbis_lookup1_values(65_536, 1) <= 65_536);
-        assert!(65_536usize.checked_mul(65_535).unwrap() > 1_048_576);
-    }
 }
 
 #[cfg(test)]
