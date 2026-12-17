@@ -147,7 +147,7 @@ drodze podmuchu (wentyl podłogowy pary dmucha co 3 takty, pozostałe co 2). Bro
 myszy rzuca granat karabinu pulsacyjnego (z nim w ręku) albo
 ładunek sejsmiczny (z każdą inną bronią); leci łukiem i wybucha, gdzie trafi lub spadnie. Dźwięk: gra ładuje bank poziomu z `SFX/<poziom>SFX.TXT` (broń, drzwi, podnoszenia, wybuchy, okrzyki
 stworów) i gra go na wyjściu systemowym; rozbite wentyle szumią i buczą przestrzennie, strzały ucina własny ogon
-(najpierw na sekundę uruchom w systemie dźwięk, bo inaczej gra jest niema). Muzyka to ścieżki CD z płyty: gra najpierw szuka plików OGG Vorbis `Music/alien-NN.ogg` (albo `alien-NN.ogg`), a następnie zgodnych ripów PCM WAV `Music/trackNN.wav` (albo `trackNN.wav`). Odtwarza i zapętla ścieżkę przypisaną do poziomu w oryginalnej tabeli; M włącza i wyłącza muzykę. Działa również w przeglądarce.
+(najpierw na sekundę uruchom w systemie dźwięk, bo inaczej gra jest niema). Muzyka to ścieżki CD z płyty: gra najpierw szuka plików OGG Vorbis `Music/alien-NN.ogg` (albo `alien-NN.ogg`), a następnie zgodnych ripów PCM WAV `Music/trackNN.wav` (albo `trackNN.wav`). Odtwarza i zapętla ścieżkę przypisaną do poziomu w oryginalnej tabeli; M włącza i wyłącza muzykę. Działa również w przeglądarce. Nagłówki OGG są walidowane przed dekodowaniem, a rozmiary struktur kodeka i zdekodowanego PCM mają limity.
 
 Przełączniki na baterie
 zużywają jedną baterię; gdy ich akcja się nie uda
