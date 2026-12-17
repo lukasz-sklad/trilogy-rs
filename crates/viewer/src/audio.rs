@@ -64,16 +64,32 @@ impl Sound {
         let mut stream = lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(bytes))?;
         let channels = u16::from(stream.ident_hdr.audio_channels);
         let rate = stream.ident_hdr.audio_sample_rate;
+        if rate == 0 || !matches!(channels, 1 | 2) {
+            anyhow::bail!("unsupported Ogg Vorbis stream: {rate} Hz, {channels} channels");
+        }
+
+        // Bound decoded PCM to 64 MiB so a small compressed file cannot exhaust memory while loading a level.
+        const MAX_DECODED_SAMPLES: usize = 64 * 1024 * 1024 / std::mem::size_of::<f32>();
         let mut samples = Vec::new();
         while let Some(packet) = stream.read_dec_packet_itl()? {
+            if stream.ident_hdr.audio_sample_rate != rate
+                || u16::from(stream.ident_hdr.audio_channels) != channels
+            {
+                anyhow::bail!("Ogg Vorbis stream parameters changed while decoding");
+            }
+            if samples.len().saturating_add(packet.len()) > MAX_DECODED_SAMPLES {
+                anyhow::bail!("Ogg Vorbis track exceeds the 64 MiB decoded audio limit");
+            }
             samples.extend(packet.into_iter().map(|sample| sample as f32 / 32768.0));
         }
-        if rate == 0 || !matches!(channels, 1 | 2) || samples.is_empty()
-            || !samples.len().is_multiple_of(channels as usize)
-        {
+        if samples.is_empty() || !samples.len().is_multiple_of(channels as usize) {
             anyhow::bail!("unsupported or empty Ogg Vorbis stream: {rate} Hz, {channels} channels");
         }
-        Ok(Self { samples, rate, channels })
+        Ok(Self {
+            samples,
+            rate,
+            channels,
+        })
     }
 
     /// The sound's length in frames (samples per channel).
