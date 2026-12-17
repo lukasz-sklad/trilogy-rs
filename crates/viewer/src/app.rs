@@ -198,17 +198,63 @@ pub fn load_audio(game: &mut GameData, path: &str, music_on: bool, audio: Option
     );
     audio.set_bank(bank);
     let track = audio::music_track(code);
-    if track >= 2 {
-        let music = ["Music/trackNN.wav", "trackNN.wav"]
-            .iter()
-            .map(|pattern| pattern.replace("NN", &format!("{track:02}")))
-            .find_map(|candidate| game.read(&candidate).ok())
-            .and_then(|bytes| trilogy_formats::sound::parse_wav(&bytes).ok())
-            .map(|wav| std::sync::Arc::new(audio::Sound::from_wav(wav)));
-        audio.set_music(music);
+    let music = if track >= 2 {
+        let ogg_names = [
+            format!("Music/alien-{track:02}.ogg"),
+            format!("alien-{track:02}.ogg"),
+        ];
+        let mut decoded = None;
+        for candidate in &ogg_names {
+            match game.read(candidate) {
+                Ok(bytes) => {
+                    let started = Instant::now();
+                    match audio::Sound::from_ogg(&bytes) {
+                        Ok(sound) => {
+                            note(&format!(
+                                "music: loaded {candidate} in {:.1} ms",
+                                started.elapsed().as_secs_f64() * 1000.0
+                            ));
+                            decoded = Some(Arc::new(sound));
+                            break;
+                        }
+                        Err(error) => note(&format!(
+                            "music: cannot decode {candidate} after {:.1} ms: {error:#}",
+                            started.elapsed().as_secs_f64() * 1000.0
+                        )),
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => note(&format!("music: cannot read {candidate}: {error}")),
+            }
+        }
+        if decoded.is_none() {
+            let wav_names = [
+                format!("Music/track{track:02}.wav"),
+                format!("track{track:02}.wav"),
+            ];
+            for candidate in &wav_names {
+                if let Ok(bytes) = game.read(candidate) {
+                    match trilogy_formats::sound::parse_wav(&bytes) {
+                        Ok(wav) => {
+                            note(&format!("music: loaded {candidate}"));
+                            decoded = Some(Arc::new(audio::Sound::from_wav(wav)));
+                            break;
+                        }
+                        Err(error) => note(&format!("music: cannot decode {candidate}: {error}")),
+                    }
+                }
+            }
+        }
+        if decoded.is_none() {
+            note(&format!(
+                "music: track {track:02} not found (expected Music/alien-{track:02}.ogg or Music/track{track:02}.wav)"
+            ));
+        }
+        decoded
     } else {
-        audio.set_music(None);
-    }
+        None
+    };
+    audio.set_music(music);
     audio.music(music_on);
 }
 

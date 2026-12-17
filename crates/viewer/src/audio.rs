@@ -1,9 +1,9 @@
 //! Sound effects and music. The level's `SFX/<level>SFX.TXT` lists the game's own sound bank: the first 29
 //! slots are the shared weapon and player sounds, the rest the level's doors, pickups, explosions and creature
 //! cries. Each file is headerless unsigned 8-bit mono PCM at 11025 Hz (silence at 0x80), as the recovered host
-//! mixer plays it. Music is the disc's own CD audio: `Music/trackNN.wav` (or `trackNN.wav`) beside the game data,
-//! a PCM WAV rip of the CD track, looped like the original; which track a level plays comes from the original's
-//! own table (recovered from `TRILOGY.EXE` at 0xac040).
+//! mixer plays it. Music is the disc's own CD audio: `Music/alien-NN.ogg` (or `alien-NN.ogg`) is preferred;
+//! PCM WAV rips at `Music/trackNN.wav` (or `trackNN.wav`) remain supported. Tracks loop like the original,
+//! and the level-to-track mapping comes from the original table (recovered from `TRILOGY.EXE` at 0xac040).
 //!
 //! The mixer follows the game's recovered host mixer: a fixed pool of voices, stereo pan from the listener's
 //! yaw, distance gain `1/(1 + d/1400)` for placed sounds, the weapon rule that re-fires cut their own tail and
@@ -37,6 +37,216 @@ pub struct Sound {
     pub channels: u16,
 }
 
+// Validate the Vorbis setup packet before lewton parses it. lewton 0.10.2
+// calculates lookup1_values(entries, dimensions) without handling dimensions == 0,
+// which can request a multi-gigabyte allocation from an untrusted setup header.
+fn validate_ogg_setup(bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Cursor;
+
+    let mut packets = ogg::PacketReader::new(Cursor::new(bytes));
+    let first = packets.read_packet_expected()?;
+    let serial = first.stream_serial();
+    let ident = lewton::header::read_header_ident(&first.data)?;
+    let comment = packets.read_packet_expected()?;
+    if comment.stream_serial() != serial {
+        anyhow::bail!("Ogg Vorbis headers are not in one logical stream");
+    }
+    validate_vorbis_comment(&comment.data)?;
+    let setup = packets.read_packet_expected()?;
+    if setup.stream_serial() != serial {
+        anyhow::bail!("Ogg Vorbis setup header belongs to another logical stream");
+    }
+    validate_vorbis_codebooks(&setup.data)?;
+    lewton::header::read_header_setup(
+        &setup.data,
+        ident.audio_channels,
+        (ident.blocksize_0, ident.blocksize_1),
+    )?;
+    Ok(())
+}
+
+fn validate_vorbis_comment(packet: &[u8]) -> anyhow::Result<()> {
+    if packet.len() < 12 || packet[0] != 3 || &packet[1..7] != b"vorbis" {
+        anyhow::bail!("invalid Vorbis comment header");
+    }
+    let mut offset = 7usize;
+    let vendor_len = u32::from_le_bytes(packet[offset..offset + 4].try_into()?) as usize;
+    offset += 4;
+    if vendor_len > 1_048_576
+        || offset
+            .checked_add(vendor_len)
+            .is_none_or(|end| end + 4 > packet.len())
+    {
+        anyhow::bail!("invalid or oversized Vorbis vendor string");
+    }
+    offset += vendor_len;
+    let count = u32::from_le_bytes(packet[offset..offset + 4].try_into()?) as usize;
+    offset += 4;
+    if count > 4096 {
+        anyhow::bail!("Vorbis comment count exceeds the limit");
+    }
+    for _ in 0..count {
+        let end_len = offset
+            .checked_add(4)
+            .ok_or_else(|| anyhow::anyhow!("Vorbis comment offset overflow"))?;
+        let length_bytes: [u8; 4] = packet
+            .get(offset..end_len)
+            .ok_or_else(|| anyhow::anyhow!("truncated Vorbis comment length"))?
+            .try_into()?;
+        let length = u32::from_le_bytes(length_bytes) as usize;
+        offset = end_len;
+        if length > 1_048_576
+            || offset
+                .checked_add(length)
+                .is_none_or(|end| end > packet.len())
+        {
+            anyhow::bail!("invalid or oversized Vorbis comment");
+        }
+        offset += length;
+    }
+    if packet.get(offset) != Some(&1) {
+        anyhow::bail!("invalid Vorbis comment framing bit");
+    }
+    Ok(())
+}
+
+fn validate_vorbis_codebooks(packet: &[u8]) -> anyhow::Result<()> {
+    let mut bits = VorbisBits {
+        bytes: packet,
+        position: 0,
+    };
+    if bits.read(8)? != 5
+        || bits.read(32)? != u32::from_le_bytes(*b"vorb")
+        || bits.read(16)? != u32::from(u16::from_le_bytes(*b"is"))
+    {
+        anyhow::bail!("invalid Vorbis setup packet signature");
+    }
+    let count = bits.read(8)? as usize + 1;
+    let mut total_entries = 0usize;
+    for _ in 0..count {
+        if bits.read(24)? != 0x564342 {
+            anyhow::bail!("invalid Vorbis codebook sync pattern");
+        }
+        let dimensions = bits.read(16)? as usize;
+        let entries = bits.read(24)? as usize;
+        if dimensions == 0 || entries == 0 || entries > 65_536 {
+            anyhow::bail!("unsafe Vorbis codebook dimensions or entry count");
+        }
+        total_entries = total_entries
+            .checked_add(entries)
+            .ok_or_else(|| anyhow::anyhow!("Vorbis codebook entry count overflow"))?;
+        if total_entries > 1_048_576 {
+            anyhow::bail!("Vorbis setup exceeds the codebook entry limit");
+        }
+        let ordered = bits.read(1)? != 0;
+        if ordered {
+            let mut length = bits.read(5)?;
+            let mut current = 0usize;
+            while current < entries {
+                let width = usize::BITS - (entries - current).leading_zeros();
+                let run = bits.read(width)? as usize;
+                if run > entries - current {
+                    anyhow::bail!("invalid ordered Vorbis codebook lengths");
+                }
+                current += run;
+                length += 1;
+                if length > 32 {
+                    anyhow::bail!("invalid Vorbis codeword length");
+                }
+            }
+        } else {
+            let sparse = bits.read(1)? != 0;
+            for _ in 0..entries {
+                if !sparse || bits.read(1)? != 0 {
+                    bits.skip(5)?;
+                }
+            }
+        }
+        let lookup_type = bits.read(4)?;
+        if lookup_type > 2 {
+            anyhow::bail!("invalid Vorbis codebook lookup type");
+        }
+        if lookup_type != 0 {
+            bits.skip(32 + 32)?;
+            let value_bits = bits.read(4)? + 1;
+            bits.skip(1)?;
+            let lookup_values = if lookup_type == 1 {
+                vorbis_lookup1_values(entries, dimensions)
+            } else {
+                entries
+                    .checked_mul(dimensions)
+                    .ok_or_else(|| anyhow::anyhow!("Vorbis lookup size overflow"))?
+            };
+            let decoded_values = entries
+                .checked_mul(dimensions)
+                .ok_or_else(|| anyhow::anyhow!("Vorbis decoded codebook size overflow"))?;
+            if lookup_values > 1_048_576 || decoded_values > 1_048_576 {
+                anyhow::bail!("Vorbis codebook lookup exceeds the allocation limit");
+            }
+            bits.skip(
+                lookup_values
+                    .checked_mul(value_bits as usize)
+                    .ok_or_else(|| anyhow::anyhow!("Vorbis lookup bit count overflow"))?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn vorbis_lookup1_values(entries: usize, dimensions: usize) -> usize {
+    let mut low = 1usize;
+    let mut high = entries.min(65_536);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let fits = (0..dimensions)
+            .try_fold(1usize, |value, _| value.checked_mul(mid))
+            .is_some_and(|value| value <= entries);
+        if fits {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
+struct VorbisBits<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl VorbisBits<'_> {
+    fn read(&mut self, count: u32) -> anyhow::Result<u32> {
+        if count > 32
+            || self
+                .position
+                .checked_add(count as usize)
+                .is_none_or(|end| end > self.bytes.len().saturating_mul(8))
+        {
+            anyhow::bail!("truncated Vorbis setup header");
+        }
+        let mut value = 0u32;
+        for bit in 0..count {
+            let offset = self.position + bit as usize;
+            value |= u32::from((self.bytes[offset / 8] >> (offset % 8)) & 1) << bit;
+        }
+        self.position += count as usize;
+        Ok(value)
+    }
+
+    fn skip(&mut self, count: usize) -> anyhow::Result<()> {
+        let end = self
+            .position
+            .checked_add(count)
+            .ok_or_else(|| anyhow::anyhow!("Vorbis setup bit offset overflow"))?;
+        if end > self.bytes.len().saturating_mul(8) {
+            anyhow::bail!("truncated Vorbis setup header");
+        }
+        self.position = end;
+        Ok(())
+    }
+}
+
 impl Sound {
     /// The game's RAW effects: unsigned 8-bit mono at 11025 Hz, silence at 0x80.
     pub fn from_raw(samples: &[u8]) -> Self {
@@ -57,6 +267,40 @@ impl Sound {
             rate: wav.rate,
             channels: wav.channels,
         }
+    }
+
+    /// Decodes an Ogg Vorbis music track to interleaved floating-point samples.
+    pub fn from_ogg(bytes: &[u8]) -> anyhow::Result<Self> {
+        validate_ogg_setup(bytes)?;
+        let mut stream = lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(bytes))?;
+        let channels = u16::from(stream.ident_hdr.audio_channels);
+        let rate = stream.ident_hdr.audio_sample_rate;
+        if rate == 0 || !matches!(channels, 1 | 2) {
+            anyhow::bail!("unsupported Ogg Vorbis stream: {rate} Hz, {channels} channels");
+        }
+
+        // Bound decoded PCM to 64 MiB so a small compressed file cannot exhaust memory while loading a level.
+        const MAX_DECODED_SAMPLES: usize = 64 * 1024 * 1024 / std::mem::size_of::<f32>();
+        let mut samples = Vec::new();
+        while let Some(packet) = stream.read_dec_packet_itl()? {
+            if stream.ident_hdr.audio_sample_rate != rate
+                || u16::from(stream.ident_hdr.audio_channels) != channels
+            {
+                anyhow::bail!("Ogg Vorbis stream parameters changed while decoding");
+            }
+            if samples.len().saturating_add(packet.len()) > MAX_DECODED_SAMPLES {
+                anyhow::bail!("Ogg Vorbis track exceeds the 64 MiB decoded audio limit");
+            }
+            samples.extend(packet.into_iter().map(|sample| sample as f32 / 32768.0));
+        }
+        if samples.is_empty() || !samples.len().is_multiple_of(channels as usize) {
+            anyhow::bail!("unsupported or empty Ogg Vorbis stream: {rate} Hz, {channels} channels");
+        }
+        Ok(Self {
+            samples,
+            rate,
+            channels,
+        })
     }
 
     /// The sound's length in frames (samples per channel).
@@ -718,6 +962,20 @@ pub use web::Audio;
 #[cfg(target_arch = "wasm32")]
 pub fn resume_web_audio() {
     web::resume();
+}
+
+#[cfg(test)]
+mod ogg_header_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_dimension_codebook_before_decoder_allocation() {
+        // Vorbis setup signature, one codebook, valid sync, zero dimensions.
+        let packet = [
+            0x05, b'v', b'o', b'r', b'b', b'i', b's', 0x00, 0x42, 0x43, 0x56, 0x00, 0x00,
+        ];
+        assert!(validate_vorbis_codebooks(&packet).is_err());
+    }
 }
 
 #[cfg(test)]
