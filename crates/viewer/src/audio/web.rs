@@ -66,10 +66,10 @@ impl Audio {
                 left_samples[frame] = stereo[frame * 2];
                 right_samples[frame] = stereo[frame * 2 + 1];
             }
-            if let Err(err) = output.copy_to_channel(&mut left_samples[..frames], 0) {
+            if let Err(err) = output.copy_to_channel(&left_samples[..frames], 0) {
                 web_sys::console::error_1(&err);
             }
-            if let Err(err) = output.copy_to_channel(&mut right_samples[..frames], 1) {
+            if let Err(err) = output.copy_to_channel(&right_samples[..frames], 1) {
                 web_sys::console::error_1(&err);
             }
         }) as Box<dyn FnMut(AudioProcessingEvent)>);
@@ -112,9 +112,13 @@ impl Audio {
             Cue::PlayAt { name, x, z } => mixer.play_at(&self.bank, name, x, z),
             Cue::Weapon { name, looping } => mixer.weapon(&self.bank, name, looping),
             Cue::WeaponStop(name) => mixer.weapon_stop(&self.bank, name),
-            Cue::Ambient { id, name, active, x, z } => {
-                mixer.ambient(&self.bank, id, name, active, x, z)
-            }
+            Cue::Ambient {
+                id,
+                name,
+                active,
+                x,
+                z,
+            } => mixer.ambient(&self.bank, id, name, active, x, z),
         }
     }
 
