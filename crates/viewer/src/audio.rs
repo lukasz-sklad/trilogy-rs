@@ -72,8 +72,11 @@ fn validate_vorbis_comment(packet: &[u8]) -> anyhow::Result<()> {
     let mut offset = 7usize;
     let vendor_len = u32::from_le_bytes(packet[offset..offset + 4].try_into()?) as usize;
     offset += 4;
-    if vendor_len > 1_048_576 || offset.checked_add(vendor_len)
-        .is_none_or(|end| end + 4 > packet.len()) {
+    if vendor_len > 1_048_576
+        || offset
+            .checked_add(vendor_len)
+            .is_none_or(|end| end + 4 > packet.len())
+    {
         anyhow::bail!("invalid or oversized Vorbis vendor string");
     }
     offset += vendor_len;
@@ -83,15 +86,20 @@ fn validate_vorbis_comment(packet: &[u8]) -> anyhow::Result<()> {
         anyhow::bail!("Vorbis comment count exceeds the limit");
     }
     for _ in 0..count {
-        let end_len = offset.checked_add(4)
+        let end_len = offset
+            .checked_add(4)
             .ok_or_else(|| anyhow::anyhow!("Vorbis comment offset overflow"))?;
-        let length_bytes: [u8; 4] = packet.get(offset..end_len)
+        let length_bytes: [u8; 4] = packet
+            .get(offset..end_len)
             .ok_or_else(|| anyhow::anyhow!("truncated Vorbis comment length"))?
             .try_into()?;
         let length = u32::from_le_bytes(length_bytes) as usize;
         offset = end_len;
-        if length > 1_048_576 || offset.checked_add(length)
-            .is_none_or(|end| end > packet.len()) {
+        if length > 1_048_576
+            || offset
+                .checked_add(length)
+                .is_none_or(|end| end > packet.len())
+        {
             anyhow::bail!("invalid or oversized Vorbis comment");
         }
         offset += length;
@@ -103,7 +111,10 @@ fn validate_vorbis_comment(packet: &[u8]) -> anyhow::Result<()> {
 }
 
 fn validate_vorbis_codebooks(packet: &[u8]) -> anyhow::Result<()> {
-    let mut bits = VorbisBits { bytes: packet, position: 0 };
+    let mut bits = VorbisBits {
+        bytes: packet,
+        position: 0,
+    };
     if bits.read(8)? != 5
         || bits.read(32)? != u32::from_le_bytes(*b"vorb")
         || bits.read(16)? != u32::from(u16::from_le_bytes(*b"is"))
@@ -121,7 +132,8 @@ fn validate_vorbis_codebooks(packet: &[u8]) -> anyhow::Result<()> {
         if dimensions == 0 || entries == 0 || entries > 65_536 {
             anyhow::bail!("unsafe Vorbis codebook dimensions or entry count");
         }
-        total_entries = total_entries.checked_add(entries)
+        total_entries = total_entries
+            .checked_add(entries)
             .ok_or_else(|| anyhow::anyhow!("Vorbis codebook entry count overflow"))?;
         if total_entries > 1_048_576 {
             anyhow::bail!("Vorbis setup exceeds the codebook entry limit");
@@ -161,16 +173,21 @@ fn validate_vorbis_codebooks(packet: &[u8]) -> anyhow::Result<()> {
             let lookup_values = if lookup_type == 1 {
                 vorbis_lookup1_values(entries, dimensions)
             } else {
-                entries.checked_mul(dimensions)
+                entries
+                    .checked_mul(dimensions)
                     .ok_or_else(|| anyhow::anyhow!("Vorbis lookup size overflow"))?
             };
-            let decoded_values = entries.checked_mul(dimensions)
+            let decoded_values = entries
+                .checked_mul(dimensions)
                 .ok_or_else(|| anyhow::anyhow!("Vorbis decoded codebook size overflow"))?;
             if lookup_values > 1_048_576 || decoded_values > 1_048_576 {
                 anyhow::bail!("Vorbis codebook lookup exceeds the allocation limit");
             }
-            bits.skip(lookup_values.checked_mul(value_bits as usize)
-                .ok_or_else(|| anyhow::anyhow!("Vorbis lookup bit count overflow"))?)?;
+            bits.skip(
+                lookup_values
+                    .checked_mul(value_bits as usize)
+                    .ok_or_else(|| anyhow::anyhow!("Vorbis lookup bit count overflow"))?,
+            )?;
         }
     }
     Ok(())
@@ -181,9 +198,14 @@ fn vorbis_lookup1_values(entries: usize, dimensions: usize) -> usize {
     let mut high = entries.min(65_536);
     while low < high {
         let mid = low + (high - low + 1) / 2;
-        let fits = (0..dimensions).try_fold(1usize, |value, _| value.checked_mul(mid))
+        let fits = (0..dimensions)
+            .try_fold(1usize, |value, _| value.checked_mul(mid))
             .is_some_and(|value| value <= entries);
-        if fits { low = mid; } else { high = mid - 1; }
+        if fits {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
     }
     low
 }
@@ -195,8 +217,12 @@ struct VorbisBits<'a> {
 
 impl VorbisBits<'_> {
     fn read(&mut self, count: u32) -> anyhow::Result<u32> {
-        if count > 32 || self.position.checked_add(count as usize)
-            .is_none_or(|end| end > self.bytes.len().saturating_mul(8)) {
+        if count > 32
+            || self
+                .position
+                .checked_add(count as usize)
+                .is_none_or(|end| end > self.bytes.len().saturating_mul(8))
+        {
             anyhow::bail!("truncated Vorbis setup header");
         }
         let mut value = 0u32;
@@ -209,7 +235,9 @@ impl VorbisBits<'_> {
     }
 
     fn skip(&mut self, count: usize) -> anyhow::Result<()> {
-        let end = self.position.checked_add(count)
+        let end = self
+            .position
+            .checked_add(count)
             .ok_or_else(|| anyhow::anyhow!("Vorbis setup bit offset overflow"))?;
         if end > self.bytes.len().saturating_mul(8) {
             anyhow::bail!("truncated Vorbis setup header");
@@ -943,13 +971,9 @@ mod ogg_header_tests {
     #[test]
     fn rejects_zero_dimension_codebook_before_decoder_allocation() {
         // Vorbis setup signature, one codebook, valid sync, zero dimensions.
-        let packet = [
-            0x05, b'v', b'o', b'r', b'b', b'i', b's', 0x00,
-            0x42, 0x43, 0x56, 0x00, 0x00,
-        ];
+        let packet = [0x05, b'v', b'o', b'r', b'b', b'i', b's', 0x00, 0x42, 0x43, 0x56, 0x00, 0x00];
         assert!(validate_vorbis_codebooks(&packet).is_err());
     }
-
 }
 
 #[cfg(test)]
