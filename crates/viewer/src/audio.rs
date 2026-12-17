@@ -971,7 +971,9 @@ mod ogg_header_tests {
     #[test]
     fn rejects_zero_dimension_codebook_before_decoder_allocation() {
         // Vorbis setup signature, one codebook, valid sync, zero dimensions.
-        let packet = [0x05, b'v', b'o', b'r', b'b', b'i', b's', 0x00, 0x42, 0x43, 0x56, 0x00, 0x00];
+        let packet = [
+            0x05, b'v', b'o', b'r', b'b', b'i', b's', 0x00, 0x42, 0x43, 0x56, 0x00, 0x00,
+        ];
         assert!(validate_vorbis_codebooks(&packet).is_err());
     }
 }
