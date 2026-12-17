@@ -106,7 +106,7 @@ fn validate_vorbis_codebooks(packet: &[u8]) -> anyhow::Result<()> {
     let mut bits = VorbisBits { bytes: packet, position: 0 };
     if bits.read(8)? != 5
         || bits.read(32)? != u32::from_le_bytes(*b"vorb")
-        || bits.read(16)? != u16::from_le_bytes(*b"is")
+        || bits.read(16)? != u32::from(u16::from_le_bytes(*b"is"))
     {
         anyhow::bail!("invalid Vorbis setup packet signature");
     }
