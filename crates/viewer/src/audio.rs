@@ -145,7 +145,7 @@ fn validate_vorbis_codebooks(packet: &[u8]) -> anyhow::Result<()> {
             while current < entries {
                 let width = usize::BITS - (entries - current).leading_zeros();
                 let run = bits.read(width)? as usize;
-                if run == 0 || run > entries - current {
+                if run > entries - current {
                     anyhow::bail!("invalid ordered Vorbis codebook lengths");
                 }
                 current += run;
