@@ -92,7 +92,7 @@
       <a href="https://github.com/lukasz-sklad/trilogy-rs">Kod źródłowy</a> (MIT).</p>
   </main>
   <script type="module">
-    import init, { openImage, Folder } from "./pkg/trilogy_viewer.js";
+    import init, { openImage, Folder, resumeAudio } from "./pkg/trilogy_viewer.js";
 
     const $ = (id) => document.getElementById(id);
 
@@ -184,6 +184,11 @@
     }
 
     await init();
+    // Browsers suspend audio until a user gesture. The Rust mixer is already connected;
+    // this resumes its AudioContext without coupling audio to the render loop.
+    const canvas = $("trilogy");
+    canvas.addEventListener("pointerdown", () => resumeAudio());
+    canvas.addEventListener("keydown", () => resumeAudio());
     $("image").addEventListener("change", (e) => e.target.files[0] && fromImage(e.target.files[0]));
     $("folder").addEventListener("change", (e) => e.target.files.length && fromFolder([...e.target.files]));
 
