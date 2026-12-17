@@ -59,6 +59,23 @@ impl Sound {
         }
     }
 
+    /// Decodes an Ogg Vorbis music track to interleaved floating-point samples.
+    pub fn from_ogg(bytes: &[u8]) -> anyhow::Result<Self> {
+        let mut stream = lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(bytes))?;
+        let channels = u16::from(stream.ident_hdr.audio_channels);
+        let rate = stream.ident_hdr.audio_sample_rate;
+        let mut samples = Vec::new();
+        while let Some(packet) = stream.read_dec_packet_itl()? {
+            samples.extend(packet.into_iter().map(|sample| sample as f32 / 32768.0));
+        }
+        if rate == 0 || !matches!(channels, 1 | 2) || samples.is_empty()
+            || !samples.len().is_multiple_of(channels as usize)
+        {
+            anyhow::bail!("unsupported or empty Ogg Vorbis stream: {rate} Hz, {channels} channels");
+        }
+        Ok(Self { samples, rate, channels })
+    }
+
     /// The sound's length in frames (samples per channel).
     pub fn frames(&self) -> usize {
         self.samples.len() / usize::from(self.channels)
