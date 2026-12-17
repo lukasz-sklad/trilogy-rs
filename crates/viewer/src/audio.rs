@@ -1,9 +1,9 @@
 //! Sound effects and music. The level's `SFX/<level>SFX.TXT` lists the game's own sound bank: the first 29
 //! slots are the shared weapon and player sounds, the rest the level's doors, pickups, explosions and creature
 //! cries. Each file is headerless unsigned 8-bit mono PCM at 11025 Hz (silence at 0x80), as the recovered host
-//! mixer plays it. Music is the disc's own CD audio: `Music/trackNN.wav` (or `trackNN.wav`) beside the game data,
-//! a PCM WAV rip of the CD track, looped like the original; which track a level plays comes from the original's
-//! own table (recovered from `TRILOGY.EXE` at 0xac040).
+//! mixer plays it. Music is the disc's own CD audio: `Music/alien-NN.ogg` (or `alien-NN.ogg`) is preferred;
+//! PCM WAV rips at `Music/trackNN.wav` (or `trackNN.wav`) remain supported. Tracks loop like the original,
+//! and the level-to-track mapping comes from the original table (recovered from `TRILOGY.EXE` at 0xac040).
 //!
 //! The mixer follows the game's recovered host mixer: a fixed pool of voices, stereo pan from the listener's
 //! yaw, distance gain `1/(1 + d/1400)` for placed sounds, the weapon rule that re-fires cut their own tail and
