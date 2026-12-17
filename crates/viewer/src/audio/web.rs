@@ -60,15 +60,17 @@ impl Audio {
                 .borrow_mut()
                 .fill(&mut stereo[..frames * 2], frames);
 
-            if let (Ok(left), Ok(right)) = (output.get_channel_data(0), output.get_channel_data(1)) {
-                let mut left_samples = [0.0f32; 1024];
-                let mut right_samples = [0.0f32; 1024];
-                for frame in 0..frames {
-                    left_samples[frame] = stereo[frame * 2];
-                    right_samples[frame] = stereo[frame * 2 + 1];
-                }
-                left[..frames].copy_from_slice(&left_samples[..frames]);
-                right[..frames].copy_from_slice(&right_samples[..frames]);
+            let mut left_samples = [0.0f32; 1024];
+            let mut right_samples = [0.0f32; 1024];
+            for frame in 0..frames {
+                left_samples[frame] = stereo[frame * 2];
+                right_samples[frame] = stereo[frame * 2 + 1];
+            }
+            if let Err(err) = output.copy_to_channel(&mut left_samples[..frames], 0) {
+                web_sys::console::error_1(&err);
+            }
+            if let Err(err) = output.copy_to_channel(&mut right_samples[..frames], 1) {
+                web_sys::console::error_1(&err);
             }
         }) as Box<dyn FnMut(AudioProcessingEvent)>);
         node.set_onaudioprocess(Some(callback.as_ref().unchecked_ref()));
