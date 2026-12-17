@@ -45,8 +45,10 @@ impl Audio {
             .ok()?;
         let callback_mixer = Rc::clone(&mixer);
         let callback = Closure::wrap(Box::new(move |event: AudioProcessingEvent| {
-            let output = event.output_buffer();
-            let frames = output.length() as usize;
+            let Ok(output) = event.output_buffer() else {
+                return;
+            };
+            let frames = (output.length() as usize).min(1024);
             if frames == 0 {
                 return;
             }
@@ -54,19 +56,19 @@ impl Audio {
             // The node was created with a fixed 1024-frame buffer. Stack buffers avoid
             // allocating memory in the audio callback, where jitter is especially audible.
             let mut stereo = [0.0f32; 2048];
-            callback_mixer.borrow_mut().fill(&mut stereo[..frames * 2], frames);
+            callback_mixer
+                .borrow_mut()
+                .fill(&mut stereo[..frames * 2], frames);
 
-            if let (Ok(left), Ok(right)) =
-                (output.get_channel_data(0), output.get_channel_data(1))
-            {
+            if let (Ok(left), Ok(right)) = (output.get_channel_data(0), output.get_channel_data(1)) {
                 let mut left_samples = [0.0f32; 1024];
                 let mut right_samples = [0.0f32; 1024];
-                for frame in 0..frames.min(1024) {
+                for frame in 0..frames {
                     left_samples[frame] = stereo[frame * 2];
                     right_samples[frame] = stereo[frame * 2 + 1];
                 }
-                left.copy_from(&left_samples[..frames.min(1024)]);
-                right.copy_from(&right_samples[..frames.min(1024)]);
+                left.copy_from(&left_samples[..frames]);
+                right.copy_from(&right_samples[..frames]);
             }
         }) as Box<dyn FnMut(AudioProcessingEvent)>);
         node.set_onaudioprocess(Some(callback.as_ref().unchecked_ref()));
